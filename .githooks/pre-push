@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Pre-push hygiene gate: gitleaks (vendored default rules) + deny-list
+# (tracked files and commit messages for the range being pushed).
+# Enable with: git config core.hooksPath .githooks
+
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+cd "$ROOT"
+
+GITLEAKS_CONFIG="config/gitleaks-default.toml"
+DENY_LIST="scripts/check-deny-list.mjs"
+GITLEAKS_BIN="${GITLEAKS_BIN:-gitleaks}"
+
+if ! command -v "$GITLEAKS_BIN" >/dev/null 2>&1; then
+  echo "pre-push: gitleaks not found on PATH (set GITLEAKS_BIN to override)" >&2
+  exit 1
+fi
+
+if [[ ! -f "$GITLEAKS_CONFIG" ]]; then
+  echo "pre-push: missing $GITLEAKS_CONFIG" >&2
+  exit 1
+fi
+
+if [[ ! -f "$DENY_LIST" ]]; then
+  echo "pre-push: missing $DENY_LIST" >&2
+  exit 1
+fi
+
+echo "pre-push: deny-list tracked files"
+node "$DENY_LIST"
+
+# stdin lines: <local_ref> <local_sha> <remote_ref> <remote_sha>
+while read -r local_ref local_sha remote_ref remote_sha; do
+  if [[ -z "${local_sha:-}" ]]; then
+    continue
+  fi
+  # Deletion
+  if [[ "$local_sha" =~ ^0+$ ]]; then
+    continue
+  fi
+  if [[ -z "${remote_sha:-}" || "$remote_sha" =~ ^0+$ ]]; then
+    # New branch: check all commits reachable from local tip that are not on main/master if present.
+    if git rev-parse --verify origin/main >/dev/null 2>&1; then
+      range="origin/main..${local_sha}"
+    elif git rev-parse --verify main >/dev/null 2>&1; then
+      range="main..${local_sha}"
+    else
+      range="$local_sha"
+    fi
+  else
+    range="${remote_sha}..${local_sha}"
+  fi
+  # Empty range is fine (already up to date).
+  if [[ -z "$(git rev-list "$range" 2>/dev/null || true)" ]]; then
+    continue
+  fi
+  echo "pre-push: gitleaks detect for $range (vendored default rules)"
+  # Scope to the push range so sibling private refs in a shared object store
+  # are not scanned.
+  "$GITLEAKS_BIN" detect --source "$ROOT" --config "$GITLEAKS_CONFIG" \
+    --log-opts="$range" --verbose
+  echo "pre-push: deny-list commit messages ($range)"
+  node "$DENY_LIST" --commits "$range"
+done
+
+echo "pre-push: clean"
+exit 0
