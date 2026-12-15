@@ -51,8 +51,8 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@paperclipai/adapter-utils": "workspace:*",
-    "@paperclipai/shared": "workspace:*",
+    "@paperclipai/adapter-utils": "2026.1106.0",
+    "@paperclipai/shared": "2026.1106.0",
     "picocolors": "^1.1.1"
   },
   "devDependencies": {
