@@ -16,7 +16,8 @@
     ".": "./src/index.ts",
     "./server": "./src/server/index.ts",
     "./ui": "./src/ui/index.ts",
-    "./cli": "./src/cli/index.ts"
+    "./cli": "./src/cli/index.ts",
+    "./router": "./src/router/index.ts"
   },
   "publishConfig": {
     "access": "public",
@@ -36,6 +37,10 @@
       "./cli": {
         "types": "./dist/cli/index.d.ts",
         "import": "./dist/cli/index.js"
+      },
+      "./router": {
+        "types": "./dist/router/index.d.ts",
+        "import": "./dist/router/index.js"
       }
     },
     "main": "./dist/index.js",
@@ -51,8 +56,8 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@paperclipai/adapter-utils": "workspace:*",
-    "@paperclipai/shared": "workspace:*",
+    "@paperclipai/adapter-utils": "2026.1202.0",
+    "@paperclipai/shared": "2026.1202.0",
     "picocolors": "^1.1.1"
   },
   "devDependencies": {
