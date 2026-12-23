@@ -12,6 +12,11 @@ export interface LocalHostTarget {
   endpoint: string;
   model: string;
   keyPath?: string;
+  command?: string;
+  endpointEnv?: string;
+  apiKeyEnv?: string;
+  useConfiguredProfile?: boolean;
+  env?: Record<string, string>;
   timeoutMs?: number;
   contextCap?: number;
   tokPerSec?: number | null;
@@ -33,7 +38,7 @@ type FetchLike = (
  * Safely read a regular file owned by the current user with no group/world access.
  * Uses O_NOFOLLOW to refuse symlinks. Returns null on any error or unsafe file.
  */
-function readPrivateFile(filePath: string): string | null {
+export function readPrivateFile(filePath: string): string | null {
   if (!filePath || typeof filePath !== "string") return null;
   let fd: number;
   try {

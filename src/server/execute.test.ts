@@ -1134,4 +1134,275 @@ describe("grok_local execute", () => {
       expect(prompts[1]).toContain("comment-scope");
     });
   });
+
+  describe("dynamicRouter integration", () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    async function writeRouterFixtures(root: string) {
+      const policyPath = path.join(root, "router-policy.json");
+      const classificationsPath = path.join(root, "card-classifications.json");
+      const keyPath = path.join(root, "local-node.key");
+
+      await fs.writeFile(
+        policyPath,
+        JSON.stringify({
+          providers: [
+            { id: "local", kind: "local" },
+            { id: "credits", kind: "credits" },
+          ],
+          fallbackPrecedence: ["local", "credits"],
+          maxReadingAgeMs: 900_000,
+          maxTokPerSecAgeMs: 300_000,
+          minHighPriorityTokPerSec: 20,
+          localTrajectoryFactor: 1.5,
+          localTurnOverheadTokens: 500,
+          sensitiveLocalBoost: 80,
+          useExtraCredits: true,
+          ignorePace: false,
+          ignoreReserve: false,
+          defaultBotSharePercent: 25,
+          defaultSafetyBufferPercent: 10,
+          defaultExtraCreditsMultiplier: 1.0,
+          maxTurnBudget: 60,
+          maxRetries: 2,
+          cooldownMs: 60_000,
+          variables: [
+            {
+              id: "workType",
+              field: "workType",
+              weight: 1.0,
+              discrete: {
+                ops: { local: 210, subscription: 100, credits: 50 },
+              },
+            },
+          ],
+          effortRules: [{ size: "light", effort: "low" }],
+        }),
+        { mode: 0o600 },
+      );
+
+      await fs.writeFile(
+        classificationsPath,
+        JSON.stringify({
+          version: 1,
+          by_id: {
+            "issue-1": {
+              id: "issue-1",
+              identifier: "ITEM-1",
+              contentHash: "a".repeat(64),
+              fullDescriptionRead: true,
+              size: "light",
+              estTokens: 8000,
+              workType: "ops",
+              securityInfra: true,
+              priority: "medium",
+              sensitivity: "yes",
+              piiCategories: ["email"],
+              turnBudget: 25,
+              source: "local-llm",
+              classifiedAt: new Date().toISOString(),
+            },
+          },
+          by_identifier: { "ITEM-1": "issue-1" },
+        }),
+        { mode: 0o600 },
+      );
+
+      await fs.writeFile(keyPath, "local-test-token-value-98765\n", { mode: 0o600 });
+      return { policyPath, classificationsPath, keyPath };
+    }
+
+    function stubHealthyLocalHost() {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => {
+          if (String(url).endsWith("/v1/models")) {
+            return { ok: true, status: 200, json: async () => ({ data: [] }) };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => [{ id: 0, n_ctx: 65536, is_processing: false, predicted_per_second: 80 }],
+          };
+        }),
+      );
+    }
+
+    it("logs decisions in shadow mode without altering command or args, and survives errors", async () => {
+      const root = await makeTempRoot();
+      const files = await writeRouterFixtures(root);
+      stubHealthyLocalHost();
+      const logs: string[] = [];
+      let seenCommand = "";
+      let seenArgs: string[] = [];
+      runProcessMock.mockImplementation(async (_runId, _target, command, args) => {
+        seenCommand = String(command);
+        seenArgs = args.map(String);
+        return makeSuccessfulRunResult();
+      });
+
+      const ctx = await makeCtx("run-router-shadow", root);
+      ctx.config = {
+        cwd: root,
+        model: "configured-model",
+        maxTurns: 40,
+        dynamicRouter: {
+          enabled: true,
+          enforce: false,
+          mode: "smart",
+          policyPath: files.policyPath,
+          classificationsPath: files.classificationsPath,
+          localHosts: [{ id: "node-1", endpoint: "http://127.0.0.1:8080/v1", model: "local-node-1" }],
+        },
+      };
+      ctx.context = { issueId: "issue-1" };
+      ctx.onLog = async (_stream, chunk) => {
+        logs.push(chunk);
+      };
+
+      const res = await execute(ctx);
+      expect(res.exitCode).toBe(0);
+      expect(seenCommand).toBe("grok");
+      expect(seenArgs[seenArgs.indexOf("--model") + 1]).toBe("configured-model");
+      expect(seenArgs[seenArgs.indexOf("--max-turns") + 1]).toBe("40");
+      expect(logs.join("")).toContain("[dynamic-router] mode=shadow");
+
+      // Shadow mode must also survive router probe errors without failing the run.
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => {
+          throw new Error("probe boom");
+        }),
+      );
+      const ctxErr = await makeCtx("run-router-shadow-err", root);
+      ctxErr.config = ctx.config;
+      ctxErr.context = { issueId: "issue-1" };
+      const resErr = await execute(ctxErr);
+      expect(resErr.exitCode).toBe(0);
+    });
+
+    it("enforces local host command, endpoint, and secret env without leaking secret to onMeta", async () => {
+      const root = await makeTempRoot();
+      const files = await writeRouterFixtures(root);
+      stubHealthyLocalHost();
+      let seenCommand = "";
+      let seenArgs: string[] = [];
+      let seenChildEnv: Record<string, string> = {};
+      let seenLoggedEnv: Record<string, string> = {};
+
+      runProcessMock.mockImplementation(async (_runId, _target, command, args, options) => {
+        seenCommand = String(command);
+        seenArgs = args.map(String);
+        seenChildEnv = { ...((options as { env?: Record<string, string> }).env ?? {}) };
+        return makeSuccessfulRunResult();
+      });
+
+      const ctx = await makeCtx("run-router-enforce-local", root);
+      ctx.config = {
+        cwd: root,
+        model: "configured-model",
+        maxTurns: 40,
+        dynamicRouter: {
+          enabled: true,
+          enforce: true,
+          mode: "smart",
+          policyPath: files.policyPath,
+          classificationsPath: files.classificationsPath,
+          localHosts: [
+            {
+              id: "node-1",
+              endpoint: "http://127.0.0.1:8080/v1",
+              model: "local-node-1",
+              command: "local-grok-wrapper",
+              endpointEnv: "OPENAI_BASE_URL",
+              keyPath: files.keyPath,
+              apiKeyEnv: "LOCAL_INFERENCE_API_KEY",
+            },
+          ],
+        },
+      };
+      ctx.context = { issueId: "issue-1" };
+      ctx.onMeta = async (meta) => {
+        seenLoggedEnv = { ...(meta.env ?? {}) };
+      };
+
+      const res = await execute(ctx);
+      expect(res.exitCode).toBe(0);
+      expect(seenCommand).toBe("local-grok-wrapper");
+      expect(seenArgs[seenArgs.indexOf("--model") + 1]).toBe("local-node-1");
+      expect(seenArgs[seenArgs.indexOf("--max-turns") + 1]).toBe("25");
+      expect(seenChildEnv.OPENAI_BASE_URL).toBe("http://127.0.0.1:8080/v1");
+      expect(seenChildEnv.PAPERCLIP_DYNAMIC_ROUTER_HOST).toBe("node-1");
+      expect(seenChildEnv.PAPERCLIP_DYNAMIC_ROUTER_ENDPOINT).toBe("http://127.0.0.1:8080/v1");
+      expect(seenChildEnv.LOCAL_INFERENCE_API_KEY).toBe("local-test-token-value-98765");
+      expect(seenLoggedEnv.LOCAL_INFERENCE_API_KEY).toBeUndefined();
+      expect(JSON.stringify(seenLoggedEnv)).not.toContain("local-test-token-value-98765");
+    });
+
+    it("refuses to spawn grok in enforce mode when local host has no dispatch binding", async () => {
+      const root = await makeTempRoot();
+      const files = await writeRouterFixtures(root);
+      stubHealthyLocalHost();
+      runProcessMock.mockClear();
+
+      const ctx = await makeCtx("run-router-enforce-misconfig", root);
+      ctx.config = {
+        cwd: root,
+        dynamicRouter: {
+          enabled: true,
+          enforce: true,
+          mode: "smart",
+          policyPath: files.policyPath,
+          classificationsPath: files.classificationsPath,
+          localHosts: [{ id: "node-1", endpoint: "http://127.0.0.1:8080/v1", model: "local-node-1" }],
+        },
+      };
+      ctx.context = { issueId: "issue-1" };
+
+      const res = await execute(ctx);
+      expect(res.exitCode).toBe(1);
+      expect(res.errorCode).toBe("dynamic_router_misconfigured");
+      expect(runProcessMock).not.toHaveBeenCalled();
+    });
+
+    it("refuses to spawn grok in enforce mode when no provider is eligible (wait)", async () => {
+      const root = await makeTempRoot();
+      const files = await writeRouterFixtures(root);
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => {
+          throw new Error("down");
+        }),
+      );
+      runProcessMock.mockClear();
+
+      const ctx = await makeCtx("run-router-enforce-wait", root);
+      ctx.config = {
+        cwd: root,
+        dynamicRouter: {
+          enabled: true,
+          enforce: true,
+          mode: "local-only",
+          policyPath: files.policyPath,
+          classificationsPath: files.classificationsPath,
+          localHosts: [
+            {
+              id: "node-1",
+              endpoint: "http://127.0.0.1:8080/v1",
+              model: "local-node-1",
+              useConfiguredProfile: true,
+            },
+          ],
+        },
+      };
+      ctx.context = { issueId: "issue-1", routerRetryCount: 0 };
+
+      const res = await execute(ctx);
+      expect(res.exitCode).toBe(1);
+      expect(res.errorCode).toBe("dynamic_router_wait");
+      expect(runProcessMock).not.toHaveBeenCalled();
+    });
+  });
 });

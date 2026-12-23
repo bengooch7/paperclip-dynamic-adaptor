@@ -126,7 +126,77 @@ describe("resolveDynamicRoute", () => {
         expect(shadow.logLine).toContain("model=local-node-1");
       }
 
+      const keyPath = path.join(dir, "local-node.key");
+      fs.writeFileSync(keyPath, "local-test-token-value-12345\n", { mode: 0o600 });
+
       const enforced = await resolveDynamicRoute({
+        config: {
+          dynamicRouter: {
+            enabled: true,
+            enforce: true,
+            mode: "smart",
+            ...files,
+            localHosts: [
+              {
+                id: "node-1",
+                endpoint: "http://127.0.0.1:8080/v1",
+                model: "local-node-1",
+                command: "local-grok-wrapper",
+                endpointEnv: "OPENAI_BASE_URL",
+                keyPath,
+                apiKeyEnv: "LOCAL_INFERENCE_API_KEY",
+                env: { LOCAL_ROUTER_TAG: "unit-test" },
+              },
+            ],
+          },
+        },
+        context: { issueId: "issue-1" },
+        now: NOW,
+        fetchImpl: healthyFetch,
+      });
+      expect(enforced.active && enforced.enforce && !enforced.blocked).toBe(true);
+      if (enforced.active && enforced.enforce && !enforced.blocked) {
+        expect(enforced.commandOverride).toBe("local-grok-wrapper");
+        expect(enforced.modelOverride).toBe("local-node-1");
+        expect(enforced.turnBudgetOverride).toBe(25);
+        expect(enforced.effortOverride).toBe("low");
+        expect(enforced.envOverrides).toMatchObject({
+          LOCAL_ROUTER_TAG: "unit-test",
+          OPENAI_BASE_URL: "http://127.0.0.1:8080/v1",
+          PAPERCLIP_DYNAMIC_ROUTER_PROVIDER: "local",
+          PAPERCLIP_DYNAMIC_ROUTER_PROVIDER_KIND: "local",
+          PAPERCLIP_DYNAMIC_ROUTER_HOST: "node-1",
+          PAPERCLIP_DYNAMIC_ROUTER_ENDPOINT: "http://127.0.0.1:8080/v1",
+        });
+        expect(enforced.secretEnvOverrides).toEqual({
+          LOCAL_INFERENCE_API_KEY: "local-test-token-value-12345",
+        });
+      }
+
+      const logLines = fs.readFileSync(files.decisionLogPath, "utf8").trim().split("\n");
+      expect(logLines).toHaveLength(2);
+      expect(JSON.parse(logLines[1]).enforce).toBe(true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses local enforce dispatch when host lacks command, endpointEnv, or useConfiguredProfile", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dispatch-misconfig-"));
+    try {
+      const files = writeFixtureFiles(dir);
+      const healthyFetch = async (url: string) => {
+        if (url.endsWith("/v1/models")) {
+          return { ok: true, status: 200, json: async () => ({ data: [] }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ id: 0, n_ctx: 65536, is_processing: false, predicted_per_second: 80 }],
+        };
+      };
+
+      const outcome = await resolveDynamicRoute({
         config: {
           dynamicRouter: {
             enabled: true,
@@ -140,16 +210,196 @@ describe("resolveDynamicRoute", () => {
         now: NOW,
         fetchImpl: healthyFetch,
       });
-      expect(enforced.active && enforced.enforce && !enforced.blocked).toBe(true);
-      if (enforced.active && enforced.enforce && !enforced.blocked) {
-        expect(enforced.modelOverride).toBe("local-node-1");
-        expect(enforced.turnBudgetOverride).toBe(25);
-        expect(enforced.effortOverride).toBe("low");
+      expect(outcome.active && outcome.enforce && outcome.blocked).toBe(true);
+      if (outcome.active && outcome.enforce && outcome.blocked) {
+        expect(outcome.errorCode).toBe("dynamic_router_misconfigured");
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("allows local enforce dispatch with useConfiguredProfile=true and fails closed on unreadable apiKeyEnv", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dispatch-profile-"));
+    try {
+      const files = writeFixtureFiles(dir);
+      const healthyFetch = async (url: string) => {
+        if (url.endsWith("/v1/models")) {
+          return { ok: true, status: 200, json: async () => ({ data: [] }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ id: 0, n_ctx: 65536, is_processing: false, predicted_per_second: 80 }],
+        };
+      };
+
+      const ok = await resolveDynamicRoute({
+        config: {
+          dynamicRouter: {
+            enabled: true,
+            enforce: true,
+            mode: "smart",
+            ...files,
+            localHosts: [
+              {
+                id: "node-1",
+                endpoint: "http://127.0.0.1:8080/v1",
+                model: "profile-local-1",
+                useConfiguredProfile: true,
+              },
+            ],
+          },
+        },
+        context: { issueId: "issue-1" },
+        now: NOW,
+        fetchImpl: healthyFetch,
+      });
+      expect(ok.active && ok.enforce && !ok.blocked).toBe(true);
+      if (ok.active && ok.enforce && !ok.blocked) {
+        expect(ok.commandOverride).toBeUndefined();
+        expect(ok.modelOverride).toBe("profile-local-1");
+        expect(ok.envOverrides?.PAPERCLIP_DYNAMIC_ROUTER_HOST).toBe("node-1");
       }
 
-      const logLines = fs.readFileSync(files.decisionLogPath, "utf8").trim().split("\n");
-      expect(logLines).toHaveLength(2);
-      expect(JSON.parse(logLines[1]).enforce).toBe(true);
+      const missingKey = await resolveDynamicRoute({
+        config: {
+          dynamicRouter: {
+            enabled: true,
+            enforce: true,
+            mode: "smart",
+            ...files,
+            localHosts: [
+              {
+                id: "node-1",
+                endpoint: "http://127.0.0.1:8080/v1",
+                model: "profile-local-1",
+                useConfiguredProfile: true,
+                apiKeyEnv: "LOCAL_INFERENCE_API_KEY",
+              },
+            ],
+          },
+        },
+        context: { issueId: "issue-1" },
+        now: NOW,
+        fetchImpl: healthyFetch,
+      });
+      expect(missingKey.active && missingKey.enforce && missingKey.blocked).toBe(true);
+      if (missingKey.active && missingKey.enforce && missingKey.blocked) {
+        expect(missingKey.errorCode).toBe("dynamic_router_misconfigured");
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("applies providerModels/providerCommands for credits winners and preserves defaults when unset", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dispatch-credits-"));
+    try {
+      const files = writeFixtureFiles(dir);
+      const creditsPath = path.join(dir, "credits.json");
+      fs.writeFileSync(
+        creditsPath,
+        JSON.stringify([{ id: "credits", readAt: NOW.toISOString(), balance: 50 }]),
+        { mode: 0o600 },
+      );
+      fs.writeFileSync(
+        files.classificationsPath,
+        JSON.stringify({
+          version: 1,
+          by_id: {
+            "issue-2": {
+              id: "issue-2",
+              identifier: "ITEM-2",
+              contentHash: "b".repeat(64),
+              fullDescriptionRead: true,
+              size: "light",
+              estTokens: 4000,
+              workType: "ops",
+              securityInfra: false,
+              priority: "medium",
+              sensitivity: "no",
+              piiCategories: [],
+              turnBudget: 20,
+              source: "local-llm",
+              classifiedAt: NOW.toISOString(),
+            },
+          },
+          by_identifier: { "ITEM-2": "issue-2" },
+        }),
+        { mode: 0o600 },
+      );
+      const downFetch = async () => { throw new Error("down"); };
+
+      const withOverrides = await resolveDynamicRoute({
+        config: {
+          dynamicRouter: {
+            enabled: true,
+            enforce: true,
+            mode: "smart",
+            ...files,
+            creditsPath,
+            providerModels: { credits: "cloud-model-1" },
+            providerCommands: { credits: "cloud-grok" },
+          },
+        },
+        context: { issueId: "issue-2" },
+        now: NOW,
+        fetchImpl: downFetch,
+      });
+      expect(withOverrides.active && withOverrides.enforce && !withOverrides.blocked).toBe(true);
+      if (withOverrides.active && withOverrides.enforce && !withOverrides.blocked) {
+        expect(withOverrides.decision.providerKind).toBe("credits");
+        expect(withOverrides.commandOverride).toBe("cloud-grok");
+        expect(withOverrides.modelOverride).toBe("cloud-model-1");
+        expect(withOverrides.envOverrides).toEqual({
+          PAPERCLIP_DYNAMIC_ROUTER_PROVIDER: "credits",
+          PAPERCLIP_DYNAMIC_ROUTER_PROVIDER_KIND: "credits",
+        });
+      }
+
+      const withoutOverrides = await resolveDynamicRoute({
+        config: {
+          dynamicRouter: {
+            enabled: true,
+            enforce: true,
+            mode: "smart",
+            ...files,
+            creditsPath,
+          },
+        },
+        context: { issueId: "issue-2" },
+        now: NOW,
+        fetchImpl: downFetch,
+      });
+      expect(withoutOverrides.active && withoutOverrides.enforce && !withoutOverrides.blocked).toBe(true);
+      if (withoutOverrides.active && withoutOverrides.enforce && !withoutOverrides.blocked) {
+        expect(withoutOverrides.commandOverride).toBeUndefined();
+        expect(withoutOverrides.modelOverride).toBeUndefined();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles null context without throwing", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dispatch-null-ctx-"));
+    try {
+      const files = writeFixtureFiles(dir);
+      const outcome = await resolveDynamicRoute({
+        config: {
+          dynamicRouter: {
+            enabled: true,
+            enforce: false,
+            mode: "local-only",
+            ...files,
+          },
+        },
+        context: null as unknown as Record<string, unknown>,
+        now: NOW,
+      });
+      expect(outcome.active).toBe(true);
+      expect(outcome.active && outcome.enforce).toBe(false);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -178,6 +428,7 @@ describe("resolveDynamicRoute", () => {
       expect(waited.active && waited.enforce && waited.blocked).toBe(true);
       if (waited.active && waited.enforce && waited.blocked) {
         expect(waited.decision.kind).toBe("wait");
+        expect(waited.errorCode).toBe("dynamic_router_wait");
       }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
