@@ -46,6 +46,7 @@ import {
   DEFAULT_PAPERCLIP_CONVERSATION_PROMPT_TEMPLATE,
 } from "@paperclipai/adapter-utils/server-utils";
 import { DEFAULT_GROK_LOCAL_MODEL } from "../index.js";
+import { resolveDynamicRoute } from "../router/dispatch.js";
 import { copyBackGrokAuth } from "./grok-auth-copyback.js";
 import { grokHomeHasSession, grokHomeHasUsableAuth, resolveManagedGrokHomeDir, stageGrokHomeForSync } from "./grok-home.js";
 import { isGrokUnknownSessionError, parseGrokJsonl } from "./parse.js";
@@ -262,16 +263,55 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       : DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE,
   );
   const command = asString(config.command, "grok");
-  const model = asString(config.model, DEFAULT_GROK_LOCAL_MODEL).trim();
+  let model = asString(config.model, DEFAULT_GROK_LOCAL_MODEL).trim();
   // No default permission mode: Grok >= 1.0 enforces `dontAsk` as
   // deny-by-default and it overrides --always-approve, so passing it broke
   // every unattended run (the first tool call died with "User cancelled the
   // execution for tool ..."). --always-approve alone is the unattended policy.
   const permissionMode = asString(config.permissionMode, "").trim();
-  const reasoningEffort = asString(config.reasoningEffort, "").trim();
-  const maxTurns = asNumber(config.maxTurns, 0);
+  let reasoningEffort = asString(config.reasoningEffort, "").trim();
+  let maxTurns = asNumber(config.maxTurns, 0);
   const alwaysApprove = asBoolean(config.alwaysApprove, true);
   const disableWebSearch = asBoolean(config.disableWebSearch, true);
+
+  if (config.dynamicRouter) {
+    const routeOutcome = await resolveDynamicRoute({
+      config,
+      context,
+      agentId: agent.id,
+    });
+    if (routeOutcome.active) {
+      await onLog("stdout", `${routeOutcome.logLine}\n`);
+      if (routeOutcome.enforce) {
+        if (routeOutcome.blocked) {
+          const isWait = routeOutcome.decision.kind === "wait";
+          return {
+            exitCode: 1,
+            signal: null,
+            timedOut: false,
+            errorCode: isWait ? "dynamic_router_wait" : "dynamic_router_hold",
+            errorMessage: `dynamic router ${routeOutcome.decision.kind}: ${routeOutcome.decision.reason}`,
+            resultJson: {
+              dynamicRouter: {
+                kind: routeOutcome.decision.kind,
+                reason: routeOutcome.decision.reason,
+                ...(routeOutcome.decision.kind === "wait"
+                  ? { cooldownMs: routeOutcome.decision.cooldownMs }
+                  : {}),
+              },
+            },
+          };
+        }
+        if (routeOutcome.modelOverride) model = routeOutcome.modelOverride;
+        if (routeOutcome.turnBudgetOverride && (maxTurns <= 0 || routeOutcome.turnBudgetOverride < maxTurns)) {
+          maxTurns = routeOutcome.turnBudgetOverride;
+        }
+        if (routeOutcome.effortOverride && !reasoningEffort) {
+          reasoningEffort = routeOutcome.effortOverride;
+        }
+      }
+    }
+  }
 
   const workspaceContext = parseObject(context.paperclipWorkspace);
   const workspaceCwd = asString(workspaceContext.cwd, "");
