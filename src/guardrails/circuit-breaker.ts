@@ -1,0 +1,502 @@
+/**
+ * Fail-fast circuit breaker helpers:
+ * - empty_success: tags exit-0 issue runs that made no progress.
+ * - max_turns_exhausted: tags runs that ended with stopReason="MaxTurns".
+ * - bounded retries: caps consecutive failures per (issueId, errorCode) using
+ *   mode-0600, O_NOFOLLOW state files owned by the current user.
+ * - unblockDescriptor-aware blocking: blocks non-in_review, non-pending-stage
+ *   issues with a valid owner unblockDescriptor before posting a [lead-alert]
+ *   comment (no /interactions POST).
+ */
+import {
+  chmodSync,
+  closeSync,
+  constants,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
+import path from "node:path";
+
+export const EMPTY_SUCCESS_ERROR_CODE = "empty_success";
+export const MAX_TURNS_ERROR_CODE = "max_turns_exhausted";
+export const DEFAULT_MAX_AUTOMATIC_RETRIES = 2;
+const PAPERCLIP_FETCH_TIMEOUT_MS = 5000;
+
+export type FetchLike = (
+  url: string,
+  init?: {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string;
+    signal?: AbortSignal;
+  },
+) => Promise<{
+  ok: boolean;
+  status?: number;
+  json?: () => Promise<unknown>;
+  text?: () => Promise<string>;
+}>;
+
+export interface IssueProgressSnapshot {
+  status: string | null;
+  executionStateStatus: string | null;
+  commentIds: string[];
+  documents: Record<string, string>;
+  interactionIds: string[];
+  stageStamp: string;
+}
+
+export interface RetryCapResult {
+  count: number;
+  tripped: boolean;
+}
+
+export interface BlockIssueResult {
+  blocked: boolean;
+  patchStatus: number | null;
+  patchError: string | null;
+  preservedInReview?: boolean;
+  preservedPendingStage?: boolean;
+  commentPosted?: boolean;
+  reason?: string;
+  error?: string;
+}
+
+interface RetryStateEntry {
+  count: number;
+  updatedAt: string;
+}
+
+type RetryStateMap = Record<string, RetryStateEntry>;
+
+function buildStageStamp(issue: Record<string, unknown> | null | undefined): string {
+  const execPolicy =
+    issue?.executionPolicy && typeof issue.executionPolicy === "object"
+      ? (issue.executionPolicy as Record<string, unknown>)
+      : {};
+  const stages = Array.isArray(execPolicy.stages) ? execPolicy.stages : [];
+  const state =
+    issue?.executionState && typeof issue.executionState === "object"
+      ? (issue.executionState as Record<string, unknown>)
+      : {};
+  const stageBits = stages.map((s) => {
+    const rec = s && typeof s === "object" ? (s as Record<string, unknown>) : {};
+    const decisions = Array.isArray(rec.decisions) ? rec.decisions.length : 0;
+    return `${String(rec.status ?? "")}:${decisions}`;
+  });
+  const approvals = Array.isArray(state.approvals) ? state.approvals.length : 0;
+  const decisions = Array.isArray(state.decisions) ? state.decisions.length : 0;
+  return `${String(state.status ?? "")}|${String(state.currentStageIndex ?? "")}|${approvals}|${decisions}|${stageBits.join(",")}`;
+}
+
+/** Check whether an issue snapshot changed between before and after a run. */
+export function hasCardProgress(
+  before: IssueProgressSnapshot | null | undefined,
+  after: IssueProgressSnapshot | null | undefined,
+): boolean | null {
+  if (!before || !after) return null;
+  if (before.status !== after.status) return true;
+  const beforeComments = new Set(Array.isArray(before.commentIds) ? before.commentIds : []);
+  const afterComments = Array.isArray(after.commentIds) ? after.commentIds : [];
+  if (afterComments.some((id) => !beforeComments.has(id))) return true;
+  const beforeDocs = before.documents && typeof before.documents === "object" ? before.documents : {};
+  const afterDocs = after.documents && typeof after.documents === "object" ? after.documents : {};
+  for (const [key, stamp] of Object.entries(afterDocs)) {
+    if (beforeDocs[key] !== stamp) return true;
+  }
+  const beforeInteractions = new Set(Array.isArray(before.interactionIds) ? before.interactionIds : []);
+  const afterInteractions = Array.isArray(after.interactionIds) ? after.interactionIds : [];
+  if (afterInteractions.some((id) => !beforeInteractions.has(id))) return true;
+  if (before.stageStamp && after.stageStamp && before.stageStamp !== after.stageStamp) return true;
+  return false;
+}
+
+/** Detect an exit-0 run that made no issue progress. */
+export function detectEmptySuccess(input: {
+  result: { exitCode?: number | null; timedOut?: boolean; signal?: string | null; errorCode?: string | null } | null;
+  issueId?: string | null;
+  beforeSnapshot?: IssueProgressSnapshot | null;
+  afterSnapshot?: IssueProgressSnapshot | null;
+  streamCardProgress?: boolean;
+}): { errorCode: typeof EMPTY_SUCCESS_ERROR_CODE; reason: "no_card_progress" | "no_card_progress_in_stream" } | null {
+  const { result, issueId, beforeSnapshot, afterSnapshot, streamCardProgress } = input;
+  if (!issueId || !result || typeof result !== "object") return null;
+  if (result.exitCode !== 0 || result.timedOut || result.signal || result.errorCode) return null;
+  const apiProgress = hasCardProgress(beforeSnapshot, afterSnapshot);
+  if (apiProgress === true) return null;
+  if (apiProgress === false) {
+    return {
+      errorCode: EMPTY_SUCCESS_ERROR_CODE,
+      reason: "no_card_progress",
+    };
+  }
+  if (streamCardProgress === true) return null;
+  return {
+    errorCode: EMPTY_SUCCESS_ERROR_CODE,
+    reason: "no_card_progress_in_stream",
+  };
+}
+
+/** Tag a run whose stopReason is MaxTurns with errorCode="max_turns_exhausted". */
+export function markMaxTurnsExhausted<
+  T extends {
+    exitCode?: number | null;
+    timedOut?: boolean;
+    signal?: string | null;
+    errorCode?: string | null;
+    errorMessage?: string | null;
+    resultJson?: Record<string, unknown> | null;
+  },
+>(result: T): T {
+  if (!result || typeof result !== "object") return result;
+  if (result.errorCode || result.timedOut || result.signal) return result;
+  const stopReason =
+    result.resultJson && typeof result.resultJson === "object"
+      ? result.resultJson.stopReason
+      : undefined;
+  if (stopReason !== "MaxTurns") return result;
+  return {
+    ...result,
+    exitCode: typeof result.exitCode === "number" && result.exitCode !== 0 ? result.exitCode : 1,
+    errorCode: MAX_TURNS_ERROR_CODE,
+    errorMessage: result.errorMessage || `dynamic-adaptor: ${MAX_TURNS_ERROR_CODE}`,
+  };
+}
+
+/** Snapshot issue status, comment IDs, document revisions, and stage stamp from Paperclip API. */
+export async function fetchIssueProgressSnapshot(input: {
+  apiBaseUrl: string;
+  authToken: string;
+  issueId: string;
+  fetchImpl?: FetchLike;
+}): Promise<IssueProgressSnapshot | null> {
+  const { apiBaseUrl, authToken, issueId } = input;
+  const fetchImpl = input.fetchImpl ?? (globalThis.fetch as FetchLike | undefined);
+  if (!apiBaseUrl || !authToken || !issueId || typeof fetchImpl !== "function") return null;
+  const base = apiBaseUrl.replace(/\/+$/, "");
+  const headers = { Authorization: `Bearer ${authToken}` };
+  try {
+    const [issueRes, commentsRes, docsRes, interactionsRes] = await Promise.all([
+      fetchImpl(`${base}/api/issues/${encodeURIComponent(issueId)}`, {
+        headers,
+        signal: AbortSignal.timeout(PAPERCLIP_FETCH_TIMEOUT_MS),
+      }),
+      fetchImpl(`${base}/api/issues/${encodeURIComponent(issueId)}/comments`, {
+        headers,
+        signal: AbortSignal.timeout(PAPERCLIP_FETCH_TIMEOUT_MS),
+      }),
+      fetchImpl(`${base}/api/issues/${encodeURIComponent(issueId)}/documents`, {
+        headers,
+        signal: AbortSignal.timeout(PAPERCLIP_FETCH_TIMEOUT_MS),
+      }),
+      fetchImpl(`${base}/api/issues/${encodeURIComponent(issueId)}/interactions`, {
+        headers,
+        signal: AbortSignal.timeout(PAPERCLIP_FETCH_TIMEOUT_MS),
+      }).catch((): { ok: boolean; json?: () => Promise<unknown> } => ({ ok: false })),
+    ]);
+    if (!issueRes?.ok || typeof issueRes.json !== "function") return null;
+    const issue = (await issueRes.json()) as Record<string, unknown>;
+    const commentsRaw = commentsRes?.ok && typeof commentsRes.json === "function" ? await commentsRes.json() : [];
+    const docsRaw = docsRes?.ok && typeof docsRes.json === "function" ? await docsRes.json() : [];
+    const interactionsRaw =
+      interactionsRes?.ok && typeof interactionsRes.json === "function" ? await interactionsRes.json() : [];
+
+    const commentsList = Array.isArray(commentsRaw)
+      ? commentsRaw
+      : ((commentsRaw as { comments?: unknown[] } | null)?.comments ?? []);
+    const docsList = Array.isArray(docsRaw)
+      ? docsRaw
+      : ((docsRaw as { documents?: unknown[] } | null)?.documents ?? []);
+    const interactionsList = Array.isArray(interactionsRaw)
+      ? interactionsRaw
+      : ((interactionsRaw as { interactions?: unknown[] } | null)?.interactions ?? []);
+
+    const documents: Record<string, string> = {};
+    for (const d of docsList) {
+      if (!d || typeof d !== "object") continue;
+      const doc = d as Record<string, unknown>;
+      const k = typeof doc.key === "string" ? doc.key : typeof doc.id === "string" ? doc.id : "";
+      if (!k) continue;
+      documents[k] = `${String(doc.latestRevisionNumber ?? 0)}:${String(doc.updatedAt ?? "")}`;
+    }
+
+    const execState =
+      issue?.executionState && typeof issue.executionState === "object"
+        ? (issue.executionState as Record<string, unknown>)
+        : null;
+
+    return {
+      status: typeof issue?.status === "string" ? issue.status : null,
+      executionStateStatus: typeof execState?.status === "string" ? execState.status : null,
+      commentIds: commentsList
+        .map((c) => (c && typeof c === "object" ? (c as { id?: unknown }).id : null))
+        .filter((id): id is string => typeof id === "string" && id.length > 0),
+      documents,
+      interactionIds: interactionsList
+        .map((i) => (i && typeof i === "object" ? (i as { id?: unknown }).id : null))
+        .filter((id): id is string => typeof id === "string" && id.length > 0),
+      stageStamp: buildStageStamp(issue),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function resolveIssueStateFile(statePath: string, issueId: string): string {
+  if (statePath.endsWith(".json")) return statePath;
+  const safeId = String(issueId || "unknown").replace(/[^a-zA-Z0-9._-]/g, "_");
+  return path.join(statePath, `${safeId}.json`);
+}
+
+function readRetryState(filePath: string): RetryStateMap {
+  let fd: number;
+  try {
+    fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch {
+    return {};
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) return {};
+    if (typeof process.getuid === "function" && st.uid !== process.getuid()) return {};
+    if ((st.mode & 0o077) !== 0) return {};
+    const parsed = JSON.parse(readFileSync(fd, "utf8")) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as RetryStateMap)
+      : {};
+  } catch {
+    return {};
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function writeRetryState(filePath: string, state: RetryStateMap): boolean {
+  const dir = path.dirname(filePath);
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
+  let fd: number | null = null;
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    try {
+      chmodSync(dir, 0o700);
+    } catch {
+      // best-effort permission hardening on pre-existing dirs
+    }
+    fd = openSync(
+      tmp,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+      0o600,
+    );
+    writeFileSync(fd, JSON.stringify(state, null, 2), "utf8");
+    closeSync(fd);
+    fd = null;
+    renameSync(tmp, filePath);
+    return true;
+  } catch {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close failure
+      }
+    }
+    return false;
+  }
+}
+
+/** Increment consecutive failure count for (issueId, errorCode) and report if retry cap is reached. */
+export function recordFailureAndCheckRetryCap(input: {
+  statePath: string;
+  issueId: string;
+  errorCode: string;
+  maxAutomaticRetries?: number;
+}): RetryCapResult {
+  const { statePath, issueId, errorCode } = input;
+  const maxRetries =
+    typeof input.maxAutomaticRetries === "number" && input.maxAutomaticRetries >= 1
+      ? Math.floor(input.maxAutomaticRetries)
+      : DEFAULT_MAX_AUTOMATIC_RETRIES;
+  if (!statePath || !issueId || !errorCode) {
+    return { count: 0, tripped: false };
+  }
+  const filePath = resolveIssueStateFile(statePath, issueId);
+  const state = readRetryState(filePath);
+  const key = `${issueId}::${errorCode}`;
+  const prev = typeof state[key]?.count === "number" ? state[key].count : 0;
+  const count = prev + 1;
+  state[key] = { count, updatedAt: new Date().toISOString() };
+  writeRetryState(filePath, state);
+  return { count, tripped: count >= maxRetries };
+}
+
+/** Clear failure counters for an issue once a run succeeds with real progress. */
+export function resetRetryCounters(input: { statePath: string; issueId: string }): void {
+  const { statePath, issueId } = input;
+  if (!statePath || !issueId) return;
+  const filePath = resolveIssueStateFile(statePath, issueId);
+  const state = readRetryState(filePath);
+  const prefix = `${issueId}::`;
+  let changed = false;
+  for (const key of Object.keys(state)) {
+    if (key.startsWith(prefix)) {
+      delete state[key];
+      changed = true;
+    }
+  }
+  if (changed) writeRetryState(filePath, state);
+}
+
+/**
+ * After hitting the retry cap, block non-in_review, non-pending-stage issues with
+ * a valid owner unblockDescriptor before posting a [lead-alert] comment.
+ * Never posts /interactions and never echoes authToken.
+ */
+export async function blockIssueAfterRetryCap(input: {
+  apiBaseUrl: string;
+  authToken: string;
+  issueId: string;
+  agentId?: string | null;
+  agentName?: string;
+  errorCode: string;
+  count: number;
+  runId?: string | null;
+  currentStatus?: string | null;
+  executionStateStatus?: string | null;
+  fetchImpl?: FetchLike;
+}): Promise<BlockIssueResult> {
+  const {
+    apiBaseUrl,
+    authToken,
+    issueId,
+    agentId = null,
+    agentName,
+    errorCode,
+    count,
+    runId = null,
+    currentStatus = null,
+    executionStateStatus = null,
+  } = input;
+  const fetchImpl = input.fetchImpl ?? (globalThis.fetch as FetchLike | undefined);
+  if (!apiBaseUrl || !authToken || !issueId || typeof fetchImpl !== "function") {
+    return { blocked: false, patchStatus: null, patchError: null, reason: "missing_api_credentials" };
+  }
+  const base = apiBaseUrl.replace(/\/+$/, "");
+  const headers = {
+    Authorization: `Bearer ${authToken}`,
+    "Content-Type": "application/json",
+  };
+  try {
+    let status = currentStatus;
+    let execStateStatus = executionStateStatus;
+    if (!status) {
+      const getRes = await fetchImpl(`${base}/api/issues/${encodeURIComponent(issueId)}`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+        signal: AbortSignal.timeout(PAPERCLIP_FETCH_TIMEOUT_MS),
+      });
+      if (getRes?.ok && typeof getRes.json === "function") {
+        const issue = (await getRes.json()) as Record<string, unknown>;
+        status = typeof issue?.status === "string" ? issue.status : null;
+        const execState =
+          issue?.executionState && typeof issue.executionState === "object"
+            ? (issue.executionState as Record<string, unknown>)
+            : null;
+        execStateStatus = execStateStatus ?? (typeof execState?.status === "string" ? execState.status : null);
+      }
+    }
+
+    const isInReview = String(status || "").toLowerCase() === "in_review";
+    const hasPendingStage = String(execStateStatus || "").toLowerCase() === "pending";
+    const skipPatch = isInReview || hasPendingStage;
+    let blocked = false;
+    let patchStatus: number | null = null;
+    let patchError: string | null = null;
+
+    if (!skipPatch) {
+      const action =
+        `Circuit breaker tripped for ${agentName || "agent"} after ${count} automatic failures (${errorCode}). Wait for lead review and remediation before resuming.`.slice(
+          0,
+          2000,
+        );
+      const patchPayload = agentId
+        ? { status: "blocked", unblockDescriptor: { owner: { agentId }, action } }
+        : { status: "blocked" };
+      const patchRes = await fetchImpl(`${base}/api/issues/${encodeURIComponent(issueId)}`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify(patchPayload),
+        signal: AbortSignal.timeout(PAPERCLIP_FETCH_TIMEOUT_MS),
+      });
+      patchStatus = typeof patchRes?.status === "number" ? patchRes.status : null;
+      blocked = Boolean(patchRes?.ok);
+      if (!blocked) {
+        let extracted = "";
+        try {
+          if (typeof patchRes?.json === "function") {
+            const errBody = (await patchRes.json()) as Record<string, unknown> | null;
+            extracted =
+              typeof errBody?.error === "string"
+                ? errBody.error
+                : typeof errBody?.message === "string"
+                  ? errBody.message
+                  : errBody != null
+                    ? JSON.stringify(errBody)
+                    : "";
+          } else if (typeof patchRes?.text === "function") {
+            extracted = await patchRes.text();
+          }
+        } catch {
+          try {
+            if (typeof patchRes?.text === "function") extracted = await patchRes.text();
+          } catch {
+            extracted = "";
+          }
+        }
+        const trimmed = String(extracted || "").trim();
+        patchError = trimmed ? trimmed.slice(0, 240) : null;
+      }
+    }
+
+    const metaParts = [
+      `agentId=${agentId ?? "unknown"}`,
+      `errorCode=${errorCode}`,
+      `count=${count}`,
+      `blocked=${blocked}`,
+      ...(runId ? [`runId=${runId}`] : []),
+    ].join(" ");
+
+    const body = isInReview
+      ? `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Card remains in_review; lead intervention required.`
+      : hasPendingStage
+        ? `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Card has an active pending execution stage (status=${status}); skipping PATCH blocked to avoid stage conflict; lead intervention required.`
+        : blocked
+          ? `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Card set to blocked (unblockDescriptor attached) so it is not re-woken; lead review required.`
+          : `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Attempted to set card to blocked but Paperclip returned HTTP ${patchStatus ?? "unknown"}${patchError ? ` (detail: ${patchError})` : ""}; lead intervention required immediately.`;
+
+    const commentRes = await fetchImpl(`${base}/api/issues/${encodeURIComponent(issueId)}/comments`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ body }),
+      signal: AbortSignal.timeout(PAPERCLIP_FETCH_TIMEOUT_MS),
+    });
+
+    return {
+      blocked,
+      patchStatus,
+      patchError,
+      preservedInReview: isInReview,
+      preservedPendingStage: hasPendingStage,
+      commentPosted: Boolean(commentRes?.ok),
+    };
+  } catch (err) {
+    return {
+      blocked: false,
+      patchStatus: null,
+      patchError: null,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}

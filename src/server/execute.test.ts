@@ -1475,4 +1475,113 @@ describe("grok_local execute", () => {
       expect(runProcessMock).not.toHaveBeenCalled();
     });
   });
+
+  describe("guardrails integration", () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+    });
+
+    it("trips loop_detected on 3 consecutive identical tool failures and signals spawned pid", async () => {
+      const root = await makeTempRoot();
+      const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
+      runProcessMock.mockImplementation(async (_runId, _target, _command, _args, options) => {
+        const opts = options as {
+          onSpawn?: (pid: number) => Promise<void>;
+          onLog?: (stream: string, chunk: string) => Promise<void>;
+        };
+        await opts.onSpawn?.(42424);
+        for (let i = 1; i <= 3; i += 1) {
+          await opts.onLog?.(
+            "stdout",
+            `${JSON.stringify({ type: "tool_call", toolCallId: `c${i}`, toolName: "bash", rawInput: { command: "false" } })}\n`,
+          );
+          await opts.onLog?.(
+            "stdout",
+            `${JSON.stringify({ type: "tool_call_update", toolCallId: `c${i}`, status: "failed", rawOutput: { exit_code: 1, output: "err" } })}\n`,
+          );
+        }
+        return makeSuccessfulRunResult();
+      });
+
+      const ctx = await makeCtx("run-guardrails-loop", root);
+      ctx.config = { cwd: root, guardrails: { enabled: true, emptySuccessEnabled: false } };
+      const res = await execute(ctx);
+      expect(res.exitCode).toBe(1);
+      expect(res.errorCode).toBe("loop_detected");
+      expect(killSpy).toHaveBeenCalledWith(42424, "SIGTERM");
+    });
+
+    it("trips context_thrash on 2 auto_compact_started events", async () => {
+      const root = await makeTempRoot();
+      runProcessMock.mockImplementation(async (_runId, _target, _command, _args, options) => {
+        const opts = options as { onLog?: (stream: string, chunk: string) => Promise<void> };
+        await opts.onLog?.("stdout", `${JSON.stringify({ type: "auto_compact_started", percentage: 91 })}\n`);
+        await opts.onLog?.("stdout", `${JSON.stringify({ type: "auto_compact_started", percentage: 94 })}\n`);
+        return makeSuccessfulRunResult();
+      });
+
+      const ctx = await makeCtx("run-guardrails-thrash", root);
+      ctx.config = { cwd: root, guardrails: { enabled: true, emptySuccessEnabled: false } };
+      const res = await execute(ctx);
+      expect(res.exitCode).toBe(1);
+      expect(res.errorCode).toBe("context_thrash");
+    });
+
+    it("tags empty_success and blocks with unblockDescriptor + [lead-alert] when retry cap trips", async () => {
+      const root = await makeTempRoot();
+      const retryDir = path.join(root, "retries");
+      const calls: Array<{ url: string; method?: string; body?: string }> = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string, init?: { method?: string; body?: string }) => {
+          calls.push({ url: String(url), method: init?.method, body: init?.body });
+          if (String(url).endsWith("/comments") && !init?.method) {
+            return { ok: true, status: 200, json: async () => [] };
+          }
+          if (String(url).endsWith("/documents") || String(url).endsWith("/interactions")) {
+            return { ok: true, status: 200, json: async () => [] };
+          }
+          if (init?.method === "PATCH" || init?.method === "POST") {
+            return { ok: true, status: 200, json: async () => ({}) };
+          }
+          return { ok: true, status: 200, json: async () => ({ status: "in_progress", executionState: null }) };
+        }),
+      );
+      runProcessMock.mockImplementation(async () => makeSuccessfulRunResult());
+
+      const makeRunCtx = async (runId: string) => {
+        const ctx = await makeCtx(runId, root);
+        ctx.context = { issueId: "issue-cb-1" };
+        ctx.config = {
+          cwd: root,
+          guardrails: {
+            enabled: true,
+            emptySuccessEnabled: true,
+            maxAutomaticRetries: 2,
+            retryStatePath: retryDir,
+            apiBaseUrl: "http://127.0.0.1:3100",
+          },
+        };
+        return ctx;
+      };
+
+      const r1 = await execute(await makeRunCtx("run-cb-1"));
+      expect(r1.exitCode).toBe(1);
+      expect(r1.errorCode).toBe("empty_success");
+      expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+
+      const r2 = await execute(await makeRunCtx("run-cb-2"));
+      expect(r2.exitCode).toBe(1);
+      expect(r2.errorCode).toBe("empty_success");
+      const patchCall = calls.find((c) => c.method === "PATCH");
+      expect(patchCall).toBeDefined();
+      expect(JSON.parse(patchCall?.body ?? "{}")).toMatchObject({
+        status: "blocked",
+        unblockDescriptor: { owner: { agentId: "agent-1" } },
+      });
+      const commentCall = calls.find((c) => c.method === "POST" && c.url.endsWith("/comments"));
+      expect(commentCall?.body).toContain("[lead-alert]");
+    });
+  });
 });
