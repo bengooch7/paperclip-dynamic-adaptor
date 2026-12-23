@@ -41,10 +41,60 @@ interface ClassificationStoreFile {
   by_identifier?: Record<string, string>;
 }
 
+function normalizeClassification(raw: unknown): CardClassification | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.id !== "string" || !obj.id.trim()) return null;
+  if (typeof obj.identifier !== "string" || !obj.identifier.trim()) return null;
+  if (typeof obj.contentHash !== "string" || !obj.contentHash.trim()) return null;
+
+  const rawSize = String(obj.size ?? "general") as CardSize;
+  const size: CardSize = VALID_SIZES.has(rawSize) ? rawSize : "general";
+  const rawWorkType = String(obj.workType ?? "general") as WorkType;
+  const workType: WorkType = VALID_WORK_TYPES.has(rawWorkType) ? rawWorkType : "general";
+  const rawPriority = String(obj.priority ?? "medium") as Priority;
+  const priority: Priority = VALID_PRIORITIES.has(rawPriority) ? rawPriority : "medium";
+  const rawSensitivity = String(obj.sensitivity ?? "unknown") as Sensitivity;
+  const sensitivity: Sensitivity =
+    rawSensitivity in SENSITIVITY_RANK ? rawSensitivity : "unknown";
+  const piiCategories = Array.isArray(obj.piiCategories)
+    ? obj.piiCategories.filter((c): c is string => typeof c === "string" && c.trim().length > 0)
+    : [];
+  const estTokens = Number.isFinite(Number(obj.estTokens))
+    ? Math.max(0, Math.floor(Number(obj.estTokens)))
+    : SIZE_TOKENS[size];
+  const turnBudget = Number.isFinite(Number(obj.turnBudget))
+    ? Math.max(1, Math.floor(Number(obj.turnBudget)))
+    : 30;
+
+  return {
+    id: obj.id,
+    identifier: obj.identifier,
+    contentHash: obj.contentHash,
+    ...(typeof obj.fullDescriptionRead === "boolean"
+      ? { fullDescriptionRead: obj.fullDescriptionRead }
+      : {}),
+    ...(obj.issueUpdatedAt === null || typeof obj.issueUpdatedAt === "string"
+      ? { issueUpdatedAt: obj.issueUpdatedAt }
+      : {}),
+    size,
+    estTokens,
+    workType,
+    securityInfra: Boolean(obj.securityInfra),
+    priority,
+    sensitivity,
+    piiCategories,
+    turnBudget,
+    source: typeof obj.source === "string" && obj.source.trim() ? obj.source : "unknown",
+    classifiedAt: typeof obj.classifiedAt === "string" ? obj.classifiedAt : "",
+  };
+}
+
 /**
  * Safely read one entry from a local mode-0600 classification store.
  * Opens with O_NOFOLLOW, verifies regular file, owner match, and no group/world
- * write/read permissions. Returns null on any missing or invalid input (fail-open).
+ * write/read permissions. Validates enums and fails closed on sensitivity.
+ * Returns null on any missing or invalid file/entry.
  */
 export function readCardClassification(
   storePath: string,
@@ -68,9 +118,9 @@ export function readCardClassification(
       return null;
     }
     const direct = parsed.by_id[idOrIdentifier];
-    if (direct && typeof direct === "object") return direct;
+    if (direct && typeof direct === "object") return normalizeClassification(direct);
     const mappedId = parsed.by_identifier?.[idOrIdentifier];
-    if (mappedId && parsed.by_id[mappedId]) return parsed.by_id[mappedId];
+    if (mappedId && parsed.by_id[mappedId]) return normalizeClassification(parsed.by_id[mappedId]);
     return null;
   } catch {
     return null;

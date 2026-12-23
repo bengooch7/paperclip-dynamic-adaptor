@@ -41,9 +41,10 @@ export function selectEffort(
   workType: WorkType,
   policy: RouterPolicy,
 ): EffortLevel {
-  const exact = policy.effortRules.find((r) => r.size === size && r.workType === workType);
+  const rules = Array.isArray(policy?.effortRules) ? policy.effortRules : [];
+  const exact = rules.find((r) => r && r.size === size && r.workType === workType);
   if (exact) return exact.effort;
-  const bySize = policy.effortRules.find((r) => r.size === size && !r.workType);
+  const bySize = rules.find((r) => r && r.size === size && !r.workType);
   if (bySize) return bySize.effort;
   return size === "light" ? "low" : "medium";
 }
@@ -149,7 +150,9 @@ export function route(
     (p) => p && p.enabled !== false,
   );
   const precedence = Array.isArray(policy.fallbackPrecedence) ? policy.fallbackPrecedence : [];
-  const eligibleLocalHosts = selectEligibleLocalHosts(profile, snapshot, policy, nowMs);
+  const eligibleLocalHosts = selectEligibleLocalHosts(profile, snapshot ?? { localHosts: [], subscriptions: [], credits: [] }, policy, nowMs);
+  const safeSubscriptions = Array.isArray(snapshot?.subscriptions) ? snapshot.subscriptions : [];
+  const safeCredits = Array.isArray(snapshot?.credits) ? snapshot.credits : [];
   const ignoreReserve = resolveBoolOverride(job.overrides?.ignoreReserve, policy.ignoreReserve);
 
   const paceList: PaceEvaluation[] = [];
@@ -192,7 +195,7 @@ export function route(
           maskReason = "no-eligible-local-host";
         }
       } else if (provider.kind === "subscription") {
-        const subReading = (snapshot.subscriptions ?? []).find((s) => s.id === provider.id);
+        const subReading = safeSubscriptions.find((s) => s && s.id === provider.id);
         const pace = computeSubscriptionPaceMultiplier(
           provider,
           subReading,
@@ -231,7 +234,7 @@ export function route(
           mask = 0;
           maskReason = `sensitivity-${profile.sensitivity}`;
         } else {
-          const credReading = (snapshot.credits ?? []).find((c) => c.id === provider.id);
+          const credReading = safeCredits.find((c) => c && c.id === provider.id);
           const limitedUntil = parseMs(credReading?.rateLimitedUntil);
           if (!credReading || !isFresh(credReading.readAt, nowMs, policy.maxReadingAgeMs)) {
             mask = 0;

@@ -60,6 +60,46 @@ describe("readCardClassification", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("coerces malformed sensitivity and enum fields fail-closed to unknown/defaults", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "router-cls-bad-"));
+    try {
+      const storePath = path.join(dir, "card-classifications.json");
+      fs.writeFileSync(
+        storePath,
+        JSON.stringify({
+          version: 1,
+          by_id: {
+            "bad-1": {
+              id: "bad-1",
+              identifier: "TASK-999",
+              contentHash: "b".repeat(64),
+              size: "gigantic",
+              workType: "mystery",
+              priority: "urgentish",
+              sensitivity: "definitely-safe",
+              piiCategories: ["email", 42, ""],
+              turnBudget: "oops",
+              source: "local-llm",
+              classifiedAt: "2026-12-22T18:00:00Z",
+            },
+          },
+        }),
+        { mode: 0o600 },
+      );
+
+      const loaded = readCardClassification(storePath, "bad-1");
+      expect(loaded).not.toBeNull();
+      expect(loaded?.sensitivity).toBe("unknown");
+      expect(loaded?.size).toBe("general");
+      expect(loaded?.workType).toBe("general");
+      expect(loaded?.priority).toBe("medium");
+      expect(loaded?.piiCategories).toEqual(["email"]);
+      expect(loaded?.turnBudget).toBe(30);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("mergeSensitivity and resolveJobProfile", () => {

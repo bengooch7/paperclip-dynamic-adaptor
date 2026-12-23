@@ -350,4 +350,14 @@ describe("dynamic router engine", () => {
       expect(d.providerId).toBe("sub-primary");
     }
   });
+
+  it("never throws when effortRules or optional snapshot arrays are omitted", () => {
+    const partialPolicy = { ...basePolicy(), effortRules: undefined } as unknown as RouterPolicy;
+    const partialSnapshot = {} as unknown as Snapshot;
+    expect(() =>
+      route({ id: "j-9", mode: "smart", size: "light", sensitivity: "no" }, partialSnapshot, partialPolicy, NOW),
+    ).not.toThrow();
+    const d = route({ id: "j-9", mode: "smart", size: "light", sensitivity: "no" }, partialSnapshot, partialPolicy, NOW);
+    expect(d.kind).toBe("wait");
+  });
 });

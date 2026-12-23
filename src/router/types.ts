@@ -137,7 +137,7 @@ export interface ChannelTriplet {
 }
 
 export interface StepBucket {
-  /** Inclusive upper-bound breakpoint not applied; matches first bucket where value < maxExclusive, or last open bucket. */
+  /** Inclusive lower-bound breakpoint; matches the highest bucket where value >= minInclusive (or lowest bucket if below all breakpoints). */
   minInclusive: number;
   scores: ChannelTriplet;
 }
