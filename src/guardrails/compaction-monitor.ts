@@ -222,3 +222,53 @@ export function createCompactionMonitor(
     }),
   };
 }
+
+export interface CardProgressTracker {
+  feed: (chunk: string) => boolean;
+  flush: () => boolean;
+  hasProgress: () => boolean;
+}
+
+/**
+ * Independent line-buffered tracker for mutating issue tool calls in streaming-json stdout.
+ * Keeps `empty_success` fallback accurate even when compactionMonitor is disabled.
+ */
+export function createCardProgressTracker(): CardProgressTracker {
+  let buffer = "";
+  let progress = false;
+
+  function processLine(line: string): void {
+    if (progress) return;
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) return;
+    try {
+      const ev = JSON.parse(trimmed) as Record<string, unknown>;
+      if (isCardProgressToolCall(ev)) progress = true;
+    } catch {
+      // ignore malformed lines
+    }
+  }
+
+  return {
+    feed(chunk: string): boolean {
+      if (progress || typeof chunk !== "string" || chunk.length === 0) return progress;
+      buffer += chunk;
+      let idx = buffer.indexOf("\n");
+      while (idx !== -1) {
+        processLine(buffer.slice(0, idx));
+        buffer = buffer.slice(idx + 1);
+        idx = buffer.indexOf("\n");
+      }
+      return progress;
+    },
+    flush(): boolean {
+      if (buffer.length > 0) {
+        const rem = buffer;
+        buffer = "";
+        processLine(rem);
+      }
+      return progress;
+    },
+    hasProgress: () => progress,
+  };
+}

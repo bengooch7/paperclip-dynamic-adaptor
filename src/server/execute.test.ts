@@ -1583,5 +1583,102 @@ describe("grok_local execute", () => {
       const commentCall = calls.find((c) => c.method === "POST" && c.url.endsWith("/comments"));
       expect(commentCall?.body).toContain("[lead-alert]");
     });
+
+    it("tags real Grok 1.0.41 max_turns_reached exits and counts them toward retry-cap blocking", async () => {
+      const root = await makeTempRoot();
+      const retryDir = path.join(root, "retries-mt");
+      const calls: Array<{ url: string; method?: string; body?: string }> = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string, init?: { method?: string; body?: string }) => {
+          calls.push({ url: String(url), method: init?.method, body: init?.body });
+          if (String(url).endsWith("/comments") && !init?.method) {
+            return { ok: true, status: 200, json: async () => [] };
+          }
+          if (String(url).endsWith("/documents") || String(url).endsWith("/interactions")) {
+            return { ok: true, status: 200, json: async () => [] };
+          }
+          if (init?.method === "PATCH" || init?.method === "POST") {
+            return { ok: true, status: 200, json: async () => ({}) };
+          }
+          return { ok: true, status: 200, json: async () => ({ status: "in_progress", executionState: null }) };
+        }),
+      );
+      runProcessMock.mockImplementation(async () => ({
+        pid: null,
+        startedAt: new Date().toISOString(),
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        stdout: `${JSON.stringify({ type: "max_turns_reached" })}\n${JSON.stringify({ type: "end", stopReason: "cancelled", sessionId: "sess-mt" })}\n`,
+        stderr: "Error: max turns reached\n",
+      }));
+
+      const makeRunCtx = async (runId: string) => {
+        const ctx = await makeCtx(runId, root);
+        ctx.context = { issueId: "issue-real-id", taskId: "task-other-id" };
+        ctx.config = {
+          cwd: root,
+          guardrails: {
+            enabled: true,
+            emptySuccessEnabled: true,
+            maxAutomaticRetries: 2,
+            retryStatePath: retryDir,
+            apiBaseUrl: "http://127.0.0.1:3100",
+          },
+        };
+        return ctx;
+      };
+
+      const r1 = await execute(await makeRunCtx("run-mt-1"));
+      expect(r1.exitCode).toBe(1);
+      expect(r1.errorCode).toBe("max_turns_exhausted");
+      expect(calls.some((c) => c.url.includes("/api/issues/issue-real-id"))).toBe(true);
+      expect(calls.some((c) => c.url.includes("/api/issues/task-other-id"))).toBe(false);
+
+      const r2 = await execute(await makeRunCtx("run-mt-2"));
+      expect(r2.exitCode).toBe(1);
+      expect(r2.errorCode).toBe("max_turns_exhausted");
+      const patchCall = calls.find((c) => c.method === "PATCH");
+      expect(patchCall?.url).toContain("/api/issues/issue-real-id");
+      expect(JSON.parse(patchCall?.body ?? "{}")).toMatchObject({
+        status: "blocked",
+        unblockDescriptor: { owner: { agentId: "agent-1" } },
+      });
+    });
+
+    it("tracks streamCardProgress even when compactionMonitor is disabled", async () => {
+      const root = await makeTempRoot();
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => {
+          throw new Error("snapshot offline");
+        }),
+      );
+      runProcessMock.mockImplementation(async (_runId, _target, _command, _args, options) => {
+        const opts = options as { onLog?: (stream: string, chunk: string) => Promise<void> };
+        await opts.onLog?.(
+          "stdout",
+          `${JSON.stringify({ type: "tool_call", toolCallId: "p1", toolName: "bash", rawInput: { command: "paperclipai issue comment issue-1 --body ok" } })}\n`,
+        );
+        return makeSuccessfulRunResult();
+      });
+
+      const ctx = await makeCtx("run-progress-no-compaction", root);
+      ctx.context = { issueId: "issue-progress-1" };
+      ctx.config = {
+        cwd: root,
+        guardrails: {
+          enabled: true,
+          emptySuccessEnabled: true,
+          compactionMonitor: { enabled: false },
+          apiBaseUrl: "http://127.0.0.1:3100",
+        },
+      };
+
+      const res = await execute(ctx);
+      expect(res.exitCode).toBe(0);
+      expect(res.errorCode).toBeUndefined();
+    });
   });
 });

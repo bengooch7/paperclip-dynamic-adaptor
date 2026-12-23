@@ -41,17 +41,62 @@ describe("circuit-breaker", () => {
     expect(progressed).toBeNull();
   });
 
-  it("tags MaxTurns stopReason with max_turns_exhausted", () => {
-    const marked = markMaxTurnsExhausted<{
+  it("tags real Grok CLI 1.0.41 turn-cap exits with max_turns_exhausted and leaves other failures untouched", () => {
+    const byStderr = markMaxTurnsExhausted<{
+      exitCode: number;
+      errorCode?: string | null;
+      errorMessage?: string | null;
+      resultJson: Record<string, unknown>;
+    }>({
+      exitCode: 1,
+      errorMessage: "Error: max turns reached",
+      resultJson: {
+        stopReason: "cancelled",
+        stderr: "some warning\nError: max turns reached\r\n\n",
+      },
+    });
+    expect(byStderr.exitCode).toBe(1);
+    expect(byStderr.errorCode).toBe(MAX_TURNS_ERROR_CODE);
+    expect(byStderr.errorMessage).toBe("Error: max turns reached");
+    expect(byStderr.resultJson.stopReason).toBe("cancelled");
+
+    const byStdout = markMaxTurnsExhausted<{
+      exitCode: number;
+      errorCode?: string | null;
+      resultJson: Record<string, unknown>;
+    }>(
+      {
+        exitCode: 1,
+        resultJson: { stopReason: "cancelled", stderr: "" },
+      },
+      {
+        stdout: `${JSON.stringify({ type: "max_turns_reached" })}\n${JSON.stringify({ type: "end", stopReason: "cancelled" })}\n`,
+      },
+    );
+    expect(byStdout.errorCode).toBe(MAX_TURNS_ERROR_CODE);
+
+    const tokenLimit = markMaxTurnsExhausted<{
       exitCode: number;
       errorCode?: string | null;
       resultJson: Record<string, unknown>;
     }>({
-      exitCode: 0,
-      resultJson: { stopReason: "MaxTurns" },
+      exitCode: 1,
+      resultJson: { stopReason: "cancelled", stderr: "Error: max tokens reached\n" },
     });
-    expect(marked.exitCode).toBe(1);
-    expect(marked.errorCode).toBe(MAX_TURNS_ERROR_CODE);
+    expect(tokenLimit.errorCode).toBeUndefined();
+
+    const exitZero = markMaxTurnsExhausted<{
+      exitCode: number;
+      errorCode?: string | null;
+      resultJson: Record<string, unknown>;
+    }>(
+      {
+        exitCode: 0,
+        resultJson: { stopReason: "cancelled", stderr: "Error: max turns reached\n" },
+      },
+      { stdout: `${JSON.stringify({ type: "max_turns_reached" })}\n` },
+    );
+    expect(exitZero.errorCode).toBeUndefined();
   });
 
   it("tracks retry counts in mode-0600 files, rejects symlinks, and resets on success", () => {
@@ -101,6 +146,23 @@ describe("circuit-breaker", () => {
         maxAutomaticRetries: 2,
       });
       expect(r3.count).toBe(1);
+
+      // A .json retryStatePath inside a pre-existing shared dir must not chmod the parent dir.
+      const sharedDir = fs.mkdtempSync(path.join(os.tmpdir(), "cb-shared-"));
+      try {
+        fs.chmodSync(sharedDir, 0o755);
+        const jsonPath = path.join(sharedDir, "retries.json");
+        recordFailureAndCheckRetryCap({
+          statePath: jsonPath,
+          issueId: "issue-shared",
+          errorCode: "loop_detected",
+          maxAutomaticRetries: 2,
+        });
+        expect(fs.statSync(sharedDir).mode & 0o777).toBe(0o755);
+        expect(fs.statSync(jsonPath).mode & 0o777).toBe(0o600);
+      } finally {
+        fs.rmSync(sharedDir, { recursive: true, force: true });
+      }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

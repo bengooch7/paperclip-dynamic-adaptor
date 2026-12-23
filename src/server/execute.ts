@@ -52,6 +52,7 @@ import {
   LOOP_DETECTED_ERROR_CODE,
   MAX_TURNS_ERROR_CODE,
   blockIssueAfterRetryCap,
+  createCardProgressTracker,
   createCompactionMonitor,
   createStuckDetector,
   detectEmptySuccess,
@@ -734,6 +735,10 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
               onTrip: () => stopForGuardrail(),
             })
           : null;
+      const cardProgressTracker =
+        guardrailsConfig && guardrailsConfig.emptySuccessEnabled
+          ? createCardProgressTracker()
+          : null;
       let spawnedPid: number | null = null;
       let killedForGuardrail = false;
       let sawStdoutLogChunks = false;
@@ -775,6 +780,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
                 sawStdoutLogChunks = true;
                 stuckDetector?.feed(chunk);
                 compactionMonitor?.feed(chunk);
+                cardProgressTracker?.feed(chunk);
               }
               return onLog(stream, chunk);
             }
@@ -798,13 +804,17 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         if (!sawStdoutLogChunks && proc.stdout) {
           stuckDetector?.feed(proc.stdout);
           compactionMonitor?.feed(proc.stdout);
+          cardProgressTracker?.feed(proc.stdout);
         }
         stuckDetector?.flush();
         compactionMonitor?.flush();
+        cardProgressTracker?.flush();
         stuckTrip = stuckDetector?.getState().tripped ?? null;
         const compactionState = compactionMonitor?.getState();
         compactionTrip = compactionState?.tripped ?? null;
-        streamCardProgress = compactionState?.streamCardProgress ?? false;
+        streamCardProgress = Boolean(
+          cardProgressTracker?.hasProgress() || compactionState?.streamCardProgress,
+        );
       }
 
       return {
@@ -889,7 +899,19 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       };
     };
 
-    const guardrailIssueId = wakeTaskId;
+    const guardrailIssueId: string | null = (() => {
+      if (typeof context.issueId === "string" && context.issueId.trim().length > 0) {
+        return context.issueId.trim();
+      }
+      if (context.issue && typeof context.issue === "object") {
+        const nestedId = (context.issue as { id?: unknown }).id;
+        if (typeof nestedId === "string" && nestedId.trim().length > 0) return nestedId.trim();
+      }
+      if (typeof context.taskId === "string" && context.taskId.trim().length > 0) {
+        return context.taskId.trim();
+      }
+      return null;
+    })();
     const guardrailApiBaseUrl =
       guardrailsConfig?.apiBaseUrl ?? env.PAPERCLIP_API_URL ?? process.env.PAPERCLIP_API_URL ?? "";
     const beforeSnapshot: IssueProgressSnapshot | null =
@@ -940,7 +962,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
           `[guardrails] errorCode=${CONTEXT_THRASH_ERROR_CODE} reason=${compactionTrip.reason} compactions=${compactionTrip.compactionCount}\n`,
         );
       } else {
-        finalResult = markMaxTurnsExhausted(finalResult);
+        finalResult = markMaxTurnsExhausted(finalResult, { stdout: attempt.proc.stdout });
         if (finalResult !== baseResult) {
           await onLog("stderr", `[guardrails] errorCode=${MAX_TURNS_ERROR_CODE}\n`);
         }

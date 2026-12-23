@@ -12,6 +12,7 @@ import {
   chmodSync,
   closeSync,
   constants,
+  existsSync,
   fstatSync,
   mkdirSync,
   openSync,
@@ -23,6 +24,7 @@ import path from "node:path";
 
 export const EMPTY_SUCCESS_ERROR_CODE = "empty_success";
 export const MAX_TURNS_ERROR_CODE = "max_turns_exhausted";
+export const MAX_TURNS_STDERR_LINE = "Error: max turns reached";
 export const DEFAULT_MAX_AUTOMATIC_RETRIES = 2;
 const PAPERCLIP_FETCH_TIMEOUT_MS = 5000;
 
@@ -141,7 +143,42 @@ export function detectEmptySuccess(input: {
   };
 }
 
-/** Tag a run whose stopReason is MaxTurns with errorCode="max_turns_exhausted". */
+/** Last non-empty line of text. Trailing CR is stripped from each line. */
+export function lastNonEmptyLine(text: unknown): string | null {
+  if (typeof text !== "string") return null;
+  const lines = text.split("\n");
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i].replace(/\r+$/, "");
+    if (line.trim() !== "") return line;
+  }
+  return null;
+}
+
+/** True when stdout JSONL contains a `{"type":"max_turns_reached"}` event. */
+export function hasMaxTurnsReachedEvent(stdout: unknown): boolean {
+  if (typeof stdout !== "string" || stdout.length === 0) return false;
+  for (const line of stdout.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{") || !trimmed.includes("max_turns_reached")) continue;
+    try {
+      const ev = JSON.parse(trimmed) as { type?: unknown } | null;
+      if (ev && typeof ev === "object" && ev.type === "max_turns_reached") return true;
+    } catch {
+      // ignore malformed lines
+    }
+  }
+  return false;
+}
+
+/**
+ * Tag a Grok CLI turn-cap failure with errorCode="max_turns_exhausted" so bounded
+ * max-turn continuation and retry-cap blocking apply.
+ *
+ * Matches real Grok CLI 1.0.41 turn-cap exits: exitCode === 1, not timed out,
+ * no signal, no existing errorCode, and either the last non-empty stderr line
+ * equals MAX_TURNS_STDERR_LINE or stdout emitted `{"type":"max_turns_reached"}`.
+ * Preserves exitCode, errorMessage, resultJson, usage, and session fields.
+ */
 export function markMaxTurnsExhausted<
   T extends {
     exitCode?: number | null;
@@ -151,20 +188,22 @@ export function markMaxTurnsExhausted<
     errorMessage?: string | null;
     resultJson?: Record<string, unknown> | null;
   },
->(result: T): T {
+>(
+  result: T,
+  options?: { stdout?: string; sawMaxTurnsReachedEvent?: boolean },
+): T {
   if (!result || typeof result !== "object") return result;
-  if (result.errorCode || result.timedOut || result.signal) return result;
-  const stopReason =
+  if (result.exitCode !== 1 || result.timedOut || result.signal) return result;
+  if (result.errorCode) return result;
+  const stderr =
     result.resultJson && typeof result.resultJson === "object"
-      ? result.resultJson.stopReason
+      ? result.resultJson.stderr
       : undefined;
-  if (stopReason !== "MaxTurns") return result;
-  return {
-    ...result,
-    exitCode: typeof result.exitCode === "number" && result.exitCode !== 0 ? result.exitCode : 1,
-    errorCode: MAX_TURNS_ERROR_CODE,
-    errorMessage: result.errorMessage || `dynamic-adaptor: ${MAX_TURNS_ERROR_CODE}`,
-  };
+  const matchedStderr = lastNonEmptyLine(stderr) === MAX_TURNS_STDERR_LINE;
+  const matchedStdout =
+    options?.sawMaxTurnsReachedEvent === true || hasMaxTurnsReachedEvent(options?.stdout);
+  if (!matchedStderr && !matchedStdout) return result;
+  return { ...result, errorCode: MAX_TURNS_ERROR_CODE };
 }
 
 /** Snapshot issue status, comment IDs, document revisions, and stage stamp from Paperclip API. */
@@ -280,11 +319,14 @@ function writeRetryState(filePath: string, state: RetryStateMap): boolean {
   const tmp = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
   let fd: number | null = null;
   try {
+    const dirExisted = existsSync(dir);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    try {
-      chmodSync(dir, 0o700);
-    } catch {
-      // best-effort permission hardening on pre-existing dirs
+    if (!dirExisted) {
+      try {
+        chmodSync(dir, 0o700);
+      } catch {
+        // best-effort permission hardening on newly created dirs
+      }
     }
     fd = openSync(
       tmp,
