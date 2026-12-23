@@ -86,3 +86,6 @@ export { decideGrokAuthMerge } from "./grok-auth-merge-decision.js";
 export { parseGrokAuthPayload, hasUsableGrokAuthValue } from "./grok-home.js";
 
 export { copyBackGrokAuth } from "./grok-auth-copyback.js";
+
+export { createServerAdapter, GROK_DYNAMIC_ADAPTER_TYPE } from "./plugin.js";
+export type { CreateServerAdapterOptions } from "./plugin.js";

@@ -71,3 +71,11 @@ Runtime guardrails are opt-in via `config.guardrails` (`enabled: true`). When om
 - **Compaction monitor** (`compactionMonitor`): Trips `errorCode: "context_thrash"` on 2 `auto_compact_started` events or when compaction frees less than 10% of prompt context tokens.
 - **Circuit breaker** (`emptySuccessEnabled`, `maxAutomaticRetries`, `retryStatePath`, `blockOnRetryCap`): Tags `empty_success` (exit 0 without issue progress) and `max_turns_exhausted`, tracks per-`(issueId, errorCode)` failures in mode-`0600` `O_NOFOLLOW` state files, and after reaching the retry cap blocks non-`in_review`, non-pending-stage issues with a valid `unblockDescriptor` before posting a `[lead-alert]` comment.
 - **Tool-output cap** (`./guardrails`): Exported `capToolOutput()` / `writeSpillFile()` library helpers enforce UTF-8-safe byte caps and spill full outputs to mode-`0600` files under a mode-`0700` run-scoped directory using `O_CREAT | O_EXCL | O_NOFOLLOW`. The adapter does not install a Grok CLI `PostToolUse` hook automatically at runtime; wire these helpers into your host `PostToolUse` hook if you want automatic tool-output capping.
+
+## External Adapter Plugin (`createServerAdapter`)
+
+This package exports `createServerAdapter()` from its Node root entry (`./dist/server/plugin.js`, keeping `./dist/index.js` and `./dist/ui/index.js` browser-safe):
+
+- By default it registers under adapter type **`grok_dynamic`** so it can load alongside the built-in `grok_local` adapter during canary rollouts.
+- Override the type with `createServerAdapter({ type })` or `PAPERCLIP_DYNAMIC_ADAPTER_TYPE`.
+- Build with `npm ci && npm run build`, then register the package directory with Paperclip via `POST /api/adapters/install` (`{ "packageName": "/abs/path/to/paperclip-dynamic-adaptor", "isLocalPath": true }`).
