@@ -46,6 +46,7 @@ import {
   DEFAULT_PAPERCLIP_CONVERSATION_PROMPT_TEMPLATE,
 } from "@paperclipai/adapter-utils/server-utils";
 import { DEFAULT_GROK_LOCAL_MODEL } from "../index.js";
+import { resolveDynamicRoute } from "../router/dispatch.js";
 import { copyBackGrokAuth } from "./grok-auth-copyback.js";
 import { grokHomeHasSession, grokHomeHasUsableAuth, resolveManagedGrokHomeDir, stageGrokHomeForSync } from "./grok-home.js";
 import { isGrokUnknownSessionError, parseGrokJsonl } from "./parse.js";
@@ -246,6 +247,17 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   return result!;
 }
 
+function sanitizeRouterErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const redacted = raw
+    .replace(/\s+/g, " ")
+    .replace(/Bearer\s+\S+/gi, "Bearer [REDACTED]")
+    .replace(/\b(api[_-]?key|token|secret|password|authorization)\s*[:=]\s*\S+/gi, "$1=[REDACTED]")
+    .replace(/:\/\/[^/\s@]+@/g, "://[REDACTED]@")
+    .trim();
+  return redacted.length > 240 ? `${redacted.slice(0, 240)}...` : redacted;
+}
+
 async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const providerStop = createProviderStoppedBoundary(ctx.onProviderStopped);
   const { runId, agent, runtime, config, context, onLog, onMeta, onSpawn, authToken } = ctx;
@@ -261,17 +273,79 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       ? DEFAULT_PAPERCLIP_CONVERSATION_PROMPT_TEMPLATE
       : DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE,
   );
-  const command = asString(config.command, "grok");
-  const model = asString(config.model, DEFAULT_GROK_LOCAL_MODEL).trim();
+  let command = asString(config.command, "grok");
+  let model = asString(config.model, DEFAULT_GROK_LOCAL_MODEL).trim();
   // No default permission mode: Grok >= 1.0 enforces `dontAsk` as
   // deny-by-default and it overrides --always-approve, so passing it broke
   // every unattended run (the first tool call died with "User cancelled the
   // execution for tool ..."). --always-approve alone is the unattended policy.
   const permissionMode = asString(config.permissionMode, "").trim();
-  const reasoningEffort = asString(config.reasoningEffort, "").trim();
-  const maxTurns = asNumber(config.maxTurns, 0);
+  let reasoningEffort = asString(config.reasoningEffort, "").trim();
+  let maxTurns = asNumber(config.maxTurns, 0);
   const alwaysApprove = asBoolean(config.alwaysApprove, true);
   const disableWebSearch = asBoolean(config.disableWebSearch, true);
+  let dynamicRouteEnvOverrides: Record<string, string> | undefined;
+  let dynamicRouteSecretEnvOverrides: Record<string, string> | undefined;
+
+  if (config.dynamicRouter) {
+    const isEnforce = Boolean(
+      typeof config.dynamicRouter === "object" &&
+        config.dynamicRouter !== null &&
+        (config.dynamicRouter as Record<string, unknown>).enforce === true,
+    );
+    try {
+      const routeOutcome = await resolveDynamicRoute({
+        config,
+        context,
+        agentId: agent.id,
+      });
+      if (routeOutcome.active) {
+        await onLog("stdout", `${routeOutcome.logLine}\n`);
+        if (routeOutcome.enforce) {
+          if (routeOutcome.blocked) {
+            return {
+              exitCode: 1,
+              signal: null,
+              timedOut: false,
+              errorCode: routeOutcome.errorCode,
+              errorMessage: routeOutcome.errorMessage,
+              resultJson: {
+                dynamicRouter: {
+                  kind: routeOutcome.decision.kind,
+                  reason: routeOutcome.decision.reason,
+                  ...(routeOutcome.decision.kind === "wait"
+                    ? { cooldownMs: routeOutcome.decision.cooldownMs }
+                    : {}),
+                },
+              },
+            };
+          }
+          if (routeOutcome.commandOverride) command = routeOutcome.commandOverride;
+          if (routeOutcome.modelOverride) model = routeOutcome.modelOverride;
+          if (routeOutcome.turnBudgetOverride && (maxTurns <= 0 || routeOutcome.turnBudgetOverride < maxTurns)) {
+            maxTurns = routeOutcome.turnBudgetOverride;
+          }
+          if (routeOutcome.effortOverride && !reasoningEffort) {
+            reasoningEffort = routeOutcome.effortOverride;
+          }
+          dynamicRouteEnvOverrides = routeOutcome.envOverrides;
+          dynamicRouteSecretEnvOverrides = routeOutcome.secretEnvOverrides;
+        }
+      }
+    } catch (err) {
+      const errMsg = sanitizeRouterErrorMessage(err);
+      await onLog("stderr", `[dynamic-router] mode=${isEnforce ? "enforce" : "shadow"} error=${errMsg}\n`);
+      if (isEnforce) {
+        return {
+          exitCode: 1,
+          signal: null,
+          timedOut: false,
+          errorCode: "dynamic_router_error",
+          errorMessage: `dynamic router error: ${errMsg}`,
+        };
+      }
+    }
+  }
 
   const workspaceContext = parseObject(context.paperclipWorkspace);
   const workspaceCwd = asString(workspaceContext.cwd, "");
@@ -361,6 +435,9 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
     });
     if (authToken) {
       env.PAPERCLIP_API_KEY = authToken;
+    }
+    if (dynamicRouteEnvOverrides) {
+      Object.assign(env, dynamicRouteEnvOverrides);
     }
     // Held before the remote block below, so the remote lane can stage this
     // same host home into the sandbox without re-resolving it.
@@ -468,6 +545,9 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         executionTargetIsRemote,
         executionCwd: effectiveExecutionCwd,
       });
+      if (dynamicRouteEnvOverrides) {
+        Object.assign(env, dynamicRouteEnvOverrides);
+      }
       // Set GROK_HOME after the refresh above, so the refresh cannot overwrite
       // it. The fixed fallback path mirrors `prepareAdapterExecutionTargetRuntime`'s
       // own `home` asset layout, in case `assetDirs.home` is absent.
@@ -620,10 +700,13 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         });
       }
 
+      const childEnv = dynamicRouteSecretEnvOverrides
+        ? { ...env, ...dynamicRouteSecretEnvOverrides }
+        : env;
       const proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
         onProcessStopped: providerStop.beginInvocation(),
         cwd,
-        env,
+        env: childEnv,
         timeoutSec,
         graceSec,
         onSpawn,
