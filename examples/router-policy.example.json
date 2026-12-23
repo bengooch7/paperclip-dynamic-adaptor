@@ -1,0 +1,78 @@
+{
+  "providers": [
+    {
+      "id": "local",
+      "kind": "local",
+      "enabled": true
+    },
+    {
+      "id": "primary-sub",
+      "kind": "subscription",
+      "enabled": true,
+      "botSharePercent": 25,
+      "safetyBufferPercent": 10,
+      "extraCreditsMultiplier": 1.0
+    },
+    {
+      "id": "credits-api",
+      "kind": "credits",
+      "enabled": true
+    }
+  ],
+  "fallbackPrecedence": ["primary-sub", "local", "credits-api"],
+  "maxReadingAgeMs": 900000,
+  "maxTokPerSecAgeMs": 300000,
+  "minHighPriorityTokPerSec": 25,
+  "localTrajectoryFactor": 1.5,
+  "localTurnOverheadTokens": 500,
+  "sensitiveLocalBoost": 80,
+  "useExtraCredits": true,
+  "ignorePace": false,
+  "ignoreReserve": false,
+  "defaultBotSharePercent": 25,
+  "defaultSafetyBufferPercent": 10,
+  "defaultExtraCreditsMultiplier": 1.0,
+  "maxTurnBudget": 60,
+  "maxRetries": 2,
+  "cooldownMs": 60000,
+  "variables": [
+    {
+      "id": "workType",
+      "field": "workType",
+      "weight": 1.2,
+      "discrete": {
+        "ops": { "local": 190, "subscription": 140, "credits": 60 },
+        "review": { "local": 160, "subscription": 180, "credits": 110 },
+        "build": { "local": 130, "subscription": 210, "credits": 140 },
+        "fix": { "local": 170, "subscription": 160, "credits": 100 },
+        "research": { "local": 150, "subscription": 160, "credits": 170 },
+        "default": { "local": 150, "subscription": 150, "credits": 100 }
+      }
+    },
+    {
+      "id": "effectiveEstTokens",
+      "field": "effectiveEstTokens",
+      "weight": 1.0,
+      "buckets": [
+        { "minInclusive": 0, "scores": { "local": 220, "subscription": 120, "credits": 80 } },
+        { "minInclusive": 32000, "scores": { "local": 120, "subscription": 200, "credits": 150 } },
+        { "minInclusive": 65536, "scores": { "local": 0, "subscription": 230, "credits": 200 } }
+      ]
+    },
+    {
+      "id": "previousFailures",
+      "field": "previousFailures",
+      "weight": 1.0,
+      "buckets": [
+        { "minInclusive": 0, "scores": { "local": 180, "subscription": 150, "credits": 90 } },
+        { "minInclusive": 2, "scores": { "local": 60, "subscription": 220, "credits": 180 } }
+      ]
+    }
+  ],
+  "effortRules": [
+    { "size": "light", "effort": "low" },
+    { "size": "general", "effort": "medium" },
+    { "size": "deep", "effort": "high" },
+    { "size": "extreme", "effort": "high" }
+  ]
+}
