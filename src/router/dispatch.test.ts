@@ -219,6 +219,79 @@ describe("resolveDynamicRoute", () => {
     }
   });
 
+  it("rejects unrecognized endpointEnv without command and accepts GROK_MODELS_BASE_URL", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dispatch-endpoint-env-"));
+    try {
+      const files = writeFixtureFiles(dir);
+      const healthyFetch = async (url: string) => {
+        if (url.endsWith("/v1/models")) {
+          return { ok: true, status: 200, json: async () => ({ data: [] }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ id: 0, n_ctx: 65536, is_processing: false, predicted_per_second: 80 }],
+        };
+      };
+
+      const rejected = await resolveDynamicRoute({
+        config: {
+          dynamicRouter: {
+            enabled: true,
+            enforce: true,
+            mode: "smart",
+            ...files,
+            localHosts: [
+              {
+                id: "node-1",
+                endpoint: "http://127.0.0.1:8080/v1",
+                model: "local-node-1",
+                endpointEnv: "OPENAI_BASE_URL",
+              },
+            ],
+          },
+        },
+        context: { issueId: "issue-1" },
+        now: NOW,
+        fetchImpl: healthyFetch,
+      });
+      expect(rejected.active && rejected.enforce && rejected.blocked).toBe(true);
+      if (rejected.active && rejected.enforce && rejected.blocked) {
+        expect(rejected.errorCode).toBe("dynamic_router_misconfigured");
+      }
+
+      const accepted = await resolveDynamicRoute({
+        config: {
+          dynamicRouter: {
+            enabled: true,
+            enforce: true,
+            mode: "smart",
+            ...files,
+            localHosts: [
+              {
+                id: "node-1",
+                endpoint: "http://127.0.0.1:8080/v1",
+                model: "local-node-1",
+                endpointEnv: "GROK_MODELS_BASE_URL",
+              },
+            ],
+          },
+        },
+        context: { issueId: "issue-1" },
+        now: NOW,
+        fetchImpl: healthyFetch,
+      });
+      expect(accepted.active && accepted.enforce && !accepted.blocked).toBe(true);
+      if (accepted.active && accepted.enforce && !accepted.blocked) {
+        expect(accepted.commandOverride).toBeUndefined();
+        expect(accepted.modelOverride).toBe("local-node-1");
+        expect(accepted.envOverrides?.GROK_MODELS_BASE_URL).toBe("http://127.0.0.1:8080/v1");
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("allows local enforce dispatch with useConfiguredProfile=true and fails closed on unreadable apiKeyEnv", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dispatch-profile-"));
     try {

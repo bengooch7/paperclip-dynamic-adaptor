@@ -61,6 +61,7 @@ type FetchLike = (
 ) => Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }>;
 
 const VALID_MODES = new Set<RouterMode>(["smart", "sub-pool", "local-only"]);
+const DEFAULT_GROK_ENDPOINT_ENV = "GROK_MODELS_BASE_URL";
 
 function parseStringRecord(raw: unknown): Record<string, string> | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
@@ -280,7 +281,10 @@ export async function resolveDynamicRoute(input: {
     if (decision.providerKind === "local") {
       const target = parsed.localHosts?.find((h) => h.id === decision.selectedHost?.id);
       const hasLocalBinding = Boolean(
-        target && (target.command || target.endpointEnv || target.useConfiguredProfile === true),
+        target &&
+          (target.command ||
+            target.useConfiguredProfile === true ||
+            target.endpointEnv === DEFAULT_GROK_ENDPOINT_ENV),
       );
       if (!target || !hasLocalBinding) {
         const hostLabel = decision.selectedHost?.id ?? "unknown";
@@ -290,7 +294,7 @@ export async function resolveDynamicRoute(input: {
           blocked: true,
           decision,
           errorCode: "dynamic_router_misconfigured",
-          errorMessage: `dynamic router misconfigured: local host "${hostLabel}" selected in enforce mode without command, endpointEnv, or useConfiguredProfile`,
+          errorMessage: `dynamic router misconfigured: local host "${hostLabel}" selected in enforce mode without command, useConfiguredProfile, or endpointEnv="${DEFAULT_GROK_ENDPOINT_ENV}"`,
           logLine,
         };
       }

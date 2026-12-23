@@ -247,6 +247,17 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   return result!;
 }
 
+function sanitizeRouterErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const redacted = raw
+    .replace(/\s+/g, " ")
+    .replace(/Bearer\s+\S+/gi, "Bearer [REDACTED]")
+    .replace(/\b(api[_-]?key|token|secret|password|authorization)\s*[:=]\s*\S+/gi, "$1=[REDACTED]")
+    .replace(/:\/\/[^/\s@]+@/g, "://[REDACTED]@")
+    .trim();
+  return redacted.length > 240 ? `${redacted.slice(0, 240)}...` : redacted;
+}
+
 async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const providerStop = createProviderStoppedBoundary(ctx.onProviderStopped);
   const { runId, agent, runtime, config, context, onLog, onMeta, onSpawn, authToken } = ctx;
@@ -322,7 +333,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         }
       }
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
+      const errMsg = sanitizeRouterErrorMessage(err);
       await onLog("stderr", `[dynamic-router] mode=${isEnforce ? "enforce" : "shadow"} error=${errMsg}\n`);
       if (isEnforce) {
         return {

@@ -1367,6 +1367,76 @@ describe("grok_local execute", () => {
       expect(runProcessMock).not.toHaveBeenCalled();
     });
 
+    it("refuses unrecognized endpointEnv without command and allows GROK_MODELS_BASE_URL", async () => {
+      const root = await makeTempRoot();
+      const files = await writeRouterFixtures(root);
+      stubHealthyLocalHost();
+      runProcessMock.mockClear();
+
+      const ctxBad = await makeCtx("run-router-bad-endpoint-env", root);
+      ctxBad.config = {
+        cwd: root,
+        dynamicRouter: {
+          enabled: true,
+          enforce: true,
+          mode: "smart",
+          policyPath: files.policyPath,
+          classificationsPath: files.classificationsPath,
+          localHosts: [
+            {
+              id: "node-1",
+              endpoint: "http://127.0.0.1:8080/v1",
+              model: "local-node-1",
+              endpointEnv: "OPENAI_BASE_URL",
+            },
+          ],
+        },
+      };
+      ctxBad.context = { issueId: "issue-1" };
+
+      const badRes = await execute(ctxBad);
+      expect(badRes.exitCode).toBe(1);
+      expect(badRes.errorCode).toBe("dynamic_router_misconfigured");
+      expect(runProcessMock).not.toHaveBeenCalled();
+
+      let seenCommand = "";
+      let seenArgs: string[] = [];
+      let seenChildEnv: Record<string, string> = {};
+      runProcessMock.mockImplementation(async (_runId, _target, command, args, options) => {
+        seenCommand = String(command);
+        seenArgs = args.map(String);
+        seenChildEnv = { ...((options as { env?: Record<string, string> }).env ?? {}) };
+        return makeSuccessfulRunResult();
+      });
+
+      const ctxGood = await makeCtx("run-router-grok-endpoint-env", root);
+      ctxGood.config = {
+        cwd: root,
+        dynamicRouter: {
+          enabled: true,
+          enforce: true,
+          mode: "smart",
+          policyPath: files.policyPath,
+          classificationsPath: files.classificationsPath,
+          localHosts: [
+            {
+              id: "node-1",
+              endpoint: "http://127.0.0.1:8080/v1",
+              model: "local-node-1",
+              endpointEnv: "GROK_MODELS_BASE_URL",
+            },
+          ],
+        },
+      };
+      ctxGood.context = { issueId: "issue-1" };
+
+      const goodRes = await execute(ctxGood);
+      expect(goodRes.exitCode).toBe(0);
+      expect(seenCommand).toBe("grok");
+      expect(seenArgs[seenArgs.indexOf("--model") + 1]).toBe("local-node-1");
+      expect(seenChildEnv.GROK_MODELS_BASE_URL).toBe("http://127.0.0.1:8080/v1");
+    });
+
     it("refuses to spawn grok in enforce mode when no provider is eligible (wait)", async () => {
       const root = await makeTempRoot();
       const files = await writeRouterFixtures(root);

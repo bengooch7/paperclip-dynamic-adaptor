@@ -52,10 +52,10 @@ Each entry in `localHosts` accepts `id`, `endpoint`, `model`, and optional `keyP
 In **enforce** mode, selecting a `local` host requires an explicit dispatch binding so raw local model IDs are never passed blindly to the default `grok` binary. Configure at least one of:
 
 - `command`: launcher command/wrapper override for that host.
-- `endpointEnv`: env var name populated with `target.endpoint` (e.g. `OPENAI_BASE_URL`).
+- `endpointEnv`: env var name populated with `target.endpoint`. Without a `command` override, only `endpointEnv: "GROK_MODELS_BASE_URL"` (the inference base URL variable read by Grok CLI) is accepted as a standalone binding; custom wrappers using `command` may specify any `endpointEnv` they read.
 - `useConfiguredProfile: true`: explicit opt-in indicating `target.model` is a pre-configured CLI profile (e.g. in `config.toml`) that already binds the local endpoint and auth.
 
-If none of these is set — or if `apiKeyEnv` is set without a readable mode-`0600` `keyPath` — enforce mode fails closed with `errorCode: "dynamic_router_misconfigured"` without spawning the process. Secret values read from `keyPath` for `apiKeyEnv` are injected directly into the child process environment and omitted from `onMeta` logged env.
+If none of these is set — or if `apiKeyEnv` is set without a readable mode-`0600` `keyPath` — enforce mode fails closed with `errorCode: "dynamic_router_misconfigured"` without spawning the process. Secret values read from `keyPath` for `apiKeyEnv` are injected directly into the child process environment and omitted from `onMeta` logged env. Note that `localHosts[].env` is merged into the logged `onMeta` environment, so secrets must always be passed via `apiKeyEnv` and a mode-`0600` `keyPath`, never via `env`.
 
 When enforce mode selects a `local` host, `PAPERCLIP_DYNAMIC_ROUTER_PROVIDER`, `PAPERCLIP_DYNAMIC_ROUTER_PROVIDER_KIND`, `PAPERCLIP_DYNAMIC_ROUTER_HOST`, and `PAPERCLIP_DYNAMIC_ROUTER_ENDPOINT` are also set in the child environment.
 
