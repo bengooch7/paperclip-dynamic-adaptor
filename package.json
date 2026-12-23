@@ -17,7 +17,8 @@
     "./server": "./src/server/index.ts",
     "./ui": "./src/ui/index.ts",
     "./cli": "./src/cli/index.ts",
-    "./router": "./src/router/index.ts"
+    "./router": "./src/router/index.ts",
+    "./guardrails": "./src/guardrails/index.ts"
   },
   "publishConfig": {
     "access": "public",
@@ -41,6 +42,10 @@
       "./router": {
         "types": "./dist/router/index.d.ts",
         "import": "./dist/router/index.js"
+      },
+      "./guardrails": {
+        "types": "./dist/guardrails/index.d.ts",
+        "import": "./dist/guardrails/index.js"
       }
     },
     "main": "./dist/index.js",

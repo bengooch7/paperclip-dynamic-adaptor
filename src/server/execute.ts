@@ -46,6 +46,23 @@ import {
   DEFAULT_PAPERCLIP_CONVERSATION_PROMPT_TEMPLATE,
 } from "@paperclipai/adapter-utils/server-utils";
 import { DEFAULT_GROK_LOCAL_MODEL } from "../index.js";
+import {
+  CONTEXT_THRASH_ERROR_CODE,
+  EMPTY_SUCCESS_ERROR_CODE,
+  LOOP_DETECTED_ERROR_CODE,
+  MAX_TURNS_ERROR_CODE,
+  blockIssueAfterRetryCap,
+  createCardProgressTracker,
+  createCompactionMonitor,
+  createStuckDetector,
+  detectEmptySuccess,
+  fetchIssueProgressSnapshot,
+  markMaxTurnsExhausted,
+  parseGuardrailsConfig,
+  recordFailureAndCheckRetryCap,
+  resetRetryCounters,
+} from "../guardrails/index.js";
+import type { CompactionTripInfo, IssueProgressSnapshot, StuckTripInfo } from "../guardrails/index.js";
 import { resolveDynamicRoute } from "../router/dispatch.js";
 import { copyBackGrokAuth } from "./grok-auth-copyback.js";
 import { grokHomeHasSession, grokHomeHasUsableAuth, resolveManagedGrokHomeDir, stageGrokHomeForSync } from "./grok-home.js";
@@ -284,6 +301,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
   let maxTurns = asNumber(config.maxTurns, 0);
   const alwaysApprove = asBoolean(config.alwaysApprove, true);
   const disableWebSearch = asBoolean(config.disableWebSearch, true);
+  const guardrailsConfig = parseGuardrailsConfig(config.guardrails);
   let dynamicRouteEnvOverrides: Record<string, string> | undefined;
   let dynamicRouteSecretEnvOverrides: Record<string, string> | undefined;
 
@@ -703,19 +721,106 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       const childEnv = dynamicRouteSecretEnvOverrides
         ? { ...env, ...dynamicRouteSecretEnvOverrides }
         : env;
+      const stuckDetector =
+        guardrailsConfig && guardrailsConfig.stuckDetector.enabled
+          ? createStuckDetector({
+              ...guardrailsConfig.stuckDetector,
+              onTrip: () => stopForGuardrail(),
+            })
+          : null;
+      const compactionMonitor =
+        guardrailsConfig && guardrailsConfig.compactionMonitor.enabled
+          ? createCompactionMonitor({
+              ...guardrailsConfig.compactionMonitor,
+              onTrip: () => stopForGuardrail(),
+            })
+          : null;
+      const cardProgressTracker =
+        guardrailsConfig && guardrailsConfig.emptySuccessEnabled
+          ? createCardProgressTracker()
+          : null;
+      let spawnedPid: number | null = null;
+      let killedForGuardrail = false;
+      let sawStdoutLogChunks = false;
+
+      const stopForGuardrail = () => {
+        if (spawnedPid != null && spawnedPid > 1 && !killedForGuardrail) {
+          killedForGuardrail = true;
+          try {
+            process.kill(spawnedPid, "SIGTERM");
+          } catch {
+            // process may already have exited
+          }
+        }
+      };
+
+      const guardedOnSpawn: typeof onSpawn =
+        guardrailsConfig
+          ? async (pidOrMeta: unknown, meta?: unknown) => {
+              const rawPid =
+                typeof pidOrMeta === "number"
+                  ? pidOrMeta
+                  : pidOrMeta && typeof pidOrMeta === "object"
+                    ? (pidOrMeta as { pid?: unknown }).pid
+                    : null;
+              spawnedPid = typeof rawPid === "number" && Number.isInteger(rawPid) && rawPid > 1 ? rawPid : null;
+              if (stuckDetector?.getState().tripped || compactionMonitor?.getState().tripped) {
+                stopForGuardrail();
+              }
+              if (typeof onSpawn === "function") {
+                return (onSpawn as (a: unknown, b?: unknown) => unknown)(pidOrMeta, meta) as Promise<void>;
+              }
+            }
+          : onSpawn;
+
+      const guardedOnLog: typeof onLog =
+        guardrailsConfig
+          ? async (stream, chunk) => {
+              if (stream === "stdout" && typeof chunk === "string") {
+                sawStdoutLogChunks = true;
+                stuckDetector?.feed(chunk);
+                compactionMonitor?.feed(chunk);
+                cardProgressTracker?.feed(chunk);
+              }
+              return onLog(stream, chunk);
+            }
+          : onLog;
+
       const proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
         onProcessStopped: providerStop.beginInvocation(),
         cwd,
         env: childEnv,
         timeoutSec,
         graceSec,
-        onSpawn,
+        onSpawn: guardedOnSpawn,
         onRuntimeProgress: ctx.onRuntimeProgress,
-        onLog,
+        onLog: guardedOnLog,
       });
+
+      let stuckTrip: StuckTripInfo | null = null;
+      let compactionTrip: CompactionTripInfo | null = null;
+      let streamCardProgress = false;
+      if (guardrailsConfig) {
+        if (!sawStdoutLogChunks && proc.stdout) {
+          stuckDetector?.feed(proc.stdout);
+          compactionMonitor?.feed(proc.stdout);
+          cardProgressTracker?.feed(proc.stdout);
+        }
+        stuckDetector?.flush();
+        compactionMonitor?.flush();
+        cardProgressTracker?.flush();
+        stuckTrip = stuckDetector?.getState().tripped ?? null;
+        const compactionState = compactionMonitor?.getState();
+        compactionTrip = compactionState?.tripped ?? null;
+        streamCardProgress = Boolean(
+          cardProgressTracker?.hasProgress() || compactionState?.streamCardProgress,
+        );
+      }
+
       return {
         proc,
         parsed: parseGrokJsonl(proc.stdout),
+        guardrails: { stuckTrip, compactionTrip, streamCardProgress },
       };
     };
 
@@ -794,6 +899,156 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       };
     };
 
+    const guardrailIssueId: string | null = (() => {
+      if (typeof context.issueId === "string" && context.issueId.trim().length > 0) {
+        return context.issueId.trim();
+      }
+      if (context.issue && typeof context.issue === "object") {
+        const nestedId = (context.issue as { id?: unknown }).id;
+        if (typeof nestedId === "string" && nestedId.trim().length > 0) return nestedId.trim();
+      }
+      if (typeof context.taskId === "string" && context.taskId.trim().length > 0) {
+        return context.taskId.trim();
+      }
+      return null;
+    })();
+    const guardrailApiBaseUrl =
+      guardrailsConfig?.apiBaseUrl ?? env.PAPERCLIP_API_URL ?? process.env.PAPERCLIP_API_URL ?? "";
+    const beforeSnapshot: IssueProgressSnapshot | null =
+      guardrailsConfig &&
+      guardrailsConfig.emptySuccessEnabled &&
+      guardrailIssueId &&
+      guardrailApiBaseUrl &&
+      authToken
+        ? await fetchIssueProgressSnapshot({
+            apiBaseUrl: guardrailApiBaseUrl,
+            authToken,
+            issueId: guardrailIssueId,
+          }).catch(() => null)
+        : null;
+
+    const finalizeWithGuardrails = async (
+      attempt: Awaited<ReturnType<typeof runAttempt>>,
+      baseResult: AdapterExecutionResult,
+    ): Promise<AdapterExecutionResult> => {
+      if (!guardrailsConfig) return baseResult;
+      let finalResult: AdapterExecutionResult = baseResult;
+      const { stuckTrip, compactionTrip, streamCardProgress } = attempt.guardrails;
+
+      if (stuckTrip) {
+        finalResult = {
+          ...finalResult,
+          exitCode: typeof finalResult.exitCode === "number" && finalResult.exitCode !== 0 ? finalResult.exitCode : 1,
+          errorCode: LOOP_DETECTED_ERROR_CODE,
+          errorMessage: stuckTrip.message,
+        };
+        await onLog(
+          "stderr",
+          `[guardrails] errorCode=${LOOP_DETECTED_ERROR_CODE} reason=${stuckTrip.reason} count=${stuckTrip.count} tool=${stuckTrip.toolName}\n`,
+        );
+      } else if (compactionTrip) {
+        const detail =
+          compactionTrip.reason === "low_compaction_yield"
+            ? `compaction freed ${Math.round((compactionTrip.freedRatio ?? 0) * 100)}% (< ${Math.round(guardrailsConfig.compactionMonitor.minCompactionFreeRatio * 100)}%)`
+            : `compaction count reached ${compactionTrip.compactionCount} (limit ${guardrailsConfig.compactionMonitor.maxCompactions})`;
+        finalResult = {
+          ...finalResult,
+          exitCode: typeof finalResult.exitCode === "number" && finalResult.exitCode !== 0 ? finalResult.exitCode : 1,
+          errorCode: CONTEXT_THRASH_ERROR_CODE,
+          errorMessage: `dynamic-adaptor: ${CONTEXT_THRASH_ERROR_CODE} (${detail})`,
+        };
+        await onLog(
+          "stderr",
+          `[guardrails] errorCode=${CONTEXT_THRASH_ERROR_CODE} reason=${compactionTrip.reason} compactions=${compactionTrip.compactionCount}\n`,
+        );
+      } else {
+        finalResult = markMaxTurnsExhausted(finalResult, { stdout: attempt.proc.stdout });
+        if (finalResult !== baseResult) {
+          await onLog("stderr", `[guardrails] errorCode=${MAX_TURNS_ERROR_CODE}\n`);
+        }
+      }
+
+      if (
+        guardrailsConfig.emptySuccessEnabled &&
+        guardrailIssueId &&
+        !finalResult.errorCode &&
+        finalResult.exitCode === 0
+      ) {
+        const afterSnapshot =
+          beforeSnapshot && guardrailApiBaseUrl && authToken
+            ? await fetchIssueProgressSnapshot({
+                apiBaseUrl: guardrailApiBaseUrl,
+                authToken,
+                issueId: guardrailIssueId,
+              }).catch(() => null)
+            : null;
+        const empty = detectEmptySuccess({
+          result: finalResult,
+          issueId: guardrailIssueId,
+          beforeSnapshot,
+          afterSnapshot,
+          streamCardProgress,
+        });
+        if (empty) {
+          finalResult = {
+            ...finalResult,
+            exitCode: 1,
+            errorCode: EMPTY_SUCCESS_ERROR_CODE,
+            errorMessage: `dynamic-adaptor: ${EMPTY_SUCCESS_ERROR_CODE} (${empty.reason})`,
+          };
+          await onLog(
+            "stderr",
+            `[guardrails] errorCode=${EMPTY_SUCCESS_ERROR_CODE} reason=${empty.reason}\n`,
+          );
+        }
+      }
+
+      if (guardrailsConfig.retryStatePath && guardrailIssueId) {
+        const trackedFailure =
+          finalResult.errorCode === CONTEXT_THRASH_ERROR_CODE ||
+          finalResult.errorCode === EMPTY_SUCCESS_ERROR_CODE ||
+          finalResult.errorCode === MAX_TURNS_ERROR_CODE ||
+          finalResult.errorCode === LOOP_DETECTED_ERROR_CODE;
+        if (trackedFailure && finalResult.errorCode) {
+          const retryInfo = recordFailureAndCheckRetryCap({
+            statePath: guardrailsConfig.retryStatePath,
+            issueId: guardrailIssueId,
+            errorCode: finalResult.errorCode,
+            maxAutomaticRetries: guardrailsConfig.maxAutomaticRetries,
+          });
+          if (retryInfo.tripped && guardrailsConfig.blockOnRetryCap && guardrailApiBaseUrl && authToken) {
+            const blockRes = await blockIssueAfterRetryCap({
+              apiBaseUrl: guardrailApiBaseUrl,
+              authToken,
+              issueId: guardrailIssueId,
+              agentId: agent.id ?? null,
+              agentName: agent.name ?? agent.id ?? "agent",
+              errorCode: finalResult.errorCode,
+              count: retryInfo.count,
+              runId,
+              currentStatus: beforeSnapshot?.status ?? null,
+              executionStateStatus: beforeSnapshot?.executionStateStatus ?? null,
+            }).catch(() => ({
+              blocked: false,
+              patchStatus: null,
+              patchError: "block_request_failed",
+            }));
+            await onLog(
+              "stderr",
+              `[guardrails] circuit-breaker-blocked issueId=${guardrailIssueId} errorCode=${finalResult.errorCode} count=${retryInfo.count} blocked=${blockRes.blocked} patchStatus=${blockRes.patchStatus ?? "none"}\n`,
+            );
+          }
+        } else if (finalResult.exitCode === 0 && !finalResult.errorCode) {
+          resetRetryCounters({
+            statePath: guardrailsConfig.retryStatePath,
+            issueId: guardrailIssueId,
+          });
+        }
+      }
+
+      return finalResult;
+    };
+
     const initial = await runAttempt(sessionId);
     ctx.signal?.throwIfAborted();
     if (
@@ -807,10 +1062,10 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         `[paperclip] Grok resume session "${sessionId}" is unavailable; retrying with a fresh session.\n`,
       );
       const retry = await runAttempt(null);
-      return toResult(retry, true, true);
+      return await finalizeWithGuardrails(retry, toResult(retry, true, true));
     }
 
-    return toResult(initial, missingManagedSession);
+    return await finalizeWithGuardrails(initial, toResult(initial, missingManagedSession));
   };
 
   try {

@@ -62,3 +62,12 @@ When enforce mode selects a `local` host, `PAPERCLIP_DYNAMIC_ROUTER_PROVIDER`, `
 ### Subscription & Credits Behavior (`enforce: true`)
 
 When a `subscription` or `credits` provider wins in enforce mode, `providerCommands[providerId]` and `providerModels[providerId]` are applied if configured. When unset, the adapter preserves the agent's configured `command` and `model` (while still applying `turnBudget` and `reasoningEffort` overrides and setting `PAPERCLIP_DYNAMIC_ROUTER_PROVIDER` and `PAPERCLIP_DYNAMIC_ROUTER_PROVIDER_KIND`).
+
+## Native Runtime Guardrails (`./guardrails` / `config.guardrails`)
+
+Runtime guardrails are opt-in via `config.guardrails` (`enabled: true`). When omitted or disabled, `execute()` behaves identically to default.
+
+- **Stuck / loop detector** (`stuckDetector`): Watches streaming-json `tool_call` / `tool_call_update` events and terminates the run with `errorCode: "loop_detected"` on 4 identical repeats, 3 consecutive identical failures, parameterized counter repeats, or 2-step alternating cycles repeated 3 times.
+- **Compaction monitor** (`compactionMonitor`): Trips `errorCode: "context_thrash"` on 2 `auto_compact_started` events or when compaction frees less than 10% of prompt context tokens.
+- **Circuit breaker** (`emptySuccessEnabled`, `maxAutomaticRetries`, `retryStatePath`, `blockOnRetryCap`): Tags `empty_success` (exit 0 without issue progress) and `max_turns_exhausted`, tracks per-`(issueId, errorCode)` failures in mode-`0600` `O_NOFOLLOW` state files, and after reaching the retry cap blocks non-`in_review`, non-pending-stage issues with a valid `unblockDescriptor` before posting a `[lead-alert]` comment.
+- **Tool-output cap** (`./guardrails`): Exported `capToolOutput()` / `writeSpillFile()` library helpers enforce UTF-8-safe byte caps and spill full outputs to mode-`0600` files under a mode-`0700` run-scoped directory using `O_CREAT | O_EXCL | O_NOFOLLOW`. The adapter does not install a Grok CLI `PostToolUse` hook automatically at runtime; wire these helpers into your host `PostToolUse` hook if you want automatic tool-output capping.
