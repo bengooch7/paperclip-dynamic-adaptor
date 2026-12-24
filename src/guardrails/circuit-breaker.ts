@@ -20,12 +20,21 @@ import {
   renameSync,
   writeFileSync,
 } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 export const EMPTY_SUCCESS_ERROR_CODE = "empty_success";
 export const MAX_TURNS_ERROR_CODE = "max_turns_exhausted";
 export const MAX_TURNS_STDERR_LINE = "Error: max turns reached";
 export const DEFAULT_MAX_AUTOMATIC_RETRIES = 2;
+export const DEFAULT_RETRY_STATE_PATH = path.join(
+  os.homedir(),
+  ".paperclip",
+  "wrapper-state",
+  "circuit-breaker-retries",
+);
+const CONTEXT_OVERFLOW_ERROR_CODE = "context_thrash";
+const CONTEXT_OVERFLOW_RE = /exceed_context_size_error|exceeds the available context size/i;
 const PAPERCLIP_FETCH_TIMEOUT_MS = 5000;
 
 export type FetchLike = (
@@ -204,6 +213,45 @@ export function markMaxTurnsExhausted<
     options?.sawMaxTurnsReachedEvent === true || hasMaxTurnsReachedEvent(options?.stdout);
   if (!matchedStderr && !matchedStdout) return result;
   return { ...result, errorCode: MAX_TURNS_ERROR_CODE };
+}
+
+/** True when provider/CLI output indicates the request exceeded the endpoint context window. */
+export function isContextOverflowError(text: unknown): boolean {
+  return typeof text === "string" && CONTEXT_OVERFLOW_RE.test(text);
+}
+
+/**
+ * Tag a context-window overflow failure with errorCode="context_thrash" so it
+ * participates in bounded circuit-breaker retries instead of falling through
+ * as a generic adapter failure.
+ */
+export function markContextOverflow<
+  T extends {
+    exitCode?: number | null;
+    timedOut?: boolean;
+    signal?: string | null;
+    errorCode?: string | null;
+    errorMessage?: string | null;
+    resultJson?: Record<string, unknown> | null;
+  },
+>(
+  result: T,
+  options?: { stdout?: string; stderr?: string },
+): T {
+  if (!result || typeof result !== "object") return result;
+  if (result.timedOut || result.signal) return result;
+  if (result.errorCode && result.errorCode !== "adapter_failed") return result;
+  const stderr =
+    options?.stderr ??
+    (result.resultJson && typeof result.resultJson === "object"
+      ? (result.resultJson.stderr as string | undefined)
+      : undefined);
+  const matched =
+    isContextOverflowError(result.errorMessage) ||
+    isContextOverflowError(stderr) ||
+    isContextOverflowError(options?.stdout);
+  if (!matched) return result;
+  return { ...result, errorCode: CONTEXT_OVERFLOW_ERROR_CODE };
 }
 
 /** Snapshot issue status, comment IDs, document revisions, and stage stamp from Paperclip API. */

@@ -1,5 +1,6 @@
 import {
   DEFAULT_MAX_AUTOMATIC_RETRIES,
+  DEFAULT_RETRY_STATE_PATH,
   EMPTY_SUCCESS_ERROR_CODE,
   MAX_TURNS_ERROR_CODE,
   MAX_TURNS_STDERR_LINE,
@@ -8,7 +9,9 @@ import {
   fetchIssueProgressSnapshot,
   hasCardProgress,
   hasMaxTurnsReachedEvent,
+  isContextOverflowError,
   lastNonEmptyLine,
+  markContextOverflow,
   markMaxTurnsExhausted,
   recordFailureAndCheckRetryCap,
   resetRetryCounters,
@@ -82,7 +85,12 @@ export function parseGuardrailsConfig(raw: unknown): GuardrailsAdapterConfig | n
   const obj = raw as Record<string, unknown>;
   if (obj.enabled !== true) return null;
 
-  const retryStatePath = typeof obj.retryStatePath === "string" ? obj.retryStatePath.trim() : "";
+  const hasExplicitRetryPath = "retryStatePath" in obj;
+  const retryStatePath = hasExplicitRetryPath
+    ? typeof obj.retryStatePath === "string"
+      ? obj.retryStatePath.trim()
+      : ""
+    : DEFAULT_RETRY_STATE_PATH;
   const apiBaseUrl = typeof obj.apiBaseUrl === "string" ? obj.apiBaseUrl.trim() : "";
   const maxAutomaticRetries =
     typeof obj.maxAutomaticRetries === "number" &&
@@ -107,6 +115,7 @@ export {
   CONTEXT_THRASH_ERROR_CODE,
   DEFAULT_COMPACTION_MONITOR_CONFIG,
   DEFAULT_MAX_AUTOMATIC_RETRIES,
+  DEFAULT_RETRY_STATE_PATH,
   DEFAULT_STUCK_DETECTOR_CONFIG,
   DEFAULT_TOOL_OUTPUT_HEAD_BYTES,
   DEFAULT_TOOL_OUTPUT_MAX_BYTES,
@@ -128,8 +137,10 @@ export {
   hasCardProgress,
   hasMaxTurnsReachedEvent,
   isCardProgressToolCall,
+  isContextOverflowError,
   isFailedToolResult,
   lastNonEmptyLine,
+  markContextOverflow,
   markMaxTurnsExhausted,
   normalizeCounterTokens,
   normalizeToolArgs,

@@ -3,14 +3,17 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
+  DEFAULT_RETRY_STATE_PATH,
   EMPTY_SUCCESS_ERROR_CODE,
   MAX_TURNS_ERROR_CODE,
   blockIssueAfterRetryCap,
   detectEmptySuccess,
+  markContextOverflow,
   markMaxTurnsExhausted,
   recordFailureAndCheckRetryCap,
   resetRetryCounters,
 } from "./circuit-breaker.js";
+import { parseGuardrailsConfig } from "./index.js";
 
 describe("circuit-breaker", () => {
   it("detects empty_success when snapshot shows no progress", () => {
@@ -247,5 +250,46 @@ describe("circuit-breaker", () => {
     expect(failed.blocked).toBe(false);
     expect(failed.patchStatus).toBe(422);
     expect(failed.patchError).toContain("invalid descriptor");
+  });
+
+  it("defaults retryStatePath when enabled and omitted, while honoring explicit disable", () => {
+    const defaulted = parseGuardrailsConfig({ enabled: true });
+    expect(defaulted?.retryStatePath).toBe(DEFAULT_RETRY_STATE_PATH);
+    expect(defaulted?.retryStatePath).toContain("circuit-breaker-retries");
+
+    const custom = parseGuardrailsConfig({ enabled: true, retryStatePath: "/tmp/custom-retries" });
+    expect(custom?.retryStatePath).toBe("/tmp/custom-retries");
+
+    const disabledNull = parseGuardrailsConfig({ enabled: true, retryStatePath: null });
+    expect(disabledNull?.retryStatePath).toBeUndefined();
+
+    const disabledEmpty = parseGuardrailsConfig({ enabled: true, retryStatePath: "" });
+    expect(disabledEmpty?.retryStatePath).toBeUndefined();
+  });
+
+  it("tags context-window overflow errors as context_thrash without altering unrelated failures", () => {
+    const base = {
+      exitCode: 1,
+      timedOut: false,
+      signal: null,
+      errorCode: "adapter_failed",
+      errorMessage: "exceed_context_size_error: request (68000 tokens) exceeds the available context size (65536 tokens)",
+      resultJson: { stderr: "" },
+    };
+    const tagged = markContextOverflow(base);
+    expect(tagged.errorCode).toBe("context_thrash");
+
+    const fromStderr = markContextOverflow(
+      { exitCode: 1, errorCode: null, errorMessage: "failed" },
+      { stderr: "API error: request exceeds the available context size" },
+    );
+    expect(fromStderr.errorCode).toBe("context_thrash");
+
+    const unrelated = {
+      exitCode: 1,
+      errorCode: "adapter_failed",
+      errorMessage: "network connection reset",
+    };
+    expect(markContextOverflow(unrelated)).toBe(unrelated);
   });
 });
