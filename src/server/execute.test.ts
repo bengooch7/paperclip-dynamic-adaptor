@@ -1077,12 +1077,20 @@ describe("grok_local execute", () => {
       );
     });
 
-    it("delivers the owned assignment and ordered wake comments through --single", async () => {
+    it("delivers the owned assignment and ordered wake comments through a 0600 --prompt-file and removes it afterwards", async () => {
       const root = await makeTempRoot();
       const fixture = createPromptContextFixture();
       let deliveredPrompt = "";
+      let capturedPromptFile = "";
+      let capturedMode = 0;
       runProcessMock.mockImplementation(async (_runId, _target, _command, args) => {
-        deliveredPrompt = String(args.at(-1) ?? "");
+        const flagIdx = args.indexOf("--prompt-file");
+        expect(flagIdx).toBeGreaterThanOrEqual(0);
+        expect(args.includes("--single")).toBe(false);
+        capturedPromptFile = String(args[flagIdx + 1] ?? "");
+        const stat = await fs.stat(capturedPromptFile);
+        capturedMode = stat.mode & 0o777;
+        deliveredPrompt = await fs.readFile(capturedPromptFile, "utf8");
         return makeSuccessfulRunResult();
       });
 
@@ -1091,6 +1099,8 @@ describe("grok_local execute", () => {
 
       await execute(ctx);
 
+      expect(capturedMode).toBe(0o600);
+      await expect(fs.stat(path.dirname(capturedPromptFile))).rejects.toThrow();
       expect(deliveredPrompt).toContain(fixture.paperclipTaskMarkdownAssignment);
       expect(deliveredPrompt.indexOf("Append the same ledger entry.")).toBeLessThan(
         deliveredPrompt.lastIndexOf("Append the same ledger entry."),
@@ -1104,12 +1114,38 @@ describe("grok_local execute", () => {
       expect(deliveredPrompt).toContain("Change the final scope to the launch checklist.");
     });
 
+    it("delivers oversized (>150 KiB) prompts locally via --prompt-file without E2BIG", async () => {
+      const root = await makeTempRoot();
+      const huge = "A".repeat(160_000);
+      let deliveredLen = 0;
+      let capturedPromptFile = "";
+      runProcessMock.mockImplementation(async (_runId, _target, _command, args) => {
+        const flagIdx = args.indexOf("--prompt-file");
+        expect(flagIdx).toBeGreaterThanOrEqual(0);
+        capturedPromptFile = String(args[flagIdx + 1] ?? "");
+        deliveredLen = (await fs.readFile(capturedPromptFile, "utf8")).length;
+        return makeSuccessfulRunResult();
+      });
+
+      const ctx = await makeCtx("run-oversized-prompt", root);
+      ctx.config = { ...ctx.config, promptTemplate: huge };
+      const res = await execute(ctx);
+
+      expect(res.exitCode).toBe(0);
+      expect(deliveredLen).toBeGreaterThanOrEqual(160_000);
+      await expect(fs.stat(path.dirname(capturedPromptFile))).rejects.toThrow();
+    });
+
     it("retries a stale session with the full assignment and wake context", async () => {
       const root = await makeTempRoot();
       const fixture = createPromptContextFixture();
       const prompts: string[] = [];
       runProcessMock.mockImplementation(async (_runId, _target, _command, args) => {
-        prompts.push(String(args.at(-1) ?? ""));
+        const flagIdx = args.indexOf("--prompt-file");
+        const promptText = flagIdx >= 0
+          ? await fs.readFile(String(args[flagIdx + 1] ?? ""), "utf8")
+          : String(args.at(-1) ?? "");
+        prompts.push(promptText);
         if (prompts.length === 1) {
           return { exitCode: 1, signal: null, timedOut: false, stdout: "", stderr: "unknown session sess-stale" };
         }

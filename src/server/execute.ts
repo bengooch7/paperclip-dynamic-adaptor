@@ -2,6 +2,7 @@ import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provid
 import { withWorkspaceRestore } from "@paperclipai/adapter-utils/workspace-restore-result";
 import { cancellableSandboxStartup } from "@paperclipai/adapter-utils/acpx-engine/startup-cancellation";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AdapterExecutionContext, AdapterExecutionResult } from "@paperclipai/adapter-utils";
@@ -57,6 +58,7 @@ import {
   createStuckDetector,
   detectEmptySuccess,
   fetchIssueProgressSnapshot,
+  markContextOverflow,
   markMaxTurnsExhausted,
   parseGuardrailsConfig,
   recordFailureAndCheckRetryCap,
@@ -622,7 +624,11 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
     }
 
     const commandNotes = (() => {
-      const notes: string[] = ["Prompt is passed to Grok via --single in headless mode."];
+      const notes: string[] = [
+        executionTargetIsRemote
+          ? "Prompt is passed to Grok via --single in headless mode."
+          : "Prompt is passed to Grok via --prompt-file (0600 temp file, removed after the run) in headless mode.",
+      ];
       if (alwaysApprove) notes.push("Added --always-approve for unattended execution.");
       if (stagedAssets.stagedInstructionsPath) {
         notes.push(`Staged project instructions at ${stagedAssets.stagedInstructionsPath} for native Grok discovery.`);
@@ -649,7 +655,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
     const paperclipEnvNote = renderPaperclipEnvNote(env);
     const apiAccessNote = renderApiAccessNote(env);
 
-    const buildArgs = (resumeSessionId: string | null, prompt: string) => {
+    const buildArgs = (resumeSessionId: string | null, prompt: string, promptFilePath: string | null = null) => {
       const args = ["--cwd", effectiveExecutionCwd, "--output-format", "streaming-json"];
       if (resumeSessionId) args.push("--resume", resumeSessionId);
       if (model && model !== DEFAULT_GROK_LOCAL_MODEL) args.push("--model", model);
@@ -665,7 +671,11 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         return asStringArray(config.args);
       })();
       if (extraArgs.length > 0) args.push(...extraArgs);
-      args.push("--single", prompt);
+      if (promptFilePath) {
+        args.push("--prompt-file", promptFilePath);
+      } else {
+        args.push("--single", prompt);
+      }
       return args;
     };
 
@@ -701,7 +711,20 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         runtimeNoteChars: paperclipEnvNote.length + apiAccessNote.length,
         heartbeatPromptChars: attemptRenderedPrompt.length,
       };
-      const args = buildArgs(resumeSessionId, prompt);
+      // Avoid Linux MAX_ARG_STRLEN (spawn E2BIG) on local runs by handing the
+      // CLI a mode-0600 temp file inside a fresh mode-0700 directory.
+      if (!executionTargetIsRemote && prompt.length === 0) {
+        throw new Error("Grok prompt is empty; refusing to start Grok.");
+      }
+      const promptDir = executionTargetIsRemote
+        ? null
+        : await fs.mkdtemp(path.join(os.tmpdir(), "pc-grok-prompt-"));
+      try {
+      const promptFilePath = promptDir ? path.join(promptDir, "prompt.txt") : null;
+      if (promptFilePath) {
+        await fs.writeFile(promptFilePath, prompt, { encoding: "utf8", mode: 0o600, flag: "wx" });
+      }
+      const args = buildArgs(resumeSessionId, prompt, promptFilePath);
       if (onMeta) {
         await onMeta({
           adapterType: "grok_local",
@@ -822,6 +845,16 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         parsed: parseGrokJsonl(proc.stdout),
         guardrails: { stuckTrip, compactionTrip, streamCardProgress },
       };
+      } finally {
+        if (promptDir) {
+          await fs.rm(promptDir, { recursive: true, force: true }).catch(async (error) => {
+            await onLog(
+              "stderr",
+              `[paperclip] Failed to remove prompt temp dir "${promptDir}": ${error instanceof Error ? error.message : String(error)}\n`,
+            ).catch(() => undefined);
+          });
+        }
+      }
     };
 
     const toResult = (
@@ -965,6 +998,14 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         finalResult = markMaxTurnsExhausted(finalResult, { stdout: attempt.proc.stdout });
         if (finalResult !== baseResult) {
           await onLog("stderr", `[guardrails] errorCode=${MAX_TURNS_ERROR_CODE}\n`);
+        } else {
+          finalResult = markContextOverflow(finalResult, {
+            stdout: attempt.proc.stdout,
+            stderr: attempt.proc.stderr,
+          });
+          if (finalResult !== baseResult) {
+            await onLog("stderr", `[guardrails] errorCode=${CONTEXT_THRASH_ERROR_CODE} reason=context_overflow\n`);
+          }
         }
       }
 
