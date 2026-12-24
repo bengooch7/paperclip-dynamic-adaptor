@@ -257,6 +257,9 @@ describe("circuit-breaker", () => {
     expect(defaulted?.retryStatePath).toBe(DEFAULT_RETRY_STATE_PATH);
     expect(defaulted?.retryStatePath).toContain("circuit-breaker-retries");
 
+    const explicitUndefined = parseGuardrailsConfig({ enabled: true, retryStatePath: undefined });
+    expect(explicitUndefined?.retryStatePath).toBe(DEFAULT_RETRY_STATE_PATH);
+
     const custom = parseGuardrailsConfig({ enabled: true, retryStatePath: "/tmp/custom-retries" });
     expect(custom?.retryStatePath).toBe("/tmp/custom-retries");
 
@@ -291,5 +294,29 @@ describe("circuit-breaker", () => {
       errorMessage: "network connection reset",
     };
     expect(markContextOverflow(unrelated)).toBe(unrelated);
+
+    const exitZero = {
+      exitCode: 0,
+      errorCode: undefined,
+      errorMessage: "exceed_context_size_error mentioned in text",
+    };
+    expect(
+      markContextOverflow(exitZero, {
+        stdout: '{"type":"text","data":"exceed_context_size_error"}',
+        stderr: "request exceeds the available context size",
+      }),
+    ).toBe(exitZero);
+
+    const exitNullNoError = {
+      exitCode: null,
+      errorCode: null,
+      errorMessage: undefined,
+    };
+    expect(
+      markContextOverflow(exitNullNoError, {
+        stdout: "exceed_context_size_error",
+        stderr: "exceeds the available context size",
+      }),
+    ).toBe(exitNullNoError);
   });
 });

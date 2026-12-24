@@ -85,7 +85,7 @@ export function parseGuardrailsConfig(raw: unknown): GuardrailsAdapterConfig | n
   const obj = raw as Record<string, unknown>;
   if (obj.enabled !== true) return null;
 
-  const hasExplicitRetryPath = "retryStatePath" in obj;
+  const hasExplicitRetryPath = obj.retryStatePath !== undefined;
   const retryStatePath = hasExplicitRetryPath
     ? typeof obj.retryStatePath === "string"
       ? obj.retryStatePath.trim()

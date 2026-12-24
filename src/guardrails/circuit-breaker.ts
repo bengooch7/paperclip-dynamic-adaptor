@@ -241,6 +241,10 @@ export function markContextOverflow<
   if (!result || typeof result !== "object") return result;
   if (result.timedOut || result.signal) return result;
   if (result.errorCode && result.errorCode !== "adapter_failed") return result;
+  const failed =
+    (typeof result.exitCode === "number" && result.exitCode !== 0) ||
+    result.errorCode === "adapter_failed";
+  if (!failed) return result;
   const stderr =
     options?.stderr ??
     (result.resultJson && typeof result.resultJson === "object"
