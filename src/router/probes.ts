@@ -21,6 +21,10 @@ export interface LocalHostTarget {
   contextCap?: number;
   tokPerSec?: number | null;
   tokPerSecReadAt?: string | null;
+  /** Concurrent local inference seats on this host. Defaults from the ranked ladder. */
+  seats?: number;
+  /** When false, the ranked seat router skips every seat on this host. */
+  healthy?: boolean;
 }
 
 export interface SnapshotCollectorConfig {

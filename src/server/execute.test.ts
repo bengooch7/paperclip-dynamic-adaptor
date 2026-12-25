@@ -1172,8 +1172,20 @@ describe("grok_local execute", () => {
   });
 
   describe("dynamicRouter integration", () => {
-    afterEach(() => {
+    let previousStateDir: string | undefined;
+    let inferenceStateDir = "";
+
+    beforeEach(async () => {
+      previousStateDir = process.env.PAPERCLIP_INFERENCE_STATE_DIR;
+      inferenceStateDir = await fs.mkdtemp(path.join(os.tmpdir(), "execute-inference-"));
+      process.env.PAPERCLIP_INFERENCE_STATE_DIR = inferenceStateDir;
+    });
+
+    afterEach(async () => {
       vi.unstubAllGlobals();
+      if (previousStateDir === undefined) delete process.env.PAPERCLIP_INFERENCE_STATE_DIR;
+      else process.env.PAPERCLIP_INFERENCE_STATE_DIR = previousStateDir;
+      await fs.rm(inferenceStateDir, { recursive: true, force: true }).catch(() => undefined);
     });
 
     async function writeRouterFixtures(root: string) {
@@ -1509,6 +1521,84 @@ describe("grok_local execute", () => {
       expect(res.exitCode).toBe(1);
       expect(res.errorCode).toBe("dynamic_router_wait");
       expect(runProcessMock).not.toHaveBeenCalled();
+    });
+
+    it("emits provider local, openrouter, or xai instead of hardcoding xai", async () => {
+      runProcessMock.mockImplementation(async () => makeSuccessfulRunResult());
+
+      const xai = await execute(await makeCtx("run-provider-xai", await makeTempRoot()));
+      expect(xai.provider).toBe("xai");
+
+      const previousOpenRouter = process.env.OPENROUTER_API_KEY;
+      const previousXai = process.env.XAI_API_KEY;
+      try {
+        process.env.OPENROUTER_API_KEY = "test";
+        delete process.env.XAI_API_KEY;
+        const ambient = await execute(await makeCtx("run-provider-xai-ambient-openrouter", await makeTempRoot()));
+        expect(ambient.provider).toBe("xai");
+        expect(ambient.biller).toBe("grok");
+      } finally {
+        if (previousOpenRouter === undefined) delete process.env.OPENROUTER_API_KEY;
+        else process.env.OPENROUTER_API_KEY = previousOpenRouter;
+        if (previousXai === undefined) delete process.env.XAI_API_KEY;
+        else process.env.XAI_API_KEY = previousXai;
+      }
+
+      const openrouterRoot = await makeTempRoot();
+      const openrouterCtx = await makeCtx("run-provider-openrouter", openrouterRoot);
+      openrouterCtx.config = {
+        cwd: openrouterRoot,
+        env: { GROK_MODELS_BASE_URL: "https://openrouter.ai/api/v1" },
+      };
+      const openrouter = await execute(openrouterCtx);
+      expect(openrouter.provider).toBe("openrouter");
+      expect(openrouter.biller).toBe("openrouter");
+
+      const root = await makeTempRoot();
+      const files = await writeRouterFixtures(root);
+      stubHealthyLocalHost();
+      const localCtx = await makeCtx("run-provider-local", root);
+      localCtx.config = {
+        cwd: root,
+        dynamicRouter: {
+          enabled: true,
+          enforce: true,
+          mode: "smart",
+          policyPath: files.policyPath,
+          classificationsPath: files.classificationsPath,
+          localHosts: [
+            {
+              id: "node-1",
+              endpoint: "http://127.0.0.1:8080/v1",
+              model: "local-node-1",
+              useConfiguredProfile: true,
+            },
+          ],
+        },
+      };
+      localCtx.context = { issueId: "issue-1" };
+      const local = await execute(localCtx);
+      expect(local.exitCode).toBe(0);
+      expect(local.provider).toBe("local");
+      expect(local.biller).toBe("local");
+      expect(local.costUsd).toBeNull();
+
+      const occupancy = JSON.parse(await fs.readFile(path.join(inferenceStateDir, "occupancy.json"), "utf8")) as {
+        leases: unknown[];
+      };
+      expect(occupancy.leases).toHaveLength(0);
+
+      runProcessMock.mockImplementation(async () => {
+        throw new Error("spawn failed");
+      });
+      const failedCtx = await makeCtx("run-provider-local-error", root);
+      failedCtx.config = localCtx.config;
+      failedCtx.context = { issueId: "issue-1" };
+      await expect(execute(failedCtx)).rejects.toThrow(/spawn failed/);
+      const afterError = JSON.parse(await fs.readFile(path.join(inferenceStateDir, "occupancy.json"), "utf8")) as {
+        leases: unknown[];
+      };
+      expect(afterError.leases).toHaveLength(0);
     });
   });
 

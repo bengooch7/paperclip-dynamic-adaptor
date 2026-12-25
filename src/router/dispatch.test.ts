@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { resolveDynamicRoute } from "./dispatch.js";
 
 const NOW = new Date("2026-12-22T20:00:00.000Z");
@@ -80,6 +80,21 @@ function writeFixtureFiles(dir: string) {
 }
 
 describe("resolveDynamicRoute", () => {
+  let previousStateDir: string | undefined;
+  let stateDir = "";
+
+  beforeEach(() => {
+    previousStateDir = process.env.PAPERCLIP_INFERENCE_STATE_DIR;
+    stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "dispatch-inference-"));
+    process.env.PAPERCLIP_INFERENCE_STATE_DIR = stateDir;
+  });
+
+  afterEach(() => {
+    if (previousStateDir === undefined) delete process.env.PAPERCLIP_INFERENCE_STATE_DIR;
+    else process.env.PAPERCLIP_INFERENCE_STATE_DIR = previousStateDir;
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  });
+
   it("returns inactive when disabled or policy is unreadable", async () => {
     expect((await resolveDynamicRoute({ config: {}, context: {} })).active).toBe(false);
     expect(
@@ -333,6 +348,16 @@ describe("resolveDynamicRoute", () => {
         expect(ok.commandOverride).toBeUndefined();
         expect(ok.modelOverride).toBe("profile-local-1");
         expect(ok.envOverrides?.PAPERCLIP_DYNAMIC_ROUTER_HOST).toBe("node-1");
+        if (ok.seatLease) {
+          const { releaseSeatLease } = await import("./occupancy.js");
+          await releaseSeatLease({
+            host: ok.seatLease.host,
+            seat: ok.seatLease.seat,
+            pid: ok.seatLease.pid,
+            jobId: ok.seatLease.jobId,
+            stateDir,
+          });
+        }
       }
 
       const missingKey = await resolveDynamicRoute({
@@ -502,6 +527,90 @@ describe("resolveDynamicRoute", () => {
       if (waited.active && waited.enforce && waited.blocked) {
         expect(waited.decision.kind).toBe("wait");
         expect(waited.errorCode).toBe("dynamic_router_wait");
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("binds child env, endpoint, and model from the single acquired lease host", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dispatch-lease-bind-"));
+    try {
+      const files = writeFixtureFiles(dir);
+      const healthyFetch = async (url: string) => {
+        if (url.endsWith("/v1/models")) {
+          return { ok: true, status: 200, json: async () => ({ data: [] }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ id: 0, n_ctx: 65536, is_processing: false, predicted_per_second: 80 }],
+        };
+      };
+
+      const { selectLocalSeat } = await import("./local-seat.js");
+      const occupied = await selectLocalSeat({
+        hosts: [
+          { id: "forge", seats: 1, healthy: true },
+          { id: "bluepill", seats: 1, healthy: true },
+        ],
+        acquire: true,
+        pid: process.pid,
+        jobId: "hold-forge",
+        stateDir,
+      });
+      expect(`${occupied.selectedHost}/${occupied.selectedSeat}`).toBe("forge/1");
+
+      const outcome = await resolveDynamicRoute({
+        config: {
+          dynamicRouter: {
+            enabled: true,
+            enforce: true,
+            mode: "smart",
+            ...files,
+            localHosts: [
+              {
+                id: "forge",
+                endpoint: "http://127.0.0.1:8095/v1",
+                model: "forge-model",
+                seats: 1,
+                command: "forge-wrapper",
+                endpointEnv: "GROK_MODELS_BASE_URL",
+              },
+              {
+                id: "bluepill",
+                endpoint: "http://127.0.0.1:8101/v1",
+                model: "bluepill-model",
+                seats: 1,
+                command: "bluepill-wrapper",
+                endpointEnv: "GROK_MODELS_BASE_URL",
+              },
+            ],
+          },
+        },
+        context: { issueId: "issue-1" },
+        now: NOW,
+        fetchImpl: healthyFetch,
+      });
+
+      expect(outcome.active && outcome.enforce && !outcome.blocked).toBe(true);
+      if (outcome.active && outcome.enforce && !outcome.blocked) {
+        expect(outcome.seatLease?.host).toBe("bluepill");
+        expect(outcome.seatLease?.seat).toBe(1);
+        expect(outcome.commandOverride).toBe("bluepill-wrapper");
+        expect(outcome.modelOverride).toBe("bluepill-model");
+        expect(outcome.envOverrides).toMatchObject({
+          PAPERCLIP_DYNAMIC_ROUTER_HOST: "bluepill",
+          PAPERCLIP_DYNAMIC_ROUTER_SEAT: "1",
+          PAPERCLIP_DYNAMIC_ROUTER_ENDPOINT: "http://127.0.0.1:8101/v1",
+          GROK_MODELS_BASE_URL: "http://127.0.0.1:8101/v1",
+        });
+        expect(outcome.decision.kind).toBe("run");
+        if (outcome.decision.kind === "run") {
+          expect(outcome.decision.selectedHost?.id).toBe("bluepill");
+          expect(outcome.decision.selectedSeat).toBe(1);
+          expect(outcome.decision.selectedModel).toBe("bluepill-model");
+        }
       }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });

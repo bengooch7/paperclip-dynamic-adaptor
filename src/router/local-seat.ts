@@ -1,0 +1,400 @@
+import { appendFileSync, mkdirSync } from "node:fs";
+import path from "node:path";
+import { isHostDrained, readDrainState, type DrainReadResult } from "./drain.js";
+import {
+  leasedSeatKeys,
+  pruneLeases,
+  readOccupancyUnlocked,
+  seatKey,
+  writeOccupancyUnlocked,
+  withOccupancyLock,
+  type SeatLease,
+} from "./occupancy.js";
+import {
+  DEFAULT_LEASE_TTL_SECONDS,
+  STATE_FILE_MODE,
+  decisionLogPath,
+  resolveInferenceStateDir,
+  tryChmod,
+} from "./inference-state.js";
+
+export interface SeatSlot {
+  host: string;
+  seat: number;
+}
+
+export interface LocalSeatHostConfig {
+  id: string;
+  healthy?: boolean;
+  seats?: number;
+  contextCap?: number;
+  openSeats?: number;
+  totalSeats?: number;
+  model?: string;
+}
+
+export const DEFAULT_SEAT_LADDER: readonly SeatSlot[] = [
+  { host: "forge", seat: 1 },
+  { host: "bluepill", seat: 1 },
+  { host: "forge", seat: 2 },
+  { host: "forge", seat: 3 },
+  { host: "caroline", seat: 1 },
+  { host: "pbody", seat: 1 },
+  { host: "atlas", seat: 1 },
+  { host: "caroline", seat: 2 },
+  { host: "pbody", seat: 2 },
+  { host: "atlas", seat: 2 },
+  { host: "caroline", seat: 3 },
+  { host: "caroline", seat: 4 },
+];
+
+export const DEFAULT_HOST_SEAT_COUNTS: Readonly<Record<string, number>> = {
+  forge: 3,
+  bluepill: 1,
+  caroline: 4,
+  pbody: 2,
+  atlas: 2,
+};
+
+export interface SeatSkipSummary {
+  unhealthy: string[];
+  drained: string[];
+  occupied: string[];
+  contextCap: string[];
+  unknownHost: string[];
+}
+
+export interface LocalSeatDecision {
+  ok: boolean;
+  selectedHost: string | null;
+  selectedSeat: number | null;
+  model: string | null;
+  reason: string;
+  lease: SeatLease | null;
+  skipped: SeatSkipSummary;
+  drainWarning: string | null;
+}
+
+export interface LocalSeatDecisionLogEntry {
+  at: string;
+  jobId: string;
+  agentName: string;
+  selectedHost: string | null;
+  selectedSeat: number | null;
+  model: string | null;
+  reason: string;
+  skipped: SeatSkipSummary;
+}
+
+export interface SelectLocalSeatInput {
+  hosts?: LocalSeatHostConfig[];
+  ladder?: Array<string | SeatSlot>;
+  acquire?: boolean;
+  jobId?: string;
+  agentId?: string;
+  agentName?: string;
+  issueId?: string;
+  model?: string;
+  pid?: number;
+  ttlSeconds?: number;
+  requiredTokens?: number;
+  now?: Date;
+  stateDir?: string;
+  warn?: (message: string) => void;
+  logDecision?: boolean;
+}
+
+export function parseSeatSlot(raw: string | SeatSlot): SeatSlot | null {
+  if (raw && typeof raw === "object") {
+    const host = typeof raw.host === "string" ? raw.host.trim() : "";
+    const seat = Number(raw.seat);
+    if (!host || !Number.isInteger(seat) || seat < 1) return null;
+    return { host, seat };
+  }
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  const match = /^([^/\s]+)\/(\d+)$/.exec(trimmed);
+  if (!match) return null;
+  const seat = Number(match[2]);
+  if (!Number.isInteger(seat) || seat < 1) return null;
+  return { host: match[1], seat };
+}
+
+export function formatSeatSlot(slot: SeatSlot): string {
+  return `${slot.host}/${slot.seat}`;
+}
+
+function hostSeatCount(host: LocalSeatHostConfig): number {
+  if (Number.isInteger(host.seats) && Number(host.seats) > 0) return Number(host.seats);
+  if (Number.isInteger(host.totalSeats) && Number(host.totalSeats) > 0) return Number(host.totalSeats);
+  const fallback = DEFAULT_HOST_SEAT_COUNTS[host.id];
+  if (Number.isInteger(fallback) && fallback > 0) return fallback;
+  return 1;
+}
+
+function defaultLadderForHosts(hosts: LocalSeatHostConfig[]): SeatSlot[] {
+  const byId = new Map(hosts.map((host) => [host.id, host]));
+  const used = new Set<string>();
+  const ladder: SeatSlot[] = [];
+
+  for (const slot of DEFAULT_SEAT_LADDER) {
+    const host = byId.get(slot.host);
+    if (!host) continue;
+    if (slot.seat > hostSeatCount(host)) continue;
+    ladder.push({ host: slot.host, seat: slot.seat });
+    used.add(slot.host);
+  }
+
+  for (const host of hosts) {
+    const count = hostSeatCount(host);
+    for (let seat = 1; seat <= count; seat += 1) {
+      const key = seatKey(host.id, seat);
+      if (ladder.some((slot) => seatKey(slot.host, slot.seat) === key)) continue;
+      ladder.push({ host: host.id, seat });
+    }
+    used.add(host.id);
+  }
+  return ladder;
+}
+
+export function resolveSeatLadder(
+  hosts: LocalSeatHostConfig[],
+  configured?: Array<string | SeatSlot>,
+): SeatSlot[] {
+  const configuredHosts = hosts.length > 0 ? hosts : defaultHostsFromLadder();
+  if (Array.isArray(configured) && configured.length > 0) {
+    const parsed = configured.map(parseSeatSlot).filter((slot): slot is SeatSlot => slot !== null);
+    if (parsed.length > 0) {
+      const allowed = new Set(configuredHosts.map((host) => host.id));
+      return parsed.filter((slot) => allowed.has(slot.host));
+    }
+  }
+  return defaultLadderForHosts(configuredHosts);
+}
+
+export function defaultHostsFromLadder(): LocalSeatHostConfig[] {
+  return Object.entries(DEFAULT_HOST_SEAT_COUNTS).map(([id, seats]) => ({
+    id,
+    seats,
+    healthy: true,
+  }));
+}
+
+function emptySkipSummary(): SeatSkipSummary {
+  return { unhealthy: [], drained: [], occupied: [], contextCap: [], unknownHost: [] };
+}
+
+function pushUnique(list: string[], value: string): void {
+  if (!list.includes(value)) list.push(value);
+}
+
+function hostIsHealthy(host: LocalSeatHostConfig | undefined): boolean {
+  if (!host) return false;
+  return host.healthy !== false;
+}
+
+function hostFitsContext(host: LocalSeatHostConfig, requiredTokens?: number): boolean {
+  if (!Number.isFinite(requiredTokens) || Number(requiredTokens) <= 0) return true;
+  if (!Number.isFinite(host.contextCap) || Number(host.contextCap) <= 0) return true;
+  return Number(host.contextCap) >= Number(requiredTokens);
+}
+
+function appendDecisionLog(stateDir: string, entry: LocalSeatDecisionLogEntry): void {
+  const logPath = decisionLogPath(stateDir);
+  mkdirSync(path.dirname(logPath), { recursive: true });
+  appendFileSync(logPath, `${JSON.stringify(entry)}\n`, { encoding: "utf8", mode: STATE_FILE_MODE });
+  tryChmod(logPath, STATE_FILE_MODE);
+}
+
+function pickSeat(input: {
+  hosts: LocalSeatHostConfig[];
+  ladder: SeatSlot[];
+  leased: Set<string>;
+  drain: DrainReadResult;
+  now: Date;
+  requiredTokens?: number;
+}): { slot: SeatSlot | null; host: LocalSeatHostConfig | null; skipped: SeatSkipSummary; reason: string } {
+  const skipped = emptySkipSummary();
+  const byId = new Map(input.hosts.map((host) => [host.id, host]));
+
+  for (const slot of input.ladder) {
+    const host = byId.get(slot.host);
+    if (!host) {
+      pushUnique(skipped.unknownHost, slot.host);
+      continue;
+    }
+    if (!hostIsHealthy(host)) {
+      pushUnique(skipped.unhealthy, host.id);
+      continue;
+    }
+    if (isHostDrained(host.id, input.drain, input.now)) {
+      pushUnique(skipped.drained, host.id);
+      continue;
+    }
+    if (!hostFitsContext(host, input.requiredTokens)) {
+      pushUnique(skipped.contextCap, host.id);
+      continue;
+    }
+    if (slot.seat > hostSeatCount(host)) continue;
+    if (Number.isInteger(host.totalSeats) && Number(host.totalSeats) > 0 && slot.seat > Number(host.totalSeats)) {
+      continue;
+    }
+    if (input.leased.has(seatKey(slot.host, slot.seat))) {
+      pushUnique(skipped.occupied, formatSeatSlot(slot));
+      continue;
+    }
+    return { slot, host, skipped, reason: "ranked-ladder" };
+  }
+
+  const drainedOnly =
+    skipped.drained.length > 0 &&
+    skipped.occupied.length === 0 &&
+    skipped.unhealthy.length === 0;
+  return {
+    slot: null,
+    host: null,
+    skipped,
+    reason: drainedOnly ? "all-drained" : "no-seat",
+  };
+}
+
+export async function selectLocalSeat(input: SelectLocalSeatInput = {}): Promise<LocalSeatDecision> {
+  const stateDir = input.stateDir ?? resolveInferenceStateDir();
+  const now = input.now instanceof Date ? input.now : new Date();
+  const hosts = Array.isArray(input.hosts) && input.hosts.length > 0 ? input.hosts : defaultHostsFromLadder();
+  const ladder = resolveSeatLadder(hosts, input.ladder);
+  const drain = readDrainState({ stateDir, now, warn: input.warn });
+  const acquire = input.acquire === true;
+  const logDecision = input.logDecision !== false;
+
+  return withOccupancyLock(stateDir, () => {
+    const loaded = readOccupancyUnlocked(stateDir);
+    if (loaded.malformed) {
+      input.warn?.(loaded.warning ?? "occupancy.json malformed");
+      const decision: LocalSeatDecision = {
+        ok: false,
+        selectedHost: null,
+        selectedSeat: null,
+        model: input.model ?? null,
+        reason: "occupancy-malformed",
+        lease: null,
+        skipped: emptySkipSummary(),
+        drainWarning: drain.warning,
+      };
+      if (logDecision) {
+        appendDecisionLog(stateDir, {
+          at: now.toISOString(),
+          jobId: input.jobId ?? "",
+          agentName: input.agentName ?? "",
+          selectedHost: null,
+          selectedSeat: null,
+          model: input.model ?? null,
+          reason: decision.reason,
+          skipped: decision.skipped,
+        });
+      }
+      return decision;
+    }
+
+    const { kept } = pruneLeases(loaded.ledger.leases, now);
+    if (kept.length !== loaded.ledger.leases.length) {
+      writeOccupancyUnlocked(stateDir, { leases: kept });
+    }
+
+    const picked = pickSeat({
+      hosts,
+      ladder,
+      leased: leasedSeatKeys(kept),
+      drain,
+      now,
+      requiredTokens: input.requiredTokens,
+    });
+
+    let lease: SeatLease | null = null;
+    if (picked.slot && acquire) {
+      lease = {
+        host: picked.slot.host,
+        seat: picked.slot.seat,
+        pid: Number.isInteger(input.pid) && Number(input.pid) > 0 ? Number(input.pid) : process.pid,
+        agentId: input.agentId ?? "",
+        agentName: input.agentName ?? "",
+        jobId: input.jobId ?? "",
+        model: input.model ?? picked.host?.model ?? "",
+        startedAt: now.toISOString(),
+        ttlSeconds:
+          Number.isFinite(Number(input.ttlSeconds)) && Number(input.ttlSeconds) > 0
+            ? Math.floor(Number(input.ttlSeconds))
+            : DEFAULT_LEASE_TTL_SECONDS,
+      };
+      if (input.issueId && input.issueId.trim()) lease.issueId = input.issueId.trim();
+      kept.push(lease);
+      writeOccupancyUnlocked(stateDir, { leases: kept });
+    } else if (kept.length !== loaded.ledger.leases.length) {
+      writeOccupancyUnlocked(stateDir, { leases: kept });
+    }
+
+    const decision: LocalSeatDecision = {
+      ok: Boolean(picked.slot),
+      selectedHost: picked.slot?.host ?? null,
+      selectedSeat: picked.slot?.seat ?? null,
+      model: input.model ?? picked.host?.model ?? null,
+      reason: picked.reason,
+      lease,
+      skipped: picked.skipped,
+      drainWarning: drain.warning,
+    };
+
+    if (logDecision) {
+      appendDecisionLog(stateDir, {
+        at: now.toISOString(),
+        jobId: input.jobId ?? "",
+        agentName: input.agentName ?? "",
+        selectedHost: decision.selectedHost,
+        selectedSeat: decision.selectedSeat,
+        model: decision.model,
+        reason: decision.reason,
+        skipped: decision.skipped,
+      });
+    }
+
+    return decision;
+  });
+}
+
+export function applySeatAvailabilityToHosts<T extends { id: string; healthy: boolean; openSeats: number; totalSeats: number; contextCap: number }>(
+  readings: T[],
+  hostConfigs: LocalSeatHostConfig[],
+  leases: SeatLease[],
+  drain: DrainReadResult,
+  now: Date,
+  requiredTokens?: number,
+): T[] {
+  const leased = leasedSeatKeys(leases);
+  const configById = new Map(hostConfigs.map((host) => [host.id, host]));
+  return readings.map((reading) => {
+    const config = configById.get(reading.id) ?? { id: reading.id, seats: reading.totalSeats, contextCap: reading.contextCap };
+    const merged: LocalSeatHostConfig = {
+      ...config,
+      id: reading.id,
+      healthy: reading.healthy && config.healthy !== false,
+      contextCap: config.contextCap ?? reading.contextCap,
+      totalSeats: reading.totalSeats || config.totalSeats,
+      seats: config.seats ?? reading.totalSeats,
+    };
+    const ladder = resolveSeatLadder([merged]);
+    let free = 0;
+    for (const slot of ladder) {
+      if (!merged.healthy) break;
+      if (isHostDrained(merged.id, drain, now)) break;
+      if (!hostFitsContext(merged, requiredTokens)) break;
+      if (leased.has(seatKey(slot.host, slot.seat))) continue;
+      free += 1;
+    }
+    const probeOpen = Number.isFinite(reading.openSeats) ? Math.max(0, reading.openSeats) : 0;
+    return {
+      ...reading,
+      healthy: Boolean(merged.healthy) && !isHostDrained(merged.id, drain, now),
+      openSeats: merged.healthy ? Math.min(probeOpen, free) : 0,
+    };
+  });
+}

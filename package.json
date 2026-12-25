@@ -23,6 +23,7 @@
     "./server": "./src/server/index.ts",
     "./ui": "./src/ui/index.ts",
     "./cli": "./src/cli/index.ts",
+    "./select-local-seat": "./select-local-seat.mjs",
     "./router": "./src/router/index.ts",
     "./guardrails": "./src/guardrails/index.ts"
   },
@@ -51,6 +52,7 @@
         "types": "./dist/cli/index.d.ts",
         "import": "./dist/cli/index.js"
       },
+      "./select-local-seat": "./select-local-seat.mjs",
       "./router": {
         "types": "./dist/router/index.d.ts",
         "import": "./dist/router/index.js"
@@ -63,8 +65,12 @@
     "main": "./dist/index.js",
     "types": "./dist/index.d.ts"
   },
+  "bin": {
+    "select-local-seat": "./select-local-seat.mjs"
+  },
   "files": [
-    "dist"
+    "dist",
+    "select-local-seat.mjs"
   ],
   "scripts": {
     "build": "tsc && cp src/server/grok-auth-merge-decision.cjs dist/server/",

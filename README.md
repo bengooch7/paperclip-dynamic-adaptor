@@ -40,7 +40,8 @@ Dynamic routing is opt-in via the `dynamicRouter` object on adapter `config`:
 | `decisionLogPath` | `string` | optional | Path to a JSONL file where routing decisions are appended. |
 | `subscriptionsPath` | `string` | optional | Path to a mode-`0600` subscription pool snapshot JSON file. |
 | `creditsPath` | `string` | optional | Path to a mode-`0600` credits pool snapshot JSON file. |
-| `localHosts` | `LocalHostTarget[]` | `[]` | Local OpenAI-compatible hosts to probe (`/v1/models` and `/slots`) and dispatch to. |
+| `localHosts` | `LocalHostTarget[]` | `[]` | Local OpenAI-compatible hosts to probe (`/v1/models` and `/slots`) and dispatch to. Optional per-host `seats`, `healthy`, and `contextCap` feed the ranked seat router. |
+| `seatLadder` | `Array<string \| {host, seat}>` | default throughput ladder | Optional ranked `(host, seat)` order. When omitted, the adaptor uses `forge/1`, `bluepill/1`, `forge/2`, `forge/3`, `caroline/1`, `pbody/1`, `atlas/1`, `caroline/2`, `pbody/2`, `atlas/2`, `caroline/3`, `caroline/4`, filtered to configured hosts/seats, then appends any extra configured host seats. |
 | `providerModels` | `Record<string, string>` | optional | Optional model override keyed by `providerId` when a `subscription` or `credits` provider wins in enforce mode. |
 | `providerCommands` | `Record<string, string>` | optional | Optional launcher command override keyed by `providerId` when a `subscription` or `credits` provider wins in enforce mode. |
 | `overrides` | `AgentRoutingOverrides` | optional | Per-agent tri-state pace/reserve overrides. |
@@ -57,7 +58,30 @@ In **enforce** mode, selecting a `local` host requires an explicit dispatch bind
 
 If none of these is set — or if `apiKeyEnv` is set without a readable mode-`0600` `keyPath` — enforce mode fails closed with `errorCode: "dynamic_router_misconfigured"` without spawning the process. Secret values read from `keyPath` for `apiKeyEnv` are injected directly into the child process environment and omitted from `onMeta` logged env. Note that `localHosts[].env` is merged into the logged `onMeta` environment, so secrets must always be passed via `apiKeyEnv` and a mode-`0600` `keyPath`, never via `env`.
 
-When enforce mode selects a `local` host, `PAPERCLIP_DYNAMIC_ROUTER_PROVIDER`, `PAPERCLIP_DYNAMIC_ROUTER_PROVIDER_KIND`, `PAPERCLIP_DYNAMIC_ROUTER_HOST`, and `PAPERCLIP_DYNAMIC_ROUTER_ENDPOINT` are also set in the child environment.
+When enforce mode selects a `local` host, `PAPERCLIP_DYNAMIC_ROUTER_PROVIDER`, `PAPERCLIP_DYNAMIC_ROUTER_PROVIDER_KIND`, `PAPERCLIP_DYNAMIC_ROUTER_HOST`, `PAPERCLIP_DYNAMIC_ROUTER_SEAT`, and `PAPERCLIP_DYNAMIC_ROUTER_ENDPOINT` are also set in the child environment.
+
+### Ranked local seats, occupancy, and drain
+
+Local runs are assigned a ranked `(host, seat)` rather than a host alone. Shared state lives under `/var/lib/paperclip-inference-state/` (override with `PAPERCLIP_INFERENCE_STATE_DIR`):
+
+- `occupancy.json` — active seat leases (`host`, `seat`, `pid`, `agentId`, `agentName`, `jobId`, `issueId`, `model`, `startedAt`, `ttlSeconds`). Read-modify-write is guarded by one exclusive `O_EXCL` lockfile protocol on `occupancy.lock`. A stale lock from a dead holder is recovered by renaming the observed inode and unlinking that renamed file only if the inode and contents still match. Stale leases are pruned when the pid is dead (`ESRCH`; `EPERM` counts as alive) or the TTL (default 1800s) expires. Any invalid lease row makes the ledger `occupancy-malformed` and blocks new acquires. Writes use temp-file + rename and prefer mode `0640` on state files only.
+- `local-seat-decisions.jsonl` — one compact decision line per selection or no-seat/drained skip.
+- `drain/hosts.json` — read-only here (M.D.R. owns writes). Canonical shape: `{ "hosts": { "<hostId>": { "drained": boolean, "resumeAt": string | null, "reason"?: string } } }`. A direct host map is also accepted. A host is drained only while `drained === true` and (`resumeAt === null` or `resumeAt` is still in the future). Missing file means no hosts are drained. Malformed JSON or a malformed `resumeAt` logs a warning and fails closed: affected hosts are treated as drained so new seats are not opened.
+
+`select-local-seat.mjs` (after `npm run build`) exposes the same picker for external scripts:
+
+```bash
+node select-local-seat.mjs --peek
+node select-local-seat.mjs --acquire --pid <holder-pid> --job-id issue-1 --agent-name Wirt
+node select-local-seat.mjs --occupancy
+node select-local-seat.mjs --drain --host forge
+node select-local-seat.mjs --release --job-id issue-1
+node select-local-seat.mjs --release --host forge --seat 1
+```
+
+`--acquire` requires `--pid <holder-pid>` (alias `--owner-pid`) for the live process that will keep the lease. The CLI process itself must not be recorded as the holder, because it exits immediately and the next picker would prune the lease. Runtime code never `chmod`s the parent state directory, so provisioning can keep setgid bits and default ACLs.
+
+`execute()` reports `provider` as `"local"`, `"openrouter"`, or `"xai"` from the selected route and endpoint, so Paperclip `cost_events` are not hardcoded to `xai`.
 
 ### Subscription & Credits Behavior (`enforce: true`)
 
