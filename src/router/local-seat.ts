@@ -175,7 +175,6 @@ export function resolveSeatLadder(
 }
 
 export const BLACK_MESA_CONTEXT_CAP = 32768;
-export const BLACK_MESA_ENDPOINT = "100.65.50.25:8095";
 
 export function defaultHostsFromLadder(): LocalSeatHostConfig[] {
   return Object.entries(DEFAULT_HOST_SEAT_COUNTS).map(([id, seats]) => ({
@@ -199,10 +198,21 @@ function hostIsHealthy(host: LocalSeatHostConfig | undefined): boolean {
   return host.healthy !== false;
 }
 
+function effectiveContextCap(host: LocalSeatHostConfig): number | undefined {
+  const reported = Number.isFinite(host.contextCap) && Number(host.contextCap) > 0
+    ? Math.floor(Number(host.contextCap))
+    : undefined;
+  if (host.id === "black-mesa") {
+    return Math.min(reported ?? BLACK_MESA_CONTEXT_CAP, BLACK_MESA_CONTEXT_CAP);
+  }
+  return reported;
+}
+
 function hostFitsContext(host: LocalSeatHostConfig, requiredTokens?: number): boolean {
   if (!Number.isFinite(requiredTokens) || Number(requiredTokens) <= 0) return true;
-  if (!Number.isFinite(host.contextCap) || Number(host.contextCap) <= 0) return true;
-  return Number(host.contextCap) >= Number(requiredTokens);
+  const cap = effectiveContextCap(host);
+  if (cap === undefined) return true;
+  return cap >= Number(requiredTokens);
 }
 
 export function appendLocalSeatDecisionLog(

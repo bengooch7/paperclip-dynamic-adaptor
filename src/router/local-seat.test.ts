@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { isHostDrained, readDrainState } from "./drain.js";
-import { DEFAULT_HOST_SEAT_COUNTS, DEFAULT_SEAT_LADDER, defaultHostsFromLadder, resolveSeatLadder, selectLocalSeat } from "./local-seat.js";
+import { DEFAULT_HOST_SEAT_COUNTS, DEFAULT_SEAT_LADDER, applySeatAvailabilityToHosts, defaultHostsFromLadder, resolveSeatLadder, selectLocalSeat } from "./local-seat.js";
 import { is128kCapableSeat, TIER_128K_HOST_ORDER } from "./host-tiers.js";
 import { readOccupancy, releaseSeatLease } from "./occupancy.js";
 import { runSelectLocalSeatCli } from "../cli/select-local-seat.js";
@@ -504,6 +504,54 @@ describe("ranked local seat router", () => {
     });
     expect(decision.selectedHost).toBeNull();
     expect(decision.skipped.contextCap).toContain("black-mesa");
+  });
+
+
+  it("rejects a 65536-token request when a dispatch probe reports black-mesa contextCap 65536, and accepts <= 32768", async () => {
+    const now = new Date("2026-12-25T18:00:00.000Z");
+    writeDrain(stateDir, {
+      hosts: {
+        forge: { drained: true, resumeAt: null },
+        bluepill: { drained: true, resumeAt: null },
+        caroline: { drained: true, resumeAt: null },
+        pbody: { drained: true, resumeAt: null },
+        atlas: { drained: true, resumeAt: null },
+      },
+    });
+    const probeHosts = HOSTS.map((host) => ({
+      ...host,
+      contextCap: host.id === "black-mesa" ? 65536 : host.contextCap,
+      openSeats: host.seats,
+      totalSeats: host.seats,
+    }));
+    const drain = readDrainState({ stateDir, now });
+    const tooBig = applySeatAvailabilityToHosts(probeHosts, probeHosts, [], drain, now, 65536);
+    const blackMesaBig = tooBig.find((host) => host.id === "black-mesa");
+    expect(blackMesaBig?.openSeats).toBe(0);
+
+    const fits = applySeatAvailabilityToHosts(probeHosts, probeHosts, [], drain, now, 32768);
+    const blackMesaFits = fits.find((host) => host.id === "black-mesa");
+    expect(blackMesaFits?.openSeats).toBe(1);
+
+    const rejected = await selectLocalSeat({
+      hosts: probeHosts,
+      now,
+      stateDir,
+      acquire: false,
+      requiredTokens: 65536,
+    });
+    expect(rejected.selectedHost).toBeNull();
+    expect(rejected.skipped.contextCap).toContain("black-mesa");
+
+    const accepted = await selectLocalSeat({
+      hosts: probeHosts,
+      now,
+      stateDir,
+      acquire: false,
+      requiredTokens: 32768,
+    });
+    expect(accepted.selectedHost).toBe("black-mesa");
+    expect(accepted.selectedSeat).toBe(1);
   });
 
 });

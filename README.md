@@ -41,7 +41,7 @@ Dynamic routing is opt-in via the `dynamicRouter` object on adapter `config`:
 | `subscriptionsPath` | `string` | optional | Path to a mode-`0600` subscription pool snapshot JSON file. |
 | `creditsPath` | `string` | optional | Path to a mode-`0600` credits pool snapshot JSON file. |
 | `localHosts` | `LocalHostTarget[]` | `[]` | Local OpenAI-compatible hosts to probe (`/v1/models` and `/slots`) and dispatch to. Optional per-host `seats`, `healthy`, and `contextCap` feed the ranked seat router. |
-| `seatLadder` | `Array<string \| {host, seat}>` | default throughput ladder | Optional ranked `(host, seat)` order. When omitted, the adaptor uses `forge/1`, `bluepill/1`, `forge/2`, `forge/3`, `caroline/1`, `pbody/1`, `atlas/1`, `caroline/2`, `pbody/2`, `atlas/2`, `caroline/3`, `caroline/4`, filtered to configured hosts/seats, then appends any extra configured host seats. |
+| `seatLadder` | `Array<string \| {host, seat}>` | default throughput ladder | Optional ranked `(host, seat)` order. When omitted, the adaptor uses `forge/1`, `bluepill/1`, `forge/2`, `forge/3`, `caroline/1`, `pbody/1`, `atlas/1`, `caroline/2`, `pbody/2`, `atlas/2`, `caroline/3`, `caroline/4`, `black-mesa/1`, filtered to configured hosts/seats, then appends any extra configured host seats. |
 | `providerModels` | `Record<string, string>` | optional | Optional model override keyed by `providerId` when a `subscription` or `credits` provider wins in enforce mode. |
 | `providerCommands` | `Record<string, string>` | optional | Optional launcher command override keyed by `providerId` when a `subscription` or `credits` provider wins in enforce mode. |
 | `overrides` | `AgentRoutingOverrides` | optional | Per-agent tri-state pace/reserve overrides. |
