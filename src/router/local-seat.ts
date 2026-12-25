@@ -199,11 +199,25 @@ function hostFitsContext(host: LocalSeatHostConfig, requiredTokens?: number): bo
   return Number(host.contextCap) >= Number(requiredTokens);
 }
 
-function appendDecisionLog(stateDir: string, entry: LocalSeatDecisionLogEntry): void {
+export function appendLocalSeatDecisionLog(
+  stateDir: string,
+  entry: LocalSeatDecisionLogEntry | (LocalSeatDecisionLogEntry & Record<string, unknown>),
+  warn?: (message: string) => void,
+): void {
   const logPath = decisionLogPath(stateDir);
-  mkdirSync(path.dirname(logPath), { recursive: true });
-  appendFileSync(logPath, `${JSON.stringify(entry)}\n`, { encoding: "utf8", mode: STATE_FILE_MODE });
-  tryChmod(logPath, STATE_FILE_MODE);
+  try {
+    mkdirSync(path.dirname(logPath), { recursive: true });
+    appendFileSync(logPath, `${JSON.stringify(entry)}\n`, { encoding: "utf8", mode: STATE_FILE_MODE });
+    tryChmod(logPath, STATE_FILE_MODE);
+  } catch (err) {
+    const message = `failed to append local-seat decision log at ${logPath}: ${err instanceof Error ? err.message : String(err)}`;
+    if (warn) warn(message);
+    else console.warn(message);
+  }
+}
+
+function appendDecisionLog(stateDir: string, entry: LocalSeatDecisionLogEntry, warn?: (message: string) => void): void {
+  appendLocalSeatDecisionLog(stateDir, entry, warn);
 }
 
 function pickSeat(input: {
@@ -268,96 +282,121 @@ export async function selectLocalSeat(input: SelectLocalSeatInput = {}): Promise
   const logDecision = input.logDecision !== false;
 
   return withOccupancyLock(stateDir, () => {
-    const loaded = readOccupancyUnlocked(stateDir);
-    if (loaded.malformed) {
-      input.warn?.(loaded.warning ?? "occupancy.json malformed");
+    let acquiredLease: SeatLease | null = null;
+    try {
+      const loaded = readOccupancyUnlocked(stateDir);
+      if (loaded.malformed) {
+        input.warn?.(loaded.warning ?? "occupancy.json malformed");
+        const decision: LocalSeatDecision = {
+          ok: false,
+          selectedHost: null,
+          selectedSeat: null,
+          model: input.model ?? null,
+          reason: "occupancy-malformed",
+          lease: null,
+          skipped: emptySkipSummary(),
+          drainWarning: drain.warning,
+        };
+        if (logDecision) {
+          appendDecisionLog(stateDir, {
+            at: now.toISOString(),
+            jobId: input.jobId ?? "",
+            agentName: input.agentName ?? "",
+            selectedHost: null,
+            selectedSeat: null,
+            model: input.model ?? null,
+            reason: decision.reason,
+            skipped: decision.skipped,
+          });
+        }
+        return decision;
+      }
+
+      const { kept } = pruneLeases(loaded.ledger.leases, now);
+      if (kept.length !== loaded.ledger.leases.length) {
+        writeOccupancyUnlocked(stateDir, { leases: kept });
+      }
+
+      const picked = pickSeat({
+        hosts,
+        ladder,
+        leased: leasedSeatKeys(kept),
+        drain,
+        now,
+      requiredTokens: input.requiredTokens,
+    });
+
+      let lease: SeatLease | null = null;
+      if (picked.slot && acquire) {
+        lease = {
+          host: picked.slot.host,
+          seat: picked.slot.seat,
+          pid: Number.isInteger(input.pid) && Number(input.pid) > 0 ? Number(input.pid) : process.pid,
+          agentId: input.agentId ?? "",
+          agentName: input.agentName ?? "",
+          jobId: input.jobId ?? "",
+          model: input.model ?? picked.host?.model ?? "",
+          startedAt: now.toISOString(),
+          ttlSeconds:
+            Number.isFinite(Number(input.ttlSeconds)) && Number(input.ttlSeconds) > 0
+              ? Math.floor(Number(input.ttlSeconds))
+              : DEFAULT_LEASE_TTL_SECONDS,
+        };
+        if (input.issueId && input.issueId.trim()) lease.issueId = input.issueId.trim();
+        kept.push(lease);
+        writeOccupancyUnlocked(stateDir, { leases: kept });
+        acquiredLease = lease;
+      } else if (kept.length !== loaded.ledger.leases.length) {
+        writeOccupancyUnlocked(stateDir, { leases: kept });
+      }
+
       const decision: LocalSeatDecision = {
-        ok: false,
-        selectedHost: null,
-        selectedSeat: null,
-        model: input.model ?? null,
-        reason: "occupancy-malformed",
-        lease: null,
-        skipped: emptySkipSummary(),
+        ok: Boolean(picked.slot),
+        selectedHost: picked.slot?.host ?? null,
+        selectedSeat: picked.slot?.seat ?? null,
+        model: input.model ?? picked.host?.model ?? null,
+        reason: picked.reason,
+        lease,
+        skipped: picked.skipped,
         drainWarning: drain.warning,
       };
+
       if (logDecision) {
         appendDecisionLog(stateDir, {
           at: now.toISOString(),
           jobId: input.jobId ?? "",
           agentName: input.agentName ?? "",
-          selectedHost: null,
-          selectedSeat: null,
-          model: input.model ?? null,
+          selectedHost: decision.selectedHost,
+          selectedSeat: decision.selectedSeat,
+          model: decision.model,
           reason: decision.reason,
           skipped: decision.skipped,
         });
       }
+
       return decision;
+    } catch (err) {
+      if (acquiredLease) {
+        try {
+          const loaded = readOccupancyUnlocked(stateDir);
+          if (!loaded.malformed) {
+            const next = loaded.ledger.leases.filter(
+              (row) =>
+                !(
+                  row.host === acquiredLease!.host &&
+                  row.seat === acquiredLease!.seat &&
+                  row.pid === acquiredLease!.pid &&
+                  row.jobId === acquiredLease!.jobId
+                ),
+            );
+            writeOccupancyUnlocked(stateDir, { leases: next });
+          }
+        } catch {
+          // Best-effort unwind; TTL/dead-PID pruning still covers a stuck lease.
+        }
+      }
+      throw err;
     }
-
-    const { kept } = pruneLeases(loaded.ledger.leases, now);
-    if (kept.length !== loaded.ledger.leases.length) {
-      writeOccupancyUnlocked(stateDir, { leases: kept });
-    }
-
-    const picked = pickSeat({
-      hosts,
-      ladder,
-      leased: leasedSeatKeys(kept),
-      drain,
-      now,
-      requiredTokens: input.requiredTokens,
-    });
-
-    let lease: SeatLease | null = null;
-    if (picked.slot && acquire) {
-      lease = {
-        host: picked.slot.host,
-        seat: picked.slot.seat,
-        pid: Number.isInteger(input.pid) && Number(input.pid) > 0 ? Number(input.pid) : process.pid,
-        agentId: input.agentId ?? "",
-        agentName: input.agentName ?? "",
-        jobId: input.jobId ?? "",
-        model: input.model ?? picked.host?.model ?? "",
-        startedAt: now.toISOString(),
-        ttlSeconds:
-          Number.isFinite(Number(input.ttlSeconds)) && Number(input.ttlSeconds) > 0
-            ? Math.floor(Number(input.ttlSeconds))
-            : DEFAULT_LEASE_TTL_SECONDS,
-      };
-      if (input.issueId && input.issueId.trim()) lease.issueId = input.issueId.trim();
-      kept.push(lease);
-      writeOccupancyUnlocked(stateDir, { leases: kept });
-    } else if (kept.length !== loaded.ledger.leases.length) {
-      writeOccupancyUnlocked(stateDir, { leases: kept });
-    }
-
-    const decision: LocalSeatDecision = {
-      ok: Boolean(picked.slot),
-      selectedHost: picked.slot?.host ?? null,
-      selectedSeat: picked.slot?.seat ?? null,
-      model: input.model ?? picked.host?.model ?? null,
-      reason: picked.reason,
-      lease,
-      skipped: picked.skipped,
-      drainWarning: drain.warning,
-    };
-
-    if (logDecision) {
-      appendDecisionLog(stateDir, {
-        at: now.toISOString(),
-        jobId: input.jobId ?? "",
-        agentName: input.agentName ?? "",
-        selectedHost: decision.selectedHost,
-        selectedSeat: decision.selectedSeat,
-        model: decision.model,
-        reason: decision.reason,
-        skipped: decision.skipped,
-      });
-    }
-
-    return decision;
   });
 }
 

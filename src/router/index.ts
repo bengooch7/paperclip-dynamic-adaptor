@@ -12,6 +12,7 @@ export {
 export {
   DEFAULT_HOST_SEAT_COUNTS,
   DEFAULT_SEAT_LADDER,
+  appendLocalSeatDecisionLog,
   applySeatAvailabilityToHosts,
   resolveSeatLadder,
   selectLocalSeat,
@@ -33,6 +34,37 @@ export {
   readSubscriptionPoolSnapshot,
 } from "./probes.js";
 export type { LocalHostTarget, SnapshotCollectorConfig } from "./probes.js";
+export {
+  CONTEXT_TIER_128K_TOKENS,
+  DEFAULT_128K_ENDPOINTS,
+  DEFAULT_128K_HOSTS,
+  TIER_128K_HOST_ORDER,
+  default128kSeatLadder,
+  is128kCapableSeat,
+  isTier128kHostId,
+} from "./host-tiers.js";
+export {
+  DEFAULT_COMPACTION_ESCALATION_CONFIG,
+  DEFAULT_COMPACTION_KILL_GRACE_MS,
+  DEFAULT_COMPACTION_RING_BYTES,
+  DEFAULT_COMPACTION_THRESHOLD,
+  DEFAULT_COMPACTION_WINDOW_MS,
+  abortChildProcess,
+  createCompactionEscalationMonitor,
+  isCrossEndpointResumeError,
+  resolveCompactionEscalationConfig,
+  resumeFailedBeforeWork,
+} from "./compaction-escalation.js";
+export {
+  LOCAL_ONLY_OVERFLOW_ERROR_CODE,
+  MAX_128K_ESCALATIONS,
+  MAX_BEYOND_128K_ESCALATIONS,
+  acquire128kSeat,
+  classificationRequiresLocal,
+  isLocalOnlyTask,
+  planThrashEscalation,
+  selectCloudRunnerUp,
+} from "./context-escalation.js";
 export type {
   AgentRoutingOverrides,
   CardClassification,

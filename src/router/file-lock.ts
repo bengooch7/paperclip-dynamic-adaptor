@@ -23,6 +23,11 @@ function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function sleepMsSync(ms: number): void {
+  const shared = new Int32Array(new SharedArrayBuffer(4));
+  Atomics.wait(shared, 0, 0, Math.max(1, ms));
+}
+
 function errnoCode(err: unknown): string {
   return err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code) : "";
 }
@@ -150,5 +155,28 @@ export async function withExclusiveFileLock<T>(lockPath: string, fn: () => T | P
       throw new Error(`timed out waiting for inference occupancy lock at ${lockPath}`);
     }
     await sleepMs(LOCK_RETRY_MS);
+  }
+}
+
+/**
+ * Synchronous form of the same O_EXCL lock protocol, for signal handlers that
+ * cannot await. Uses the identical exclusive-create / inode-verified release path.
+ */
+export function withExclusiveFileLockSync<T>(lockPath: string, fn: () => T): T {
+  const started = Date.now();
+  while (true) {
+    const held = tryExclusiveCreate(lockPath);
+    if (held !== null) {
+      try {
+        return fn();
+      } finally {
+        releaseHeldLock(lockPath, held);
+      }
+    }
+    recoverStaleLockfile(lockPath);
+    if (Date.now() - started > LOCK_TIMEOUT_MS) {
+      throw new Error(`timed out waiting for inference occupancy lock at ${lockPath}`);
+    }
+    sleepMsSync(LOCK_RETRY_MS);
   }
 }

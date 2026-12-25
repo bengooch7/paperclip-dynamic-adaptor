@@ -1,6 +1,6 @@
 import { closeSync, constants, fsyncSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
 import path from "node:path";
-import { isPidAlive, withExclusiveFileLock } from "./file-lock.js";
+import { isPidAlive, withExclusiveFileLock, withExclusiveFileLockSync } from "./file-lock.js";
 import {
   DEFAULT_LEASE_TTL_SECONDS,
   STATE_FILE_MODE,
@@ -164,6 +164,11 @@ export async function withOccupancyLock<T>(
   return withExclusiveFileLock(occupancyLockPath(stateDir), fn);
 }
 
+export function withOccupancyLockSync<T>(stateDir: string, fn: () => T): T {
+  ensureStateDir(stateDir);
+  return withExclusiveFileLockSync(occupancyLockPath(stateDir), fn);
+}
+
 export async function readOccupancy(
   options: { stateDir?: string; now?: Date; warn?: (message: string) => void } = {},
 ): Promise<OccupancyReadResult> {
@@ -261,16 +266,24 @@ function leaseMatchesRelease(lease: SeatLease, input: ReleaseLeaseInput): boolea
   return true;
 }
 
+function releaseSeatLeaseUnlocked(stateDir: string, input: ReleaseLeaseInput, now: Date): boolean {
+  const loaded = readOccupancyUnlocked(stateDir);
+  if (loaded.malformed) return false;
+  const { kept } = pruneLeases(loaded.ledger.leases, now);
+  const next = kept.filter((row) => !leaseMatchesRelease(row, input));
+  const released = next.length !== kept.length;
+  writeOccupancyUnlocked(stateDir, { leases: next });
+  return released;
+}
+
 export async function releaseSeatLease(input: ReleaseLeaseInput): Promise<boolean> {
   const stateDir = input.stateDir ?? resolveInferenceStateDir();
   const now = input.now instanceof Date ? input.now : new Date();
-  return withOccupancyLock(stateDir, () => {
-    const loaded = readOccupancyUnlocked(stateDir);
-    if (loaded.malformed) return false;
-    const { kept } = pruneLeases(loaded.ledger.leases, now);
-    const next = kept.filter((row) => !leaseMatchesRelease(row, input));
-    const released = next.length !== kept.length;
-    writeOccupancyUnlocked(stateDir, { leases: next });
-    return released;
-  });
+  return withOccupancyLock(stateDir, () => releaseSeatLeaseUnlocked(stateDir, input, now));
+}
+
+export function releaseSeatLeaseSync(input: ReleaseLeaseInput): boolean {
+  const stateDir = input.stateDir ?? resolveInferenceStateDir();
+  const now = input.now instanceof Date ? input.now : new Date();
+  return withOccupancyLockSync(stateDir, () => releaseSeatLeaseUnlocked(stateDir, input, now));
 }

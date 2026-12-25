@@ -424,4 +424,29 @@ describe("ranked local seat router", () => {
       holder.kill("SIGKILL");
     }
   });
+
+  it("does not throw or leak a lease when the decision log path is a directory", async () => {
+    fs.mkdirSync(path.join(stateDir, "local-seat-decisions.jsonl"));
+    const decision = await selectLocalSeat({
+      hosts: HOSTS,
+      acquire: true,
+      pid: process.pid,
+      jobId: "eisdir-job",
+      stateDir,
+    });
+    expect(decision.ok).toBe(true);
+    expect(decision.lease).toBeTruthy();
+    const occupancy = await readOccupancy({ stateDir });
+    expect(occupancy.leases).toHaveLength(1);
+    expect(occupancy.leases[0]?.jobId).toBe("eisdir-job");
+    const released = await releaseSeatLease({
+      host: decision.lease!.host,
+      seat: decision.lease!.seat,
+      pid: decision.lease!.pid,
+      jobId: decision.lease!.jobId,
+      stateDir,
+    });
+    expect(released).toBe(true);
+    expect((await readOccupancy({ stateDir })).leases).toHaveLength(0);
+  });
 });
