@@ -36,6 +36,32 @@ function isFresh(iso: string | null | undefined, nowMs: number, maxAgeMs: number
   return age >= 0 && age <= Math.max(0, maxAgeMs);
 }
 
+function finiteTokPerSec(value: unknown): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * High/critical cards need a speed signal when one exists, but idle llama.cpp
+ * `/slots` payloads often omit tok/s entirely. Missing tok/s is not treated as slow.
+ *
+ * Preference order:
+ * 1. Fresh live tok/s reading
+ * 2. Configured/stored tokPerSec baseline when no fresh live reading is present
+ * 3. No signal → eligible (other local gates still apply)
+ */
+function meetsHighPriorityTokPerSec(host: LocalHostReading, policy: RouterPolicy): boolean {
+  const minTps = Number(policy.minHighPriorityTokPerSec);
+  if (!(minTps > 0)) return true;
+
+  const tps = finiteTokPerSec(host.tokPerSec);
+  // No live reading and no configured baseline: idle slots stay eligible.
+  if (tps === null) return true;
+  // Fresh live tok/s, or a stored/configured baseline when slots are idle.
+  return tps >= minTps;
+}
+
 export function selectEffort(
   size: CardSize,
   workType: WorkType,
@@ -63,10 +89,7 @@ function selectEligibleLocalHosts(
     if (!isFresh(host.readAt, nowMs, policy.maxReadingAgeMs)) return false;
     if (!(Number(host.openSeats) > 0)) return false;
     if (!(Number(host.contextCap) >= profile.effectiveEstTokens)) return false;
-    if (needsHighSpeed && policy.minHighPriorityTokPerSec > 0) {
-      if (!isFresh(host.tokPerSecReadAt, nowMs, policy.maxTokPerSecAgeMs)) return false;
-      if (!(Number(host.tokPerSec) >= policy.minHighPriorityTokPerSec)) return false;
-    }
+    if (needsHighSpeed && !meetsHighPriorityTokPerSec(host, policy)) return false;
     return true;
   });
 

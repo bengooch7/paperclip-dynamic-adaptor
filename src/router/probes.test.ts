@@ -51,6 +51,76 @@ describe("probeLocalHost", () => {
     }
   });
 
+  it("leaves tokPerSec null for idle slots and falls back to a configured baseline", async () => {
+    const idleFetch = async (url: string) => {
+      if (url.endsWith("/v1/models")) {
+        return { ok: true, status: 200, json: async () => ({ data: [{ id: "local-15b" }] }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [
+          { id: 0, n_ctx: 65536, is_processing: false, speculative: false },
+          { id: 1, n_ctx: 65536, is_processing: false, speculative: false },
+        ],
+      };
+    };
+
+    const idle = await probeLocalHost(
+      { id: "caroline", endpoint: "http://127.0.0.1:8080/v1", model: "local-15b" },
+      { fetchImpl: idleFetch, now: NOW },
+    );
+    expect(idle.healthy).toBe(true);
+    expect(idle.openSeats).toBe(2);
+    expect(idle.tokPerSec).toBeNull();
+    expect(idle.tokPerSecReadAt).toBeNull();
+
+    const withBaseline = await probeLocalHost(
+      { id: "caroline", endpoint: "http://127.0.0.1:8080/v1", model: "local-15b", tokPerSec: 42 },
+      { fetchImpl: idleFetch, now: NOW },
+    );
+    expect(withBaseline.healthy).toBe(true);
+    expect(withBaseline.tokPerSec).toBe(42);
+    expect(withBaseline.tokPerSecReadAt).toBe(NOW.toISOString());
+  });
+
+  it("reads tok/s from nested timings and next_token slot shapes", async () => {
+    const fetchImpl = async (url: string) => {
+      if (url.endsWith("/v1/models")) {
+        return { ok: true, status: 200, json: async () => ({ data: [{ id: "local-15b" }] }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          slots: [
+            {
+              id: 0,
+              n_ctx: 65536,
+              is_processing: true,
+              timings: { predicted_per_second: 33.5 },
+            },
+            {
+              id: 1,
+              n_ctx: 65536,
+              is_processing: true,
+              next_token: [{ predicted_per_second: 41.25, n_decoded: 12 }],
+            },
+          ],
+        }),
+      };
+    };
+
+    const reading = await probeLocalHost(
+      { id: "atlas", endpoint: "http://127.0.0.1:8080/v1", model: "local-15b" },
+      { fetchImpl, now: NOW },
+    );
+    expect(reading.healthy).toBe(true);
+    expect(reading.openSeats).toBe(0);
+    expect(reading.tokPerSec).toBe(41.25);
+    expect(reading.tokPerSecReadAt).toBe(NOW.toISOString());
+  });
+
   it("fails closed on group-readable key, symlink key, HTTP errors, and network throws", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "probe-bad-"));
     try {
