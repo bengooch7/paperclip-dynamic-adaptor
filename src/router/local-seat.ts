@@ -46,6 +46,7 @@ export const DEFAULT_SEAT_LADDER: readonly SeatSlot[] = [
   { host: "atlas", seat: 2 },
   { host: "caroline", seat: 3 },
   { host: "caroline", seat: 4 },
+  { host: "black-mesa", seat: 1 },
 ];
 
 export const DEFAULT_HOST_SEAT_COUNTS: Readonly<Record<string, number>> = {
@@ -54,6 +55,7 @@ export const DEFAULT_HOST_SEAT_COUNTS: Readonly<Record<string, number>> = {
   caroline: 4,
   pbody: 2,
   atlas: 2,
+  "black-mesa": 1,
 };
 
 export interface SeatSkipSummary {
@@ -172,11 +174,14 @@ export function resolveSeatLadder(
   return defaultLadderForHosts(configuredHosts);
 }
 
+export const BLACK_MESA_CONTEXT_CAP = 32768;
+
 export function defaultHostsFromLadder(): LocalSeatHostConfig[] {
   return Object.entries(DEFAULT_HOST_SEAT_COUNTS).map(([id, seats]) => ({
     id,
     seats,
     healthy: true,
+    ...(id === "black-mesa" ? { contextCap: BLACK_MESA_CONTEXT_CAP } : {}),
   }));
 }
 
@@ -193,10 +198,21 @@ function hostIsHealthy(host: LocalSeatHostConfig | undefined): boolean {
   return host.healthy !== false;
 }
 
+function effectiveContextCap(host: LocalSeatHostConfig): number | undefined {
+  const reported = Number.isFinite(host.contextCap) && Number(host.contextCap) > 0
+    ? Math.floor(Number(host.contextCap))
+    : undefined;
+  if (host.id === "black-mesa") {
+    return Math.min(reported ?? BLACK_MESA_CONTEXT_CAP, BLACK_MESA_CONTEXT_CAP);
+  }
+  return reported;
+}
+
 function hostFitsContext(host: LocalSeatHostConfig, requiredTokens?: number): boolean {
   if (!Number.isFinite(requiredTokens) || Number(requiredTokens) <= 0) return true;
-  if (!Number.isFinite(host.contextCap) || Number(host.contextCap) <= 0) return true;
-  return Number(host.contextCap) >= Number(requiredTokens);
+  const cap = effectiveContextCap(host);
+  if (cap === undefined) return true;
+  return cap >= Number(requiredTokens);
 }
 
 export function appendLocalSeatDecisionLog(

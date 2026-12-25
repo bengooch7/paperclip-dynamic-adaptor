@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { isHostDrained, readDrainState } from "./drain.js";
-import { DEFAULT_SEAT_LADDER, resolveSeatLadder, selectLocalSeat } from "./local-seat.js";
+import { DEFAULT_HOST_SEAT_COUNTS, DEFAULT_SEAT_LADDER, applySeatAvailabilityToHosts, defaultHostsFromLadder, resolveSeatLadder, selectLocalSeat } from "./local-seat.js";
+import { is128kCapableSeat, TIER_128K_HOST_ORDER } from "./host-tiers.js";
 import { readOccupancy, releaseSeatLease } from "./occupancy.js";
 import { runSelectLocalSeatCli } from "../cli/select-local-seat.js";
 
@@ -14,6 +15,7 @@ const HOSTS = [
   { id: "caroline", seats: 4, healthy: true, contextCap: 131072 },
   { id: "pbody", seats: 2, healthy: true, contextCap: 32768 },
   { id: "atlas", seats: 2, healthy: true, contextCap: 32768 },
+  { id: "black-mesa", seats: 1, healthy: true, contextCap: 32768 },
 ];
 
 function makeStateDir(): string {
@@ -51,6 +53,7 @@ describe("ranked local seat router", () => {
       "atlas/2",
       "caroline/3",
       "caroline/4",
+      "black-mesa/1",
     ]);
     expect(resolveSeatLadder(HOSTS).map((slot) => `${slot.host}/${slot.seat}`)).toEqual(
       DEFAULT_SEAT_LADDER.map((slot) => `${slot.host}/${slot.seat}`),
@@ -449,4 +452,106 @@ describe("ranked local seat router", () => {
     expect(released).toBe(true);
     expect((await readOccupancy({ stateDir })).leases).toHaveLength(0);
   });
+
+  it("places black-mesa last with one seat and a 32k ceiling, outside the 128k tier", () => {
+    expect(DEFAULT_SEAT_LADDER.at(-1)).toEqual({ host: "black-mesa", seat: 1 });
+    expect(DEFAULT_HOST_SEAT_COUNTS["black-mesa"]).toBe(1);
+    const defaults = defaultHostsFromLadder();
+    const blackMesa = defaults.find((host) => host.id === "black-mesa");
+    expect(blackMesa?.seats).toBe(1);
+    expect(blackMesa?.contextCap).toBe(32768);
+    expect(TIER_128K_HOST_ORDER).not.toContain("black-mesa");
+    expect(is128kCapableSeat({ host: "black-mesa", contextCap: 32768 })).toBe(false);
+  });
+
+  it("skips black-mesa when drain/hosts.json marks it drained with reason game-mode", async () => {
+    const now = new Date("2026-12-25T18:00:00.000Z");
+    writeDrain(stateDir, {
+      hosts: {
+        forge: { drained: true, resumeAt: null },
+        bluepill: { drained: true, resumeAt: null },
+        caroline: { drained: true, resumeAt: null },
+        pbody: { drained: true, resumeAt: null },
+        atlas: { drained: true, resumeAt: null },
+        "black-mesa": { drained: true, resumeAt: null, reason: "game-mode" },
+      },
+    });
+    const drained = await selectLocalSeat({ hosts: HOSTS, now, stateDir, acquire: false });
+    expect(drained.selectedHost).toBeNull();
+    expect(drained.skipped.drained).toContain("black-mesa");
+    const state = readDrainState({ stateDir, now });
+    expect(state.hosts["black-mesa"]?.reason).toBe("game-mode");
+    expect(isHostDrained("black-mesa", state, now)).toBe(true);
+  });
+
+  it("does not assign black-mesa a request above its 32k context ceiling", async () => {
+    const now = new Date("2026-12-25T18:00:00.000Z");
+    writeDrain(stateDir, {
+      hosts: {
+        forge: { drained: true, resumeAt: null },
+        bluepill: { drained: true, resumeAt: null },
+        caroline: { drained: true, resumeAt: null },
+        pbody: { drained: true, resumeAt: null },
+        atlas: { drained: true, resumeAt: null },
+      },
+    });
+    const decision = await selectLocalSeat({
+      hosts: HOSTS,
+      now,
+      stateDir,
+      acquire: false,
+      requiredTokens: 65536,
+    });
+    expect(decision.selectedHost).toBeNull();
+    expect(decision.skipped.contextCap).toContain("black-mesa");
+  });
+
+
+  it("rejects a 65536-token request when a dispatch probe reports black-mesa contextCap 65536, and accepts <= 32768", async () => {
+    const now = new Date("2026-12-25T18:00:00.000Z");
+    writeDrain(stateDir, {
+      hosts: {
+        forge: { drained: true, resumeAt: null },
+        bluepill: { drained: true, resumeAt: null },
+        caroline: { drained: true, resumeAt: null },
+        pbody: { drained: true, resumeAt: null },
+        atlas: { drained: true, resumeAt: null },
+      },
+    });
+    const probeHosts = HOSTS.map((host) => ({
+      ...host,
+      contextCap: host.id === "black-mesa" ? 65536 : host.contextCap,
+      openSeats: host.seats,
+      totalSeats: host.seats,
+    }));
+    const drain = readDrainState({ stateDir, now });
+    const tooBig = applySeatAvailabilityToHosts(probeHosts, probeHosts, [], drain, now, 65536);
+    const blackMesaBig = tooBig.find((host) => host.id === "black-mesa");
+    expect(blackMesaBig?.openSeats).toBe(0);
+
+    const fits = applySeatAvailabilityToHosts(probeHosts, probeHosts, [], drain, now, 32768);
+    const blackMesaFits = fits.find((host) => host.id === "black-mesa");
+    expect(blackMesaFits?.openSeats).toBe(1);
+
+    const rejected = await selectLocalSeat({
+      hosts: probeHosts,
+      now,
+      stateDir,
+      acquire: false,
+      requiredTokens: 65536,
+    });
+    expect(rejected.selectedHost).toBeNull();
+    expect(rejected.skipped.contextCap).toContain("black-mesa");
+
+    const accepted = await selectLocalSeat({
+      hosts: probeHosts,
+      now,
+      stateDir,
+      acquire: false,
+      requiredTokens: 32768,
+    });
+    expect(accepted.selectedHost).toBe("black-mesa");
+    expect(accepted.selectedSeat).toBe(1);
+  });
+
 });
