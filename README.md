@@ -64,19 +64,22 @@ When enforce mode selects a `local` host, `PAPERCLIP_DYNAMIC_ROUTER_PROVIDER`, `
 
 Local runs are assigned a ranked `(host, seat)` rather than a host alone. Shared state lives under `/var/lib/paperclip-inference-state/` (override with `PAPERCLIP_INFERENCE_STATE_DIR`):
 
-- `occupancy.json` — active seat leases (`host`, `seat`, `pid`, `agentId`, `agentName`, `jobId`, `issueId`, `model`, `startedAt`, `ttlSeconds`). Read-modify-write is guarded by an advisory `flock` (python3/fcntl) or an exclusive lockfile. Stale leases are pruned when the pid is dead (`ESRCH`; `EPERM` counts as alive) or the TTL (default 1800s) expires. Writes use temp-file + rename and prefer mode `0640`.
+- `occupancy.json` — active seat leases (`host`, `seat`, `pid`, `agentId`, `agentName`, `jobId`, `issueId`, `model`, `startedAt`, `ttlSeconds`). Read-modify-write is guarded by an OS advisory flock held through `python3`/`fcntl.flock` on `occupancy.lock`. If `python3` is unavailable, the adaptor falls back to an exclusive `O_EXCL` lockfile and recovers a stale lock by renaming the observed inode before unlinking it. Stale leases are pruned when the pid is dead (`ESRCH`; `EPERM` counts as alive) or the TTL (default 1800s) expires. Any invalid lease row makes the ledger `occupancy-malformed` and blocks new acquires. Writes use temp-file + rename and prefer mode `0640` on state files only.
 - `local-seat-decisions.jsonl` — one compact decision line per selection or no-seat/drained skip.
-- `drain/hosts.json` — read-only here (M.D.R. owns writes). Canonical shape: `{ "hosts": { "<hostId>": { "drained": boolean, "resumeAt": string | null, "reason"?: string } } }`. A direct host map is also accepted. A host is drained only while `drained === true` and (`resumeAt === null` or `resumeAt` is still in the future). Missing file means no hosts are drained; malformed JSON logs a warning and fails safe.
+- `drain/hosts.json` — read-only here (M.D.R. owns writes). Canonical shape: `{ "hosts": { "<hostId>": { "drained": boolean, "resumeAt": string | null, "reason"?: string } } }`. A direct host map is also accepted. A host is drained only while `drained === true` and (`resumeAt === null` or `resumeAt` is still in the future). Missing file means no hosts are drained. Malformed JSON or a malformed `resumeAt` logs a warning and fails closed: affected hosts are treated as drained so new seats are not opened.
 
 `select-local-seat.mjs` (after `npm run build`) exposes the same picker for external scripts:
 
 ```bash
 node select-local-seat.mjs --peek
-node select-local-seat.mjs --acquire --job-id issue-1 --agent-name Wirt
+node select-local-seat.mjs --acquire --pid <holder-pid> --job-id issue-1 --agent-name Wirt
 node select-local-seat.mjs --occupancy
 node select-local-seat.mjs --drain --host forge
+node select-local-seat.mjs --release --job-id issue-1
 node select-local-seat.mjs --release --host forge --seat 1
 ```
+
+`--acquire` requires `--pid <holder-pid>` (alias `--owner-pid`) for the live process that will keep the lease. The CLI process itself must not be recorded as the holder, because it exits immediately and the next picker would prune the lease. Runtime code never `chmod`s the parent state directory, so provisioning can keep setgid bits and default ACLs.
 
 `execute()` reports `provider` as `"local"`, `"openrouter"`, or `"xai"` from the selected route and endpoint, so Paperclip `cost_events` are not hardcoded to `xai`.
 

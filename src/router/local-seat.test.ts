@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -123,6 +123,7 @@ describe("ranked local seat router", () => {
     const malformed = readDrainState({ stateDir, now, warn: (message) => warnings.push(message) });
     expect(malformed.malformed).toBe(true);
     expect(warnings.length).toBeGreaterThan(0);
+    expect(isHostDrained("forge", malformed, now)).toBe(true);
     const afterMalformed = await selectLocalSeat({
       hosts: HOSTS,
       now,
@@ -130,7 +131,72 @@ describe("ranked local seat router", () => {
       acquire: false,
       warn: (message) => warnings.push(message),
     });
-    expect(`${afterMalformed.selectedHost}/${afterMalformed.selectedSeat}`).toBe("forge/1");
+    expect(afterMalformed.ok).toBe(false);
+    expect(afterMalformed.reason).toBe("all-drained");
+
+    writeDrain(stateDir, { hosts: { forge: { drained: true, resumeAt: "not-a-timestamp" } } });
+    const badResume = readDrainState({ stateDir, now });
+    expect(isHostDrained("forge", badResume, now)).toBe(true);
+    const afterBadResume = await selectLocalSeat({ hosts: HOSTS, now, stateDir, acquire: false });
+    expect(afterBadResume.selectedHost).toBe("bluepill");
+  });
+
+  it("treats invalid occupancy lease rows as occupancy-malformed", async () => {
+    fs.writeFileSync(
+      path.join(stateDir, "occupancy.json"),
+      JSON.stringify({
+        leases: [
+          {
+            host: "forge",
+            seat: 1,
+            pid: process.pid,
+            agentId: "a",
+            agentName: "ok",
+            jobId: "good",
+            model: "m",
+            startedAt: new Date().toISOString(),
+            ttlSeconds: 1800,
+          },
+          { host: "forge", seat: "nope" },
+        ],
+      }),
+    );
+    const occupancy = await readOccupancy({ stateDir });
+    expect(occupancy.malformed).toBe(true);
+    const decision = await selectLocalSeat({ hosts: HOSTS, acquire: true, pid: process.pid, stateDir });
+    expect(decision.ok).toBe(false);
+    expect(decision.reason).toBe("occupancy-malformed");
+    const raw = JSON.parse(fs.readFileSync(path.join(stateDir, "occupancy.json"), "utf8")) as {
+      leases: unknown[];
+    };
+    expect(raw.leases).toHaveLength(2);
+  });
+
+  it("does not chmod an existing stateDir during acquire, release, or decision-log writes", async () => {
+    const customMode = 0o2750;
+    fs.chmodSync(stateDir, customMode);
+    const before = fs.statSync(stateDir).mode & 0o7777;
+    expect(before).toBe(customMode);
+
+    const acquired = await selectLocalSeat({
+      hosts: HOSTS,
+      acquire: true,
+      pid: process.pid,
+      jobId: "mode-job",
+      stateDir,
+    });
+    expect(acquired.ok).toBe(true);
+    await releaseSeatLease({
+      host: acquired.selectedHost!,
+      seat: acquired.selectedSeat!,
+      pid: process.pid,
+      jobId: "mode-job",
+      stateDir,
+    });
+
+    const after = fs.statSync(stateDir).mode & 0o7777;
+    expect(after).toBe(before);
+    expect(after & 0o2000).toBe(0o2000);
   });
 
   it("prunes stale leases by dead pid and TTL expiry", async () => {
@@ -299,5 +365,63 @@ describe("ranked local seat router", () => {
     expect(cli.ok).toBe(true);
     expect(cli.selectedHost).toBe("forge");
     expect(cli.selectedSeat).toBe(1);
+  });
+
+  it("keeps a CLI --acquire lease after the helper exits and releases by --job-id", async () => {
+    if (!fs.existsSync(path.resolve("dist/cli/select-local-seat.js"))) {
+      throw new Error("dist/cli/select-local-seat.js is required for the CLI subprocess test; run npm run build");
+    }
+
+    const holder = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    const holderPid = holder.pid;
+    expect(holderPid).toBeGreaterThan(0);
+    const cli = path.resolve("select-local-seat.mjs");
+    const hosts = JSON.stringify([{ id: "forge", seats: 1, healthy: true }]);
+
+    try {
+      const missingPid = spawnSync(process.execPath, [cli, "--acquire", "--state-dir", stateDir, "--hosts", hosts], {
+        encoding: "utf8",
+      });
+      expect(missingPid.status).toBe(2);
+      expect(JSON.parse(missingPid.stdout)).toMatchObject({ ok: false });
+
+      const acquired = spawnSync(
+        process.execPath,
+        [cli, "--acquire", "--owner-pid", String(holderPid), "--job-id", "cli-lease-1", "--state-dir", stateDir, "--hosts", hosts],
+        { encoding: "utf8" },
+      );
+      expect(acquired.status).toBe(0);
+      expect(JSON.parse(acquired.stdout)).toMatchObject({ ok: true, selectedHost: "forge", selectedSeat: 1 });
+
+      const peek = spawnSync(
+        process.execPath,
+        [cli, "--peek", "--state-dir", stateDir, "--hosts", hosts],
+        { encoding: "utf8" },
+      );
+      expect(JSON.parse(peek.stdout)).toMatchObject({ ok: false, selectedHost: null });
+
+      const secondAcquire = spawnSync(
+        process.execPath,
+        [cli, "--acquire", "--pid", String(holderPid), "--job-id", "cli-lease-2", "--state-dir", stateDir, "--hosts", hosts],
+        { encoding: "utf8" },
+      );
+      expect(JSON.parse(secondAcquire.stdout)).toMatchObject({ ok: false, selectedHost: null });
+
+      const occupancy = await readOccupancy({ stateDir });
+      expect(occupancy.leases).toHaveLength(1);
+      expect(occupancy.leases[0]?.jobId).toBe("cli-lease-1");
+      expect(occupancy.leases[0]?.pid).toBe(holderPid);
+
+      const released = spawnSync(
+        process.execPath,
+        [cli, "--release", "--job-id", "cli-lease-1", "--state-dir", stateDir],
+        { encoding: "utf8" },
+      );
+      expect(released.status).toBe(0);
+      expect(JSON.parse(released.stdout)).toMatchObject({ ok: true, released: true });
+      expect((await readOccupancy({ stateDir })).leases).toHaveLength(0);
+    } finally {
+      holder.kill("SIGKILL");
+    }
   });
 });

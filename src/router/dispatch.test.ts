@@ -532,4 +532,88 @@ describe("resolveDynamicRoute", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("binds child env, endpoint, and model from the single acquired lease host", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dispatch-lease-bind-"));
+    try {
+      const files = writeFixtureFiles(dir);
+      const healthyFetch = async (url: string) => {
+        if (url.endsWith("/v1/models")) {
+          return { ok: true, status: 200, json: async () => ({ data: [] }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ id: 0, n_ctx: 65536, is_processing: false, predicted_per_second: 80 }],
+        };
+      };
+
+      const { selectLocalSeat } = await import("./local-seat.js");
+      const occupied = await selectLocalSeat({
+        hosts: [
+          { id: "forge", seats: 1, healthy: true },
+          { id: "bluepill", seats: 1, healthy: true },
+        ],
+        acquire: true,
+        pid: process.pid,
+        jobId: "hold-forge",
+        stateDir,
+      });
+      expect(`${occupied.selectedHost}/${occupied.selectedSeat}`).toBe("forge/1");
+
+      const outcome = await resolveDynamicRoute({
+        config: {
+          dynamicRouter: {
+            enabled: true,
+            enforce: true,
+            mode: "smart",
+            ...files,
+            localHosts: [
+              {
+                id: "forge",
+                endpoint: "http://127.0.0.1:8095/v1",
+                model: "forge-model",
+                seats: 1,
+                command: "forge-wrapper",
+                endpointEnv: "GROK_MODELS_BASE_URL",
+              },
+              {
+                id: "bluepill",
+                endpoint: "http://127.0.0.1:8101/v1",
+                model: "bluepill-model",
+                seats: 1,
+                command: "bluepill-wrapper",
+                endpointEnv: "GROK_MODELS_BASE_URL",
+              },
+            ],
+          },
+        },
+        context: { issueId: "issue-1" },
+        now: NOW,
+        fetchImpl: healthyFetch,
+      });
+
+      expect(outcome.active && outcome.enforce && !outcome.blocked).toBe(true);
+      if (outcome.active && outcome.enforce && !outcome.blocked) {
+        expect(outcome.seatLease?.host).toBe("bluepill");
+        expect(outcome.seatLease?.seat).toBe(1);
+        expect(outcome.commandOverride).toBe("bluepill-wrapper");
+        expect(outcome.modelOverride).toBe("bluepill-model");
+        expect(outcome.envOverrides).toMatchObject({
+          PAPERCLIP_DYNAMIC_ROUTER_HOST: "bluepill",
+          PAPERCLIP_DYNAMIC_ROUTER_SEAT: "1",
+          PAPERCLIP_DYNAMIC_ROUTER_ENDPOINT: "http://127.0.0.1:8101/v1",
+          GROK_MODELS_BASE_URL: "http://127.0.0.1:8101/v1",
+        });
+        expect(outcome.decision.kind).toBe("run");
+        if (outcome.decision.kind === "run") {
+          expect(outcome.decision.selectedHost?.id).toBe("bluepill");
+          expect(outcome.decision.selectedSeat).toBe(1);
+          expect(outcome.decision.selectedModel).toBe("bluepill-model");
+        }
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

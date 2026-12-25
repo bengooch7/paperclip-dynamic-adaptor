@@ -1,4 +1,4 @@
-import { closeSync, constants, fsyncSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, constants, fsyncSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
 import path from "node:path";
 import { isPidAlive, withExclusiveFileLock } from "./file-lock.js";
 import {
@@ -66,18 +66,25 @@ function asLease(raw: unknown): SeatLease | null {
   return lease;
 }
 
+function parseLeaseList(list: unknown[]): OccupancyLedger | null {
+  const leases: SeatLease[] = [];
+  for (const row of list) {
+    const lease = asLease(row);
+    if (!lease) return null;
+    leases.push(lease);
+  }
+  return { leases };
+}
+
 function parseOccupancy(rawText: string): OccupancyLedger | null {
   try {
     const parsed = JSON.parse(rawText) as unknown;
-    if (Array.isArray(parsed)) {
-      const leases = parsed.map(asLease).filter((row): row is SeatLease => row !== null);
-      return { leases };
-    }
+    if (Array.isArray(parsed)) return parseLeaseList(parsed);
     if (!parsed || typeof parsed !== "object") return null;
     const obj = parsed as Record<string, unknown>;
     const list = Array.isArray(obj.leases) ? obj.leases : null;
     if (!list) return null;
-    return { leases: list.map(asLease).filter((row): row is SeatLease => row !== null) };
+    return parseLeaseList(list);
   } catch {
     return null;
   }
@@ -231,12 +238,27 @@ export async function acquireSeatLease(input: AcquireLeaseInput): Promise<SeatLe
 }
 
 export interface ReleaseLeaseInput {
-  host: string;
-  seat: number;
+  host?: string;
+  seat?: number;
   pid?: number;
   jobId?: string;
   stateDir?: string;
   now?: Date;
+}
+
+function leaseMatchesRelease(lease: SeatLease, input: ReleaseLeaseInput): boolean {
+  const host = typeof input.host === "string" ? input.host.trim() : "";
+  const seat = Number(input.seat);
+  const jobId = typeof input.jobId === "string" ? input.jobId.trim() : "";
+  const pid = Number(input.pid);
+  const hasHostSeat = Boolean(host) && Number.isInteger(seat) && seat >= 1;
+  const hasJobId = Boolean(jobId);
+  const hasPid = Number.isInteger(pid) && pid > 0;
+  if (!hasHostSeat && !hasJobId) return false;
+  if (hasHostSeat && (lease.host !== host || lease.seat !== seat)) return false;
+  if (hasJobId && lease.jobId !== jobId) return false;
+  if (hasPid && lease.pid !== pid) return false;
+  return true;
 }
 
 export async function releaseSeatLease(input: ReleaseLeaseInput): Promise<boolean> {
@@ -246,33 +268,9 @@ export async function releaseSeatLease(input: ReleaseLeaseInput): Promise<boolea
     const loaded = readOccupancyUnlocked(stateDir);
     if (loaded.malformed) return false;
     const { kept } = pruneLeases(loaded.ledger.leases, now);
-    const pid = Number.isInteger(input.pid) && Number(input.pid) > 0 ? Number(input.pid) : process.pid;
-    const next = kept.filter((row) => {
-      if (row.host !== input.host || row.seat !== input.seat) return true;
-      if (row.pid !== pid) return true;
-      if (input.jobId && row.jobId && row.jobId !== input.jobId) return true;
-      return false;
-    });
+    const next = kept.filter((row) => !leaseMatchesRelease(row, input));
     const released = next.length !== kept.length;
     writeOccupancyUnlocked(stateDir, { leases: next });
     return released;
   });
-}
-
-export function occupancyFileExists(stateDir = resolveInferenceStateDir()): boolean {
-  try {
-    readFileSync(occupancyPath(stateDir), "utf8");
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export function removeOccupancyTempFiles(stateDir: string): void {
-  // Test helper: leftover temps should not accumulate after atomic rename.
-  try {
-    unlinkSync(path.join(stateDir, `.occupancy.json.${process.pid}.tmp`));
-  } catch {
-    // ignore
-  }
 }

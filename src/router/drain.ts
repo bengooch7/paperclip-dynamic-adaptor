@@ -54,7 +54,8 @@ function parseDrainDocument(raw: unknown): Record<string, HostDrainRecord> | nul
  * A direct `{ "<hostId>": { ... } }` map is also accepted.
  *
  * A host is drained iff drained === true AND (resumeAt === null OR Date.parse(resumeAt) > now).
- * Missing file → all hosts available. Malformed file → warn and treat as not drained.
+ * Missing file → all hosts available.
+ * Malformed file or malformed resumeAt → warn and fail closed (treat hosts as drained).
  */
 export function readDrainState(
   options: { stateDir?: string; now?: Date; warn?: (message: string) => void } = {},
@@ -77,13 +78,13 @@ export function readDrainState(
   try {
     const parsed = parseDrainDocument(JSON.parse(rawText) as unknown);
     if (!parsed) {
-      const warning = `drain/hosts.json is malformed at ${filePath}; treating all hosts as not drained`;
+      const warning = `drain/hosts.json is malformed at ${filePath}; treating all hosts as drained`;
       options.warn?.(warning);
       return { hosts: {}, missing: false, malformed: true, warning };
     }
     return { hosts: parsed, missing: false, malformed: false, warning: null };
   } catch (err) {
-    const warning = `drain/hosts.json is malformed at ${filePath}: ${err instanceof Error ? err.message : String(err)}; treating all hosts as not drained`;
+    const warning = `drain/hosts.json is malformed at ${filePath}: ${err instanceof Error ? err.message : String(err)}; treating all hosts as drained`;
     options.warn?.(warning);
     return { hosts: {}, missing: false, malformed: true, warning };
   }
@@ -94,6 +95,7 @@ export function isHostDrained(
   drain: DrainReadResult | Record<string, HostDrainRecord>,
   now: Date = new Date(),
 ): boolean {
+  if ("malformed" in drain && (drain as DrainReadResult).malformed) return true;
   const hosts = "hosts" in drain && drain.hosts && typeof drain.hosts === "object" && "missing" in drain
     ? (drain as DrainReadResult).hosts
     : (drain as Record<string, HostDrainRecord>);

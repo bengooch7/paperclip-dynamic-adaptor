@@ -1529,6 +1529,21 @@ describe("grok_local execute", () => {
       const xai = await execute(await makeCtx("run-provider-xai", await makeTempRoot()));
       expect(xai.provider).toBe("xai");
 
+      const previousOpenRouter = process.env.OPENROUTER_API_KEY;
+      const previousXai = process.env.XAI_API_KEY;
+      try {
+        process.env.OPENROUTER_API_KEY = "test";
+        delete process.env.XAI_API_KEY;
+        const ambient = await execute(await makeCtx("run-provider-xai-ambient-openrouter", await makeTempRoot()));
+        expect(ambient.provider).toBe("xai");
+        expect(ambient.biller).toBe("grok");
+      } finally {
+        if (previousOpenRouter === undefined) delete process.env.OPENROUTER_API_KEY;
+        else process.env.OPENROUTER_API_KEY = previousOpenRouter;
+        if (previousXai === undefined) delete process.env.XAI_API_KEY;
+        else process.env.XAI_API_KEY = previousXai;
+      }
+
       const openrouterRoot = await makeTempRoot();
       const openrouterCtx = await makeCtx("run-provider-openrouter", openrouterRoot);
       openrouterCtx.config = {

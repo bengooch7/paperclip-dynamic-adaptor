@@ -17,11 +17,11 @@ export interface CliIo {
 function usage(): string {
   return [
     "Usage: select-local-seat [--acquire|--peek|--occupancy|--drain|--release]",
-    "  --acquire              Pick the next ranked seat and write an occupancy lease",
+    "  --acquire              Pick the next ranked seat and write an occupancy lease (requires --pid)",
     "  --peek                 Pick the next ranked seat without leasing (default)",
     "  --occupancy            Print pruned occupancy.json leases",
     "  --drain                Print drain state (optional --host <id>)",
-    "  --release              Release a lease (--host and --seat required)",
+    "  --release              Release a lease by --job-id and/or --host + --seat",
     "  --host <id>            Host id for drain/release",
     "  --seat <n>             1-indexed seat for release",
     "  --job-id <id>          Job id recorded on the lease / decision log",
@@ -29,7 +29,8 @@ function usage(): string {
     "  --agent-name <name>    Agent name recorded on the lease / decision log",
     "  --issue-id <id>        Optional issue id",
     "  --model <id>           Model recorded on the lease / decision log",
-    "  --pid <n>              Lease pid (defaults to this process)",
+    "  --pid <n>              Holder pid; required for --acquire, optional for --release",
+    "  --owner-pid <n>        Alias for --pid",
     "  --ttl <seconds>        Lease TTL (default 1800)",
     "  --required-tokens <n>  Skip hosts whose contextCap is below this",
     "  --hosts <json|path>    Host config array (id, seats, healthy, contextCap)",
@@ -45,6 +46,10 @@ function readFlag(argv: string[], name: string): string | undefined {
   const value = argv[idx + 1];
   if (!value || value.startsWith("--")) return "";
   return value;
+}
+
+function readPidFlag(argv: string[]): string | undefined {
+  return readFlag(argv, "--pid") ?? readFlag(argv, "--owner-pid");
 }
 
 function hasFlag(argv: string[], name: string): boolean {
@@ -147,25 +152,39 @@ export async function runSelectLocalSeatCli(argv: string[], io: CliIo = process)
 
     if (hasFlag(argv, "--release")) {
       const host = readFlag(argv, "--host") ?? "";
-      const seat = Number(readFlag(argv, "--seat"));
-      if (!host || !Number.isInteger(seat) || seat < 1) {
-        return writeJson(io, { ok: false, error: "--release requires --host and --seat" }, 2);
+      const seatRaw = readFlag(argv, "--seat");
+      const seat = seatRaw === undefined ? undefined : Number(seatRaw);
+      const jobId = readFlag(argv, "--job-id");
+      const pidRaw = readPidFlag(argv);
+      const hasHostSeat = Boolean(host) && Number.isInteger(seat) && Number(seat) >= 1;
+      if (!hasHostSeat && !jobId) {
+        return writeJson(io, { ok: false, error: "--release requires --job-id and/or --host and --seat" }, 2);
       }
-      const pidRaw = readFlag(argv, "--pid");
+      if (pidRaw !== undefined) {
+        const pid = Number(pidRaw);
+        if (!Number.isInteger(pid) || pid <= 0) {
+          return writeJson(io, { ok: false, error: "--pid must be a positive integer" }, 2);
+        }
+      }
       const released = await releaseSeatLease({
-        host,
-        seat,
-        pid: pidRaw ? Number(pidRaw) : process.pid,
-        jobId: readFlag(argv, "--job-id"),
+        ...(hasHostSeat ? { host, seat } : {}),
+        ...(pidRaw !== undefined ? { pid: Number(pidRaw) } : {}),
+        ...(jobId ? { jobId } : {}),
         stateDir,
       });
-      return writeJson(io, { ok: released, released, host, seat, stateDir }, released ? 0 : 1);
+      return writeJson(io, { ok: released, released, host: host || null, seat: hasHostSeat ? seat : null, jobId: jobId ?? null, stateDir }, released ? 0 : 1);
     }
 
     const acquire = hasFlag(argv, "--acquire");
     const hosts = parseHosts(readFlag(argv, "--hosts")) ?? defaultHostsFromLadder();
     const ttlRaw = readFlag(argv, "--ttl");
-    const pidRaw = readFlag(argv, "--pid");
+    const pidRaw = readPidFlag(argv);
+    if (acquire) {
+      const pid = Number(pidRaw);
+      if (!pidRaw || !Number.isInteger(pid) || pid <= 0) {
+        return writeJson(io, { ok: false, error: "--acquire requires --pid <holder-pid>", stateDir }, 2);
+      }
+    }
     const requiredRaw = readFlag(argv, "--required-tokens");
     const decision = await selectLocalSeat({
       hosts,

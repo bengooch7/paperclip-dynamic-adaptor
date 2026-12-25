@@ -401,15 +401,6 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       jobId: lease.jobId,
     }).catch(() => undefined);
   };
-  const onLeaseSignal = () => {
-    void releaseLocalSeat();
-  };
-  if (localSeatLease) {
-    process.once("exit", onLeaseSignal);
-    process.once("SIGINT", onLeaseSignal);
-    process.once("SIGTERM", onLeaseSignal);
-  }
-
   try {
   const workspaceContext = parseObject(context.paperclipWorkspace);
   const workspaceCwd = asString(workspaceContext.cwd, "");
@@ -1183,9 +1174,6 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       async () => { await restoreRemoteWorkspace?.(); },
     );
   } finally {
-    process.removeListener("exit", onLeaseSignal);
-    process.removeListener("SIGINT", onLeaseSignal);
-    process.removeListener("SIGTERM", onLeaseSignal);
     await releaseLocalSeat();
     // Cleanup runs after settlement on both success and failure.
     if (stagedGrokHomeDir) {

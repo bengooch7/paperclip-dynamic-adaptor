@@ -15,7 +15,8 @@ function looksLikeXai(value: string): boolean {
 
 /**
  * Resolve the Paperclip cost_events provider for a completed adapter run.
- * Local and OpenRouter routes must not be labeled xai.
+ * Uses routed provider kind/id, model alias, and endpoint URL only.
+ * Ambient credential presence such as OPENROUTER_API_KEY is ignored.
  */
 export function resolveExecutionProvider(input: {
   providerKind?: string | null;
@@ -47,10 +48,8 @@ export function resolveExecutionProvider(input: {
     envValue(env, "PAPERCLIP_DYNAMIC_ROUTER_ENDPOINT"),
   ].filter(Boolean);
 
-  if (endpoints.some(looksLikeOpenRouter) || looksLikeOpenRouter(model) || envValue(env, "OPENROUTER_API_KEY")) {
-    if (endpoints.some(looksLikeOpenRouter) || looksLikeOpenRouter(model) || (!envValue(env, "XAI_API_KEY") && envValue(env, "OPENROUTER_API_KEY"))) {
-      return "openrouter";
-    }
+  if (endpoints.some(looksLikeOpenRouter) || looksLikeOpenRouter(model)) {
+    return "openrouter";
   }
 
   if (endpoints.some((endpoint) => endpoint && !looksLikeXai(endpoint) && !looksLikeOpenRouter(endpoint))) {

@@ -201,7 +201,7 @@ function hostFitsContext(host: LocalSeatHostConfig, requiredTokens?: number): bo
 
 function appendDecisionLog(stateDir: string, entry: LocalSeatDecisionLogEntry): void {
   const logPath = decisionLogPath(stateDir);
-  mkdirSync(path.dirname(logPath), { recursive: true, mode: 0o750 });
+  mkdirSync(path.dirname(logPath), { recursive: true });
   appendFileSync(logPath, `${JSON.stringify(entry)}\n`, { encoding: "utf8", mode: STATE_FILE_MODE });
   tryChmod(logPath, STATE_FILE_MODE);
 }

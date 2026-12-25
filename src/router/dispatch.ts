@@ -9,7 +9,7 @@ import {
   type LocalSeatHostConfig,
   type SeatSlot,
 } from "./local-seat.js";
-import { readOccupancy, type SeatLease } from "./occupancy.js";
+import { readOccupancy, releaseSeatLease, type SeatLease } from "./occupancy.js";
 import { collectSnapshot, readPrivateFile, readRouterPolicy, type LocalHostTarget } from "./probes.js";
 import type { AgentRoutingOverrides, Decision, EffortLevel, RouterMode } from "./types.js";
 
@@ -375,41 +375,6 @@ export async function resolveDynamicRoute(input: {
 
   if (decision.kind === "run") {
     if (decision.providerKind === "local") {
-      const target = parsed.localHosts?.find((h) => h.id === decision.selectedHost?.id);
-      const hasLocalBinding = Boolean(
-        target &&
-          (target.command ||
-            target.useConfiguredProfile === true ||
-            target.endpointEnv === DEFAULT_GROK_ENDPOINT_ENV),
-      );
-      if (!target || !hasLocalBinding) {
-        const hostLabel = decision.selectedHost?.id ?? "unknown";
-        return {
-          active: true,
-          enforce: true,
-          blocked: true,
-          decision,
-          errorCode: "dynamic_router_misconfigured",
-          errorMessage: `dynamic router misconfigured: local host "${hostLabel}" selected in enforce mode without command, useConfiguredProfile, or endpointEnv="${DEFAULT_GROK_ENDPOINT_ENV}"`,
-          logLine,
-        };
-      }
-
-      if (target.apiKeyEnv) {
-        const secret = target.keyPath ? readPrivateFile(target.keyPath)?.trim() : null;
-        if (!target.keyPath || !secret) {
-          return {
-            active: true,
-            enforce: true,
-            blocked: true,
-            decision,
-            errorCode: "dynamic_router_misconfigured",
-            errorMessage: `dynamic router misconfigured: local host "${target.id}" specifies apiKeyEnv "${target.apiKeyEnv}" but keyPath is missing or unreadable`,
-            logLine,
-          };
-        }
-      }
-
       const leased = await selectLocalSeat({
         hosts: seatHosts,
         ladder: parsed.seatLadder,
@@ -418,7 +383,7 @@ export async function resolveDynamicRoute(input: {
         agentId: input.agentId,
         agentName: input.agentName,
         issueId: issueId || undefined,
-        model: decision.selectedModel ?? target.model,
+        model: decision.selectedModel,
         requiredTokens,
         now,
         stateDir,
@@ -442,40 +407,86 @@ export async function resolveDynamicRoute(input: {
         };
       }
 
+      const lease = leased.lease;
+      const target = parsed.localHosts?.find((h) => h.id === lease.host);
+      const rankedHost = snapshot.localHosts.find((host) => host.id === lease.host);
+      const releaseLease = async () => {
+        await releaseSeatLease({
+          host: lease.host,
+          seat: lease.seat,
+          pid: lease.pid,
+          jobId: lease.jobId,
+          stateDir,
+        });
+      };
+      const hasLocalBinding = Boolean(
+        target &&
+          (target.command ||
+            target.useConfiguredProfile === true ||
+            target.endpointEnv === DEFAULT_GROK_ENDPOINT_ENV),
+      );
+      if (!target || !hasLocalBinding) {
+        await releaseLease();
+        return {
+          active: true,
+          enforce: true,
+          blocked: true,
+          decision,
+          errorCode: "dynamic_router_misconfigured",
+          errorMessage: `dynamic router misconfigured: local host "${lease.host}" selected in enforce mode without command, useConfiguredProfile, or endpointEnv="${DEFAULT_GROK_ENDPOINT_ENV}"`,
+          logLine,
+        };
+      }
+
+      let secretEnvOverrides: Record<string, string> | undefined;
+      if (target.apiKeyEnv) {
+        const secret = target.keyPath ? readPrivateFile(target.keyPath)?.trim() : null;
+        if (!target.keyPath || !secret) {
+          await releaseLease();
+          return {
+            active: true,
+            enforce: true,
+            blocked: true,
+            decision,
+            errorCode: "dynamic_router_misconfigured",
+            errorMessage: `dynamic router misconfigured: local host "${target.id}" specifies apiKeyEnv "${target.apiKeyEnv}" but keyPath is missing or unreadable`,
+            logLine,
+          };
+        }
+        secretEnvOverrides = { [target.apiKeyEnv]: secret };
+      }
+
       const envOverrides: Record<string, string> = {
         ...(target.env ?? {}),
         PAPERCLIP_DYNAMIC_ROUTER_PROVIDER: decision.providerId,
         PAPERCLIP_DYNAMIC_ROUTER_PROVIDER_KIND: decision.providerKind,
-        PAPERCLIP_DYNAMIC_ROUTER_HOST: target.id,
-        PAPERCLIP_DYNAMIC_ROUTER_SEAT: String(leased.selectedSeat),
+        PAPERCLIP_DYNAMIC_ROUTER_HOST: lease.host,
+        PAPERCLIP_DYNAMIC_ROUTER_SEAT: String(lease.seat),
         PAPERCLIP_DYNAMIC_ROUTER_ENDPOINT: target.endpoint,
       };
       if (target.endpointEnv) {
         envOverrides[target.endpointEnv] = target.endpoint;
       }
 
-      let secretEnvOverrides: Record<string, string> | undefined;
-      if (target.apiKeyEnv) {
-        const secret = target.keyPath ? readPrivateFile(target.keyPath)?.trim() : null;
-        secretEnvOverrides = { [target.apiKeyEnv]: secret ?? "" };
-      }
-
+      const selectedModel = rankedHost?.model ?? target.model;
       return {
         active: true,
         enforce: true,
         blocked: false,
         decision: {
           ...decision,
-          selectedSeat: leased.selectedSeat,
+          ...(rankedHost ? { selectedHost: rankedHost } : {}),
+          selectedSeat: lease.seat,
+          selectedModel,
         },
         ...(target.command ? { commandOverride: target.command } : {}),
-        ...(decision.selectedModel ? { modelOverride: decision.selectedModel } : {}),
+        modelOverride: selectedModel,
         turnBudgetOverride: decision.turnBudget,
         effortOverride: decision.effort,
         envOverrides,
         ...(secretEnvOverrides ? { secretEnvOverrides } : {}),
-        selectedSeat: leased.selectedSeat,
-        seatLease: leased.lease,
+        selectedSeat: lease.seat,
+        seatLease: lease,
         logLine,
       };
     }

@@ -8,6 +8,7 @@ describe("resolveExecutionProvider", () => {
     expect(resolveExecutionProvider({ env: { GROK_MODELS_BASE_URL: "https://openrouter.ai/api/v1" } })).toBe("openrouter");
     expect(resolveExecutionProvider({ env: { GROK_MODELS_BASE_URL: "http://127.0.0.1:8080/v1" } })).toBe("local");
     expect(resolveExecutionProvider({ env: { XAI_API_KEY: "k" } })).toBe("xai");
+    expect(resolveExecutionProvider({ env: { OPENROUTER_API_KEY: "test" } })).toBe("xai");
     expect(resolveExecutionBiller("xai", "subscription")).toBe("grok");
     expect(resolveExecutionBiller("xai", "api")).toBe("xai");
     expect(resolveExecutionBiller("local", "api")).toBe("local");
