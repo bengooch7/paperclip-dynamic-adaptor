@@ -292,17 +292,23 @@ export function logEscalationDecision(input: {
   extra?: Record<string, unknown>;
 }): void {
   const stateDir = input.stateDir ?? resolveInferenceStateDir();
-  appendLocalSeatDecisionLog(stateDir, {
-    at: new Date().toISOString(),
-    jobId: input.jobId ?? "",
-    agentName: input.agentName ?? "",
-    selectedHost: input.selectedHost ?? null,
-    selectedSeat: input.selectedSeat ?? null,
-    model: input.model ?? null,
-    reason: input.reason,
-    skipped: { unhealthy: [], drained: [], occupied: [], contextCap: [], unknownHost: [] },
-    ...(input.extra ?? {}),
-  });
+  try {
+    appendLocalSeatDecisionLog(stateDir, {
+      at: new Date().toISOString(),
+      jobId: input.jobId ?? "",
+      agentName: input.agentName ?? "",
+      selectedHost: input.selectedHost ?? null,
+      selectedSeat: input.selectedSeat ?? null,
+      model: input.model ?? null,
+      reason: input.reason,
+      skipped: { unhealthy: [], drained: [], occupied: [], contextCap: [], unknownHost: [] },
+      ...(input.extra ?? {}),
+    });
+  } catch (err) {
+    console.warn(
+      `failed to record escalation decision: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
 }
 
 export function planBeyond128k(input: {

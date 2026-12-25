@@ -85,7 +85,8 @@ import {
 } from "../router/context-escalation.js";
 import { resolveInferenceStateDir } from "../router/inference-state.js";
 import type { ProviderEvaluation } from "../router/types.js";
-import { releaseSeatLease, type SeatLease } from "../router/occupancy.js";
+import { releaseSeatLease, releaseSeatLeaseSync, type SeatLease } from "../router/occupancy.js";
+import { createLeaseSignalGuard } from "./lease-signal.js";
 import { resolveExecutionBiller, resolveExecutionProvider } from "./execution-provider.js";
 import { copyBackGrokAuth } from "./grok-auth-copyback.js";
 import { grokHomeHasSession, grokHomeHasUsableAuth, resolveManagedGrokHomeDir, stageGrokHomeForSync } from "./grok-home.js";
@@ -412,10 +413,32 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
   // adapter's `stagedCodexHomeDir` handling.
   let stagedGrokHomeDir: string | null = null;
 
+  let lastSpawnedPid: number | null = null;
+  let lastChildExited = true;
+
+  const abortActiveChild = () => {
+    if (lastChildExited || lastSpawnedPid == null || lastSpawnedPid <= 1) return;
+    const pid = lastSpawnedPid;
+    try {
+      if (process.platform !== "win32") {
+        try {
+          process.kill(-pid, "SIGTERM");
+          return;
+        } catch {
+          // Child is not a process-group leader.
+        }
+      }
+      process.kill(pid, "SIGTERM");
+    } catch {
+      // process may already have exited
+    }
+  };
+
   const releaseLocalSeat = async () => {
     if (!localSeatLease) return;
     const lease = localSeatLease;
     localSeatLease = null;
+    signalGuard.detach();
     await releaseSeatLease({
       host: lease.host,
       seat: lease.seat,
@@ -423,11 +446,34 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       jobId: lease.jobId,
     }).catch(() => undefined);
   };
-  const releaseLeaseOnSignal = () => {
+  const releaseLocalSeatSync = () => {
+    if (!localSeatLease) return;
+    const lease = localSeatLease;
+    localSeatLease = null;
+    try {
+      releaseSeatLeaseSync({
+        host: lease.host,
+        seat: lease.seat,
+        pid: lease.pid,
+        jobId: lease.jobId,
+      });
+    } catch {
+      // Best-effort during signal teardown.
+    }
+  };
+  const signalGuard = createLeaseSignalGuard({
+    abortActiveChild,
+    releaseLeaseSync: releaseLocalSeatSync,
+  });
+  if (localSeatLease) signalGuard.attach();
+  const onAbortSignal = () => {
+    abortActiveChild();
     void releaseLocalSeat();
   };
-  process.on("SIGINT", releaseLeaseOnSignal);
-  process.on("SIGTERM", releaseLeaseOnSignal);
+  if (ctx.signal) {
+    if (ctx.signal.aborted) onAbortSignal();
+    else ctx.signal.addEventListener("abort", onAbortSignal, { once: true });
+  }
   try {
   const workspaceContext = parseObject(context.paperclipWorkspace);
   const workspaceCwd = asString(workspaceContext.cwd, "");
@@ -755,7 +801,6 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
     const escalationConfig = resolveCompactionEscalationConfig(parsedDynamicRouter?.compactionEscalation);
     const escalationEnabled = Boolean(localSeatLease) && escalationConfig.enabled;
     let activeEscalationMonitor: CompactionEscalationMonitor | null = null;
-    let lastSpawnedPid: number | null = null;
 
     const runAttempt = async (resumeSessionId: string | null, handoffSummary?: string | null) => {
     await hydrateFreshSessionHandoff(ctx, { resumedSession: Boolean(resumeSessionId) });
@@ -844,12 +889,16 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       let spawnedPid: number | null = null;
       let killedForGuardrail = false;
       let sawStdoutLogChunks = false;
+      let sawStderrLogChunks = false;
+      lastChildExited = true;
       const escalationMonitor = escalationEnabled
         ? createCompactionEscalationMonitor({
             ...escalationConfig,
             onTrip: () => {
               stopForGuardrail();
-              void abortChildProcess(spawnedPid, escalationConfig.killGraceMs);
+              void abortChildProcess(spawnedPid, escalationConfig.killGraceMs, {
+                exited: () => lastChildExited,
+              });
             },
           })
         : null;
@@ -875,6 +924,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
               : null;
         spawnedPid = typeof rawPid === "number" && Number.isInteger(rawPid) && rawPid > 1 ? rawPid : null;
         lastSpawnedPid = spawnedPid;
+        lastChildExited = spawnedPid == null;
         if (
           stuckDetector?.getState().tripped ||
           compactionMonitor?.getState().tripped ||
@@ -894,22 +944,29 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
             stuckDetector?.feed(chunk);
             compactionMonitor?.feed(chunk);
             cardProgressTracker?.feed(chunk);
+          } else {
+            sawStderrLogChunks = true;
           }
           escalationMonitor?.feed(chunk);
         }
         return onLog(stream, chunk);
       };
 
-      const proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
-        onProcessStopped: providerStop.beginInvocation(),
-        cwd,
-        env: childEnv,
-        timeoutSec,
-        graceSec,
-        onSpawn: guardedOnSpawn,
-        onRuntimeProgress: ctx.onRuntimeProgress,
-        onLog: guardedOnLog,
-      });
+      let proc: Awaited<ReturnType<typeof runAdapterExecutionTargetProcess>>;
+      try {
+        proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
+          onProcessStopped: providerStop.beginInvocation(),
+          cwd,
+          env: childEnv,
+          timeoutSec,
+          graceSec,
+          onSpawn: guardedOnSpawn,
+          onRuntimeProgress: ctx.onRuntimeProgress,
+          onLog: guardedOnLog,
+        });
+      } finally {
+        lastChildExited = true;
+      }
 
       let stuckTrip: StuckTripInfo | null = null;
       let compactionTrip: CompactionTripInfo | null = null;
@@ -926,7 +983,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       }
       if (escalationMonitor) {
         if (!sawStdoutLogChunks && proc.stdout) escalationMonitor.feed(proc.stdout);
-        if (proc.stderr) escalationMonitor.feed(proc.stderr);
+        if (!sawStderrLogChunks && proc.stderr) escalationMonitor.feed(proc.stderr);
         escalationMonitor.flush();
       }
       if (guardrailsConfig) {
@@ -1240,11 +1297,14 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       attempt: Awaited<ReturnType<typeof runAttempt>>,
       depth: { to128k: number; beyond128k: number },
     ): Promise<AdapterExecutionResult | null> => {
-      await abortChildProcess(lastSpawnedPid, escalationConfig.killGraceMs);
+      await abortChildProcess(lastSpawnedPid, escalationConfig.killGraceMs, {
+        exited: () => lastChildExited,
+      });
       const previousLease = localSeatLease;
       const previousHost = previousLease?.host ?? env.PAPERCLIP_DYNAMIC_ROUTER_HOST ?? null;
       if (previousLease) {
         localSeatLease = null;
+        signalGuard.detach();
         await releaseHeldSeatLease(previousLease, resolveInferenceStateDir());
       }
       const localOnly = isLocalOnlyTask({
@@ -1293,6 +1353,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
           return null;
         }
         localSeatLease = plan.lease;
+        signalGuard.attach();
         depth.to128k += 1;
         if (bound.command) command = bound.command;
         if (bound.model) model = bound.model;
@@ -1445,8 +1506,8 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       async () => { await restoreRemoteWorkspace?.(); },
     );
   } finally {
-    process.off("SIGINT", releaseLeaseOnSignal);
-    process.off("SIGTERM", releaseLeaseOnSignal);
+    ctx.signal?.removeEventListener("abort", onAbortSignal);
+    signalGuard.detach();
     await releaseLocalSeat();
     // Cleanup runs after settlement on both success and failure.
     if (stagedGrokHomeDir) {

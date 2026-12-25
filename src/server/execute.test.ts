@@ -2147,6 +2147,38 @@ describe("grok_local execute", () => {
       expect(occupancy.leases).toHaveLength(0);
     });
 
+    it("does not trip or escalate on a single stderr compaction event that was already streamed", async () => {
+      const root = await makeTempRoot();
+      const files = await writeEscalationFixtures(root);
+      stubHosts();
+      runProcessMock.mockImplementation(async (_runId, _target, _command, _args, options) => {
+        const opts = options as { onLog?: (stream: string, chunk: string) => Promise<void> };
+        const line = compactChunk("2026-12-25T03:00:00.000Z");
+        await opts.onLog?.("stderr", line);
+        return {
+          ...makeSuccessfulRunResult({ sessionId: "sess-stderr-one" }),
+          stderr: line,
+        };
+      });
+      const res = await execute(await makeEscalationCtx("run-stderr-one-compact", root, files));
+      expect(res.exitCode).toBe(0);
+      expect(runProcessMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not throw or leak a seat lease when the decision log path is a directory", async () => {
+      const root = await makeTempRoot();
+      const files = await writeEscalationFixtures(root);
+      stubHosts();
+      await fs.mkdir(path.join(inferenceStateDir, "local-seat-decisions.jsonl"));
+      runProcessMock.mockImplementation(async () => makeSuccessfulRunResult());
+      const res = await execute(await makeEscalationCtx("run-eisdir-log", root, files));
+      expect(res.exitCode).toBe(0);
+      const occupancy = JSON.parse(await fs.readFile(path.join(inferenceStateDir, "occupancy.json"), "utf8")) as {
+        leases: unknown[];
+      };
+      expect(occupancy.leases).toHaveLength(0);
+    });
+
     it("keeps provider attribution stable with and without OPENROUTER_API_KEY", async () => {
       const root = await makeTempRoot();
       const files = await writeEscalationFixtures(root);

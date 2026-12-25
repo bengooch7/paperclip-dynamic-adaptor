@@ -112,4 +112,15 @@ describe("compaction escalation monitor", () => {
     expect(signals[0]).toBe("SIGTERM");
     expect(signals).toContain("SIGKILL");
   });
+
+  it("does not signal a child that has already exited", async () => {
+    const signals: string[] = [];
+    await abortChildProcess(4242, 40, {
+      exited: true,
+      killFn: (_pid, signal) => {
+        signals.push(signal);
+      },
+    });
+    expect(signals).toEqual([]);
+  });
 });

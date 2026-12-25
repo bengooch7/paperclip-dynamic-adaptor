@@ -321,22 +321,57 @@ export function createCompactionEscalationMonitor(
   };
 }
 
+export interface AbortChildProcessOptions {
+  exited?: boolean | (() => boolean);
+  killFn?: (pid: number, signal: NodeJS.Signals) => void;
+  signalProcessGroup?: boolean;
+}
+
+function childHasExited(exited: AbortChildProcessOptions["exited"]): boolean {
+  if (typeof exited === "function") return exited();
+  return exited === true;
+}
+
+function signalPidOrGroup(
+  pid: number,
+  signal: NodeJS.Signals,
+  signalProcessGroup: boolean,
+  killFn?: (pid: number, signal: NodeJS.Signals) => void,
+): void {
+  if (killFn) {
+    killFn(pid, signal);
+    return;
+  }
+  if (signalProcessGroup && process.platform !== "win32") {
+    try {
+      process.kill(-pid, signal);
+      return;
+    } catch {
+      // Child is not a process-group leader; fall back to the pid.
+    }
+  }
+  process.kill(pid, signal);
+}
+
 export async function abortChildProcess(
   pid: number | null | undefined,
   graceMs = DEFAULT_COMPACTION_KILL_GRACE_MS,
-  killFn: (pid: number, signal: NodeJS.Signals) => void = (target, signal) => {
-    process.kill(target, signal);
-  },
+  killFnOrOptions?: ((pid: number, signal: NodeJS.Signals) => void) | AbortChildProcessOptions,
 ): Promise<void> {
   if (!Number.isInteger(pid) || Number(pid) <= 1) return;
+  const options: AbortChildProcessOptions =
+    typeof killFnOrOptions === "function" ? { killFn: killFnOrOptions } : (killFnOrOptions ?? {});
+  if (childHasExited(options.exited)) return;
   const target = Number(pid);
+  const signalProcessGroup = options.signalProcessGroup !== false;
   try {
-    killFn(target, "SIGTERM");
+    signalPidOrGroup(target, "SIGTERM", signalProcessGroup, options.killFn);
   } catch {
     return;
   }
   const started = Date.now();
   while (Date.now() - started < Math.max(1, graceMs)) {
+    if (childHasExited(options.exited)) return;
     try {
       process.kill(target, 0);
     } catch {
@@ -344,8 +379,9 @@ export async function abortChildProcess(
     }
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
+  if (childHasExited(options.exited)) return;
   try {
-    killFn(target, "SIGKILL");
+    signalPidOrGroup(target, "SIGKILL", signalProcessGroup, options.killFn);
   } catch {
     // already exited
   }
