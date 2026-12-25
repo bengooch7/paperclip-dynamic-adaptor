@@ -4,8 +4,8 @@
  * - at most one retry beyond 128k (cloud runner-up, or local-only refusal)
  */
 
+import { readCardClassification } from "./classification-store.js";
 import { readPrivateFile, readRouterPolicy, type LocalHostTarget } from "./probes.js";
-import { route } from "./engine.js";
 import {
   CONTEXT_TIER_128K_TOKENS,
   default128kSeatLadder,
@@ -36,6 +36,8 @@ export interface LocalOnlyInspectionInput {
   context?: Record<string, unknown> | null;
   env?: Record<string, string | undefined> | null;
   routerMode?: RouterMode | string | null;
+  classificationsPath?: string | null;
+  issueId?: string | null;
 }
 
 export interface CloudRunnerUp {
@@ -78,27 +80,60 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
 }
 
-function truthyFlag(value: unknown): boolean {
-  if (value === true) return true;
+function normalizeToken(value: string): string {
+  return value.trim().toLowerCase().replace(/[\s_]+/g, "-");
+}
+
+function isExplicitFalse(value: unknown): boolean {
+  if (value === false || value === 0) return true;
   if (typeof value === "string") {
-    const normalized = value.trim().toLowerCase();
-    return normalized === "true" || normalized === "1" || normalized === "yes" || normalized === "local-only" || normalized === "localonly";
+    const normalized = normalizeToken(value);
+    return normalized === "false" || normalized === "0" || normalized === "no" || normalized === "off";
   }
   return false;
 }
 
-function falsyFlag(value: unknown): boolean {
-  if (value === false) return true;
+function isExplicitTrue(value: unknown): boolean {
+  if (value === true || value === 1) return true;
   if (typeof value === "string") {
-    const normalized = value.trim().toLowerCase();
-    return normalized === "false" || normalized === "0" || normalized === "no";
+    const normalized = normalizeToken(value);
+    return (
+      normalized === "true" ||
+      normalized === "1" ||
+      normalized === "yes" ||
+      normalized === "on" ||
+      normalized === "local-only"
+    );
   }
   return false;
+}
+
+function localOnlyFlagIsSet(value: unknown): boolean {
+  if (value === undefined) return false;
+  if (isExplicitFalse(value)) return false;
+  return true;
+}
+
+function allowCloudEscalationDenies(value: unknown): boolean {
+  if (value === undefined) return false;
+  if (value === true || value === 1) return false;
+  if (typeof value === "string") {
+    const normalized = normalizeToken(value);
+    if (normalized === "true" || normalized === "1" || normalized === "yes" || normalized === "on") return false;
+  }
+  return true;
+}
+
+function modeIsLocalOnly(value: unknown): boolean {
+  return typeof value === "string" && normalizeToken(value) === "local-only";
 }
 
 function collectLabels(value: unknown, into: string[]): void {
   if (typeof value === "string" && value.trim()) {
-    into.push(value.trim().toLowerCase());
+    for (const part of value.split(",")) {
+      const normalized = normalizeToken(part);
+      if (normalized) into.push(normalized);
+    }
     return;
   }
   if (Array.isArray(value)) {
@@ -113,7 +148,24 @@ function collectLabels(value: unknown, into: string[]): void {
 }
 
 function labelsIndicateLocalOnly(labels: string[]): boolean {
-  return labels.some((label) => label === "local-only" || label === "localonly" || label === "local_only");
+  return labels.some((label) => label === "local-only");
+}
+
+/**
+ * Fail closed when a classification store or issue id is in play:
+ * missing, unreadable, malformed, or sensitivity !== "no" requires local-only.
+ */
+export function classificationRequiresLocal(
+  classificationsPath?: string | null,
+  issueId?: string | null,
+): boolean {
+  const storePath = typeof classificationsPath === "string" ? classificationsPath.trim() : "";
+  const id = typeof issueId === "string" ? issueId.trim() : "";
+  if (!storePath && !id) return false;
+  if (!storePath || !id) return true;
+  const classification = readCardClassification(storePath, id);
+  if (!classification) return true;
+  return classification.sensitivity !== "no";
 }
 
 /**
@@ -127,15 +179,23 @@ export function isLocalOnlyTask(input: LocalOnlyInspectionInput): boolean {
   const router = asRecord(config.dynamicRouter) ?? {};
   const adapterConfig = asRecord(config.adapterConfig) ?? asRecord(context.adapterConfig) ?? {};
 
-  if (input.routerMode === "local-only" || router.mode === "local-only" || config.mode === "local-only") {
+  if (modeIsLocalOnly(input.routerMode) || modeIsLocalOnly(router.mode) || modeIsLocalOnly(config.mode)) {
     return true;
   }
-  if (truthyFlag(config.localOnly) || truthyFlag(config["local-only"])) return true;
-  if (truthyFlag(context.localOnly) || truthyFlag(context["local-only"])) return true;
-  if (truthyFlag(router.localOnly) || truthyFlag(adapterConfig.localOnly) || truthyFlag(adapterConfig["local-only"])) {
+  if (localOnlyFlagIsSet(config.localOnly) || localOnlyFlagIsSet(config["local-only"])) return true;
+  if (localOnlyFlagIsSet(context.localOnly) || localOnlyFlagIsSet(context["local-only"])) return true;
+  if (
+    localOnlyFlagIsSet(router.localOnly) ||
+    localOnlyFlagIsSet(adapterConfig.localOnly) ||
+    localOnlyFlagIsSet(adapterConfig["local-only"])
+  ) {
     return true;
   }
-  if (falsyFlag(config.allowCloudEscalation) || falsyFlag(context.allowCloudEscalation) || falsyFlag(router.allowCloudEscalation)) {
+  if (
+    allowCloudEscalationDenies(config.allowCloudEscalation) ||
+    allowCloudEscalationDenies(context.allowCloudEscalation) ||
+    allowCloudEscalationDenies(router.allowCloudEscalation)
+  ) {
     return true;
   }
 
@@ -148,8 +208,19 @@ export function isLocalOnlyTask(input: LocalOnlyInspectionInput): boolean {
   if (labelsIndicateLocalOnly(labels)) return true;
 
   const envLocalOnly = env.PAPERCLIP_LOCAL_ONLY ?? env.PAPERCLIP_DYNAMIC_ROUTER_LOCAL_ONLY;
-  if (truthyFlag(envLocalOnly)) return true;
-  if (falsyFlag(env.PAPERCLIP_ALLOW_CLOUD_ESCALATION)) return true;
+  if (typeof envLocalOnly === "string" && envLocalOnly.trim()) {
+    if (!isExplicitFalse(envLocalOnly)) return true;
+  }
+  if (allowCloudEscalationDenies(env.PAPERCLIP_ALLOW_CLOUD_ESCALATION)) return true;
+
+  const classificationsPath =
+    input.classificationsPath ??
+    (typeof router.classificationsPath === "string" ? router.classificationsPath : null);
+  const issueId =
+    input.issueId ??
+    (typeof context.issueId === "string" ? context.issueId : null) ??
+    (typeof context.taskId === "string" ? context.taskId : null);
+  if (classificationRequiresLocal(classificationsPath, issueId)) return true;
   return false;
 }
 
@@ -470,23 +541,3 @@ export function bindEscalatedLocalHost(input: {
   };
 }
 
-export function scoreCloudProvidersFromPolicy(input: {
-  policyPath?: string;
-  mode?: RouterMode;
-  jobId?: string;
-}): ProviderEvaluation[] {
-  const policy: RouterPolicy | null = loadEscalationPolicy(input.policyPath);
-  if (!policy) return [];
-  const decision = route(
-    {
-      id: input.jobId ?? "escalation",
-      mode: input.mode ?? "smart",
-      retryCount: 0,
-    },
-    { localHosts: [], subscriptions: [], credits: [] },
-    policy,
-    new Date(),
-    null,
-  );
-  return decision.evaluations;
-}

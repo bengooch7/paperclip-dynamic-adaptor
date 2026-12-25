@@ -98,7 +98,6 @@ export interface SelectLocalSeatInput {
   pid?: number;
   ttlSeconds?: number;
   requiredTokens?: number;
-  allowedHosts?: string[];
   now?: Date;
   stateDir?: string;
   warn?: (message: string) => void;
@@ -228,7 +227,6 @@ function pickSeat(input: {
   drain: DrainReadResult;
   now: Date;
   requiredTokens?: number;
-  allowedHosts?: Set<string>;
 }): { slot: SeatSlot | null; host: LocalSeatHostConfig | null; skipped: SeatSkipSummary; reason: string } {
   const skipped = emptySkipSummary();
   const byId = new Map(input.hosts.map((host) => [host.id, host]));
@@ -237,9 +235,6 @@ function pickSeat(input: {
     const host = byId.get(slot.host);
     if (!host) {
       pushUnique(skipped.unknownHost, slot.host);
-      continue;
-    }
-    if (input.allowedHosts && input.allowedHosts.size > 0 && !input.allowedHosts.has(host.id)) {
       continue;
     }
     if (!hostIsHealthy(host)) {
@@ -328,11 +323,8 @@ export async function selectLocalSeat(input: SelectLocalSeatInput = {}): Promise
         leased: leasedSeatKeys(kept),
         drain,
         now,
-        requiredTokens: input.requiredTokens,
-        allowedHosts: Array.isArray(input.allowedHosts) && input.allowedHosts.length > 0
-          ? new Set(input.allowedHosts)
-          : undefined,
-      });
+      requiredTokens: input.requiredTokens,
+    });
 
       let lease: SeatLease | null = null;
       if (picked.slot && acquire) {

@@ -72,7 +72,6 @@ import {
   createCompactionEscalationMonitor,
   resolveCompactionEscalationConfig,
   resumeFailedBeforeWork,
-  type CompactionEscalationMonitor,
 } from "../router/compaction-escalation.js";
 import {
   LOCAL_ONLY_OVERFLOW_ERROR_CODE,
@@ -416,22 +415,12 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
   let lastSpawnedPid: number | null = null;
   let lastChildExited = true;
 
-  const abortActiveChild = () => {
+  const abortActiveChildAndWait = async () => {
     if (lastChildExited || lastSpawnedPid == null || lastSpawnedPid <= 1) return;
-    const pid = lastSpawnedPid;
-    try {
-      if (process.platform !== "win32") {
-        try {
-          process.kill(-pid, "SIGTERM");
-          return;
-        } catch {
-          // Child is not a process-group leader.
-        }
-      }
-      process.kill(pid, "SIGTERM");
-    } catch {
-      // process may already have exited
-    }
+    await abortChildProcess(lastSpawnedPid, 2_000, {
+      exited: () => lastChildExited,
+      signalProcessGroup: true,
+    });
   };
 
   const releaseLocalSeat = async () => {
@@ -462,13 +451,14 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
     }
   };
   const signalGuard = createLeaseSignalGuard({
-    abortActiveChild,
+    abortActiveChildAndWait,
     releaseLeaseSync: releaseLocalSeatSync,
   });
   if (localSeatLease) signalGuard.attach();
   const onAbortSignal = () => {
-    abortActiveChild();
-    void releaseLocalSeat();
+    void abortActiveChildAndWait().finally(() => {
+      void releaseLocalSeat();
+    });
   };
   if (ctx.signal) {
     if (ctx.signal.aborted) onAbortSignal();
@@ -712,10 +702,6 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         },
         model,
       });
-    const refreshExecutionProvider = () => {
-      currentExecutionProvider();
-    };
-
     const runtimeSessionParams = parseObject(runtime.sessionParams);
     const runtimeSessionId = asString(runtimeSessionParams.sessionId, runtime.sessionId ?? "");
     const runtimeSessionCwd = asString(runtimeSessionParams.cwd, "");
@@ -800,7 +786,6 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
 
     const escalationConfig = resolveCompactionEscalationConfig(parsedDynamicRouter?.compactionEscalation);
     const escalationEnabled = Boolean(localSeatLease) && escalationConfig.enabled;
-    let activeEscalationMonitor: CompactionEscalationMonitor | null = null;
 
     const runAttempt = async (resumeSessionId: string | null, handoffSummary?: string | null) => {
     await hydrateFreshSessionHandoff(ctx, { resumedSession: Boolean(resumeSessionId) });
@@ -902,7 +887,6 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
             },
           })
         : null;
-      activeEscalationMonitor = escalationMonitor;
 
       const stopForGuardrail = () => {
         if (spawnedPid != null && spawnedPid > 1 && !killedForGuardrail) {
@@ -1265,7 +1249,6 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       Object.assign(env, nextEnv);
       dynamicRouteEnvOverrides = { ...(dynamicRouteEnvOverrides ?? {}), ...nextEnv };
       dynamicRouteSecretEnvOverrides = secret;
-      refreshExecutionProvider();
     };
 
     const runEscalatedAttempt = async (
@@ -1312,6 +1295,12 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         context,
         env: { ...process.env, ...env },
         routerMode: parsedDynamicRouter?.mode,
+        classificationsPath: parsedDynamicRouter?.classificationsPath,
+        issueId:
+          (typeof context.issueId === "string" && context.issueId.trim()) ||
+          (typeof context.taskId === "string" && context.taskId.trim()) ||
+          previousLease?.issueId ||
+          null,
       });
       const policy = loadEscalationPolicy(parsedDynamicRouter?.policyPath);
       const plan = await planThrashEscalation({

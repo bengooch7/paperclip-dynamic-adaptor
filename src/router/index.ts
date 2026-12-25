@@ -60,6 +60,7 @@ export {
   MAX_128K_ESCALATIONS,
   MAX_BEYOND_128K_ESCALATIONS,
   acquire128kSeat,
+  classificationRequiresLocal,
   isLocalOnlyTask,
   planThrashEscalation,
   selectCloudRunnerUp,

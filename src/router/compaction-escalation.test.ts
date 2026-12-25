@@ -106,7 +106,16 @@ describe("compaction escalation monitor", () => {
     const killFn = (_pid: number, signal: NodeJS.Signals) => {
       signals.push(signal);
     };
-    const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
+    let sigkillSent = false;
+    const killSpy = vi.spyOn(process, "kill").mockImplementation(((pid: number, signal?: NodeJS.Signals | number) => {
+      if (signal === "SIGKILL") sigkillSent = true;
+      if (signal === 0 && sigkillSent) {
+        const err = new Error("ESRCH") as NodeJS.ErrnoException;
+        err.code = "ESRCH";
+        throw err;
+      }
+      return true;
+    }) as typeof process.kill);
     await abortChildProcess(4242, 40, killFn);
     killSpy.mockRestore();
     expect(signals[0]).toBe("SIGTERM");

@@ -1853,10 +1853,15 @@ describe("grok_local execute", () => {
       },
     ];
 
-    async function writeEscalationFixtures(root: string, mode: "smart" | "local-only" = "smart") {
+    async function writeEscalationFixtures(
+      root: string,
+      mode: "smart" | "local-only" | string = "smart",
+      classification: { sensitivity?: string; omitEntry?: boolean; unreadable?: boolean } = {},
+    ) {
       const policyPath = path.join(root, "router-policy.json");
       const subscriptionsPath = path.join(root, "subscriptions.json");
       const creditsPath = path.join(root, "credits.json");
+      const classificationsPath = path.join(root, "card-classifications.json");
       await fs.writeFile(
         policyPath,
         JSON.stringify({
@@ -1915,7 +1920,34 @@ describe("grok_local execute", () => {
         JSON.stringify([{ id: "credits", readAt: now, balance: 25 }]),
         { mode: 0o600 },
       );
-      return { policyPath, subscriptionsPath, creditsPath, mode };
+      const sensitivity = classification.sensitivity ?? "no";
+      const store = classification.omitEntry
+        ? { version: 1, by_id: {}, by_identifier: {} }
+        : {
+            version: 1,
+            by_id: {
+              "issue-esc": {
+                id: "issue-esc",
+                identifier: "ESC-1",
+                contentHash: "b".repeat(64),
+                size: "general",
+                estTokens: 8000,
+                workType: "ops",
+                securityInfra: false,
+                priority: "medium",
+                sensitivity,
+                piiCategories: [],
+                turnBudget: 25,
+                source: "local-llm",
+                classifiedAt: now,
+              },
+            },
+            by_identifier: { "ESC-1": "issue-esc" },
+          };
+      await fs.writeFile(classificationsPath, JSON.stringify(store), {
+        mode: classification.unreadable ? 0o644 : 0o600,
+      });
+      return { policyPath, subscriptionsPath, creditsPath, classificationsPath, mode };
     }
 
     function stubHosts() {
@@ -1938,7 +1970,13 @@ describe("grok_local execute", () => {
     async function makeEscalationCtx(
       runId: string,
       root: string,
-      files: { policyPath: string; subscriptionsPath: string; creditsPath: string; mode: "smart" | "local-only" },
+      files: {
+        policyPath: string;
+        subscriptionsPath: string;
+        creditsPath: string;
+        classificationsPath: string;
+        mode: string;
+      },
       extra: Record<string, unknown> = {},
     ) {
       const ctx = await makeCtx(runId, root);
@@ -1953,6 +1991,7 @@ describe("grok_local execute", () => {
           policyPath: files.policyPath,
           subscriptionsPath: files.subscriptionsPath,
           creditsPath: files.creditsPath,
+          classificationsPath: files.classificationsPath,
           localHosts,
           seatLadder: extra.seatLadder ?? ["bluepill/1", "forge/1", "forge/2", "forge/3", "caroline/1"],
           providerModels: { "sub-primary": "cloud-primary", "sub-runner": "cloud-runner", credits: "cloud-credits" },
@@ -2177,6 +2216,82 @@ describe("grok_local execute", () => {
         leases: unknown[];
       };
       expect(occupancy.leases).toHaveLength(0);
+    });
+
+    it.each([
+      { name: "Local Only label", extra: { context: { labels: ["Local Only"] } } },
+      { name: "comma-separated local-only label", extra: { context: { labels: "bug,local-only" } } },
+      { name: "localOnly local_only string", extra: { context: { localOnly: "local_only" } } },
+      { name: "localOnly null", extra: { context: { localOnly: null } } },
+      { name: "allowCloudEscalation 0", extra: { context: { allowCloudEscalation: 0 } } },
+      { name: "mode Local-Only", mode: "Local-Only" },
+    ])("refuses cloud for fail-closed local-only case $name", async ({ extra, mode }) => {
+      const root = await makeTempRoot();
+      const files = await writeEscalationFixtures(root, mode ?? "smart");
+      stubHosts();
+      runProcessMock.mockImplementation(async (_runId, _target, _command, _args, options) => {
+        const opts = options as { onLog?: (stream: string, chunk: string) => Promise<void> };
+        await opts.onLog?.("stdout", compactChunk("2026-12-25T03:00:00.000Z"));
+        await opts.onLog?.("stdout", compactChunk("2026-12-25T03:01:00.000Z"));
+        return { exitCode: 1, signal: "SIGTERM", timedOut: false, stdout: "", stderr: "" };
+      });
+      const ctx = await makeEscalationCtx(`run-local-only-${String(extra?.context ?? mode)}`, root, files, {
+        seatLadder: ["forge/1"],
+        ...(extra ?? {}),
+      });
+      const res = await execute(ctx);
+      expect(res.errorCode).toBe("local_only_context_overflow");
+      expect(res.resultJson).toMatchObject({ leadRoute: "isabelle-decomposition", localOnly: true });
+      expect(runProcessMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("refuses cloud when PAPERCLIP_LOCAL_ONLY=on", async () => {
+      const root = await makeTempRoot();
+      const files = await writeEscalationFixtures(root, "smart");
+      stubHosts();
+      runProcessMock.mockImplementation(async (_runId, _target, _command, _args, options) => {
+        const opts = options as { onLog?: (stream: string, chunk: string) => Promise<void> };
+        await opts.onLog?.("stdout", compactChunk("2026-12-25T03:00:00.000Z"));
+        await opts.onLog?.("stdout", compactChunk("2026-12-25T03:01:00.000Z"));
+        return { exitCode: 1, signal: "SIGTERM", timedOut: false, stdout: "", stderr: "" };
+      });
+      const previous = process.env.PAPERCLIP_LOCAL_ONLY;
+      try {
+        process.env.PAPERCLIP_LOCAL_ONLY = "on";
+        const res = await execute(
+          await makeEscalationCtx("run-env-local-only", root, files, { seatLadder: ["forge/1"] }),
+        );
+        expect(res.errorCode).toBe("local_only_context_overflow");
+        expect(runProcessMock).toHaveBeenCalledTimes(1);
+      } finally {
+        if (previous === undefined) delete process.env.PAPERCLIP_LOCAL_ONLY;
+        else process.env.PAPERCLIP_LOCAL_ONLY = previous;
+      }
+    });
+
+    it.each([
+      { name: "missing classification", classification: { omitEntry: true } },
+      { name: "unreadable classification", classification: { unreadable: true } },
+      { name: "sensitivity yes", classification: { sensitivity: "yes" } },
+      { name: "sensitivity high", classification: { sensitivity: "high" } },
+    ])("refuses cloud when classification is $name", async ({ classification }) => {
+      const root = await makeTempRoot();
+      const files = await writeEscalationFixtures(root, "smart", classification);
+      stubHosts();
+      runProcessMock.mockImplementation(async (_runId, _target, _command, _args, options) => {
+        const opts = options as { onLog?: (stream: string, chunk: string) => Promise<void> };
+        await opts.onLog?.("stdout", compactChunk("2026-12-25T03:00:00.000Z"));
+        await opts.onLog?.("stdout", compactChunk("2026-12-25T03:01:00.000Z"));
+        return { exitCode: 1, signal: "SIGTERM", timedOut: false, stdout: "", stderr: "" };
+      });
+      const res = await execute(
+        await makeEscalationCtx(`run-class-${classification.sensitivity ?? "missing"}`, root, files, {
+          seatLadder: ["forge/1"],
+        }),
+      );
+      expect(res.errorCode).toBe("local_only_context_overflow");
+      expect(res.resultJson).toMatchObject({ leadRoute: "isabelle-decomposition" });
+      expect(runProcessMock).toHaveBeenCalledTimes(1);
     });
 
     it("keeps provider attribution stable with and without OPENROUTER_API_KEY", async () => {

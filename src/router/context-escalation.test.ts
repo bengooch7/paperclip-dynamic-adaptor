@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { acquireSeatLease, readOccupancy } from "./occupancy.js";
 import {
   acquire128kSeat,
+  classificationRequiresLocal,
   isLocalOnlyTask,
   planThrashEscalation,
   selectCloudRunnerUp,
@@ -84,6 +85,57 @@ describe("context escalation planner", () => {
     expect(isLocalOnlyTask({ env: { PAPERCLIP_LOCAL_ONLY: "1" } })).toBe(true);
     expect(isLocalOnlyTask({ env: { PAPERCLIP_ALLOW_CLOUD_ESCALATION: "false" } })).toBe(true);
     expect(isLocalOnlyTask({ config: { dynamicRouter: { mode: "smart" } }, context: {} })).toBe(false);
+    expect(isLocalOnlyTask({ context: { labels: ["Local Only"] } })).toBe(true);
+    expect(isLocalOnlyTask({ context: { labels: "bug,local-only" } })).toBe(true);
+    expect(isLocalOnlyTask({ context: { localOnly: "local_only" } })).toBe(true);
+    expect(isLocalOnlyTask({ context: { localOnly: null } })).toBe(true);
+    expect(isLocalOnlyTask({ context: { allowCloudEscalation: 0 } })).toBe(true);
+    expect(isLocalOnlyTask({ env: { PAPERCLIP_LOCAL_ONLY: "on" } })).toBe(true);
+    expect(isLocalOnlyTask({ routerMode: "Local-Only" })).toBe(true);
+    expect(isLocalOnlyTask({ context: { localOnly: false } })).toBe(false);
+  });
+
+  it("fails closed on missing, unreadable, or sensitive card classifications", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "class-local-"));
+    const storePath = path.join(dir, "cards.json");
+    try {
+      expect(classificationRequiresLocal(storePath, "issue-missing")).toBe(true);
+      fs.writeFileSync(
+        storePath,
+        JSON.stringify({
+          version: 1,
+          by_id: {
+            "issue-yes": {
+              id: "issue-yes",
+              identifier: "Y-1",
+              contentHash: "c".repeat(64),
+              sensitivity: "yes",
+            },
+            "issue-no": {
+              id: "issue-no",
+              identifier: "N-1",
+              contentHash: "d".repeat(64),
+              sensitivity: "no",
+            },
+            "issue-high": {
+              id: "issue-high",
+              identifier: "H-1",
+              contentHash: "e".repeat(64),
+              sensitivity: "high",
+            },
+          },
+        }),
+        { mode: 0o600 },
+      );
+      expect(classificationRequiresLocal(storePath, "issue-missing")).toBe(true);
+      expect(classificationRequiresLocal(storePath, "issue-yes")).toBe(true);
+      expect(classificationRequiresLocal(storePath, "issue-high")).toBe(true);
+      expect(classificationRequiresLocal(storePath, "issue-no")).toBe(false);
+      fs.chmodSync(storePath, 0o644);
+      expect(classificationRequiresLocal(storePath, "issue-no")).toBe(true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("picks the second-highest cloud provider as runner-up", () => {

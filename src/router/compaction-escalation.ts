@@ -325,11 +325,38 @@ export interface AbortChildProcessOptions {
   exited?: boolean | (() => boolean);
   killFn?: (pid: number, signal: NodeJS.Signals) => void;
   signalProcessGroup?: boolean;
+  postKillWaitMs?: number;
 }
 
 function childHasExited(exited: AbortChildProcessOptions["exited"]): boolean {
   if (typeof exited === "function") return exited();
   return exited === true;
+}
+
+function errnoCode(err: unknown): string {
+  return err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code) : "";
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return errnoCode(err) !== "ESRCH";
+  }
+}
+
+function isChildAlive(pid: number, signalProcessGroup: boolean): boolean {
+  if (signalProcessGroup && process.platform !== "win32") {
+    try {
+      process.kill(-pid, 0);
+      return true;
+    } catch (err) {
+      if (errnoCode(err) !== "ESRCH") return true;
+      // Not a process group, or the group is already gone; fall back to the pid.
+    }
+  }
+  return isPidAlive(pid);
 }
 
 function signalPidOrGroup(
@@ -353,6 +380,20 @@ function signalPidOrGroup(
   process.kill(pid, signal);
 }
 
+async function waitForChildExit(
+  pid: number,
+  signalProcessGroup: boolean,
+  deadlineMs: number,
+  exited?: AbortChildProcessOptions["exited"],
+): Promise<boolean> {
+  const started = Date.now();
+  while (Date.now() - started < Math.max(1, deadlineMs)) {
+    if (childHasExited(exited) || !isChildAlive(pid, signalProcessGroup)) return true;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  return childHasExited(exited) || !isChildAlive(pid, signalProcessGroup);
+}
+
 export async function abortChildProcess(
   pid: number | null | undefined,
   graceMs = DEFAULT_COMPACTION_KILL_GRACE_MS,
@@ -364,27 +405,23 @@ export async function abortChildProcess(
   if (childHasExited(options.exited)) return;
   const target = Number(pid);
   const signalProcessGroup = options.signalProcessGroup !== false;
+  const postKillWaitMs =
+    Number.isFinite(Number(options.postKillWaitMs)) && Number(options.postKillWaitMs) > 0
+      ? Math.floor(Number(options.postKillWaitMs))
+      : 750;
+  if (!isChildAlive(target, signalProcessGroup)) return;
   try {
     signalPidOrGroup(target, "SIGTERM", signalProcessGroup, options.killFn);
   } catch {
     return;
   }
-  const started = Date.now();
-  while (Date.now() - started < Math.max(1, graceMs)) {
-    if (childHasExited(options.exited)) return;
-    try {
-      process.kill(target, 0);
-    } catch {
-      return;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  if (childHasExited(options.exited)) return;
+  if (await waitForChildExit(target, signalProcessGroup, Math.max(1, graceMs), options.exited)) return;
   try {
     signalPidOrGroup(target, "SIGKILL", signalProcessGroup, options.killFn);
   } catch {
     // already exited
   }
+  await waitForChildExit(target, signalProcessGroup, postKillWaitMs, options.exited);
 }
 
 const RESUME_ERROR_RE =

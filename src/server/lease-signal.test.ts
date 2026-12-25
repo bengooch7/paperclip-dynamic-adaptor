@@ -7,6 +7,22 @@ import { readOccupancy } from "../router/occupancy.js";
 
 const distChild = path.resolve("dist/server/lease-signal-child.js");
 
+function ensureBuilt(): void {
+  if (!fs.existsSync(distChild)) {
+    const built = spawnSync("npm", ["run", "build"], { encoding: "utf8" });
+    expect(built.status).toBe(0);
+  }
+}
+
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 describe("lease signal cleanup", () => {
   let stateDir = "";
 
@@ -15,54 +31,76 @@ describe("lease signal cleanup", () => {
   });
 
   afterEach(() => {
+    const pidPath = path.join(stateDir, "detached-child.pid");
+    if (fs.existsSync(pidPath)) {
+      const pid = Number(fs.readFileSync(pidPath, "utf8").trim());
+      if (Number.isInteger(pid) && pid > 1) {
+        try {
+          process.kill(-pid, "SIGKILL");
+        } catch {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {
+            // already exited
+          }
+        }
+      }
+    }
     fs.rmSync(stateDir, { recursive: true, force: true });
   });
 
-  it("releases the lease and terminates with SIGTERM instead of staying alive", async () => {
-    if (!fs.existsSync(distChild)) {
-      const built = spawnSync("npm", ["run", "build"], { encoding: "utf8" });
-      expect(built.status).toBe(0);
-    }
-    const child = spawn(process.execPath, [distChild], {
+  it("waits for a SIGTERM-trapping detached child to die before releasing the lease", async () => {
+    ensureBuilt();
+    const parent = spawn(process.execPath, [distChild], {
       env: {
         ...process.env,
         PAPERCLIP_INFERENCE_STATE_DIR: stateDir,
         PAPERCLIP_TEST_JOB_ID: "signal-job",
+        PAPERCLIP_COMPACTION_KILL_GRACE_MS: "300",
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
 
     const ready = await new Promise<string>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("child did not become ready")), 8000);
+      const timer = setTimeout(() => reject(new Error("parent wrapper did not become ready")), 8000);
       let stdout = "";
-      child.stdout?.on("data", (chunk) => {
+      let stderr = "";
+      parent.stdout?.on("data", (chunk) => {
         stdout += String(chunk);
         if (stdout.includes("ready")) {
           clearTimeout(timer);
           resolve(stdout);
         }
       });
-      let stderr = "";
-      child.stderr?.on("data", (chunk) => {
+      parent.stderr?.on("data", (chunk) => {
         stderr += String(chunk);
       });
-      child.on("exit", (code, signal) => {
+      parent.on("exit", (code, signal) => {
         clearTimeout(timer);
-        reject(new Error(`child exited before ready code=${code} signal=${signal} stderr=${stderr}`));
+        reject(new Error(`parent exited before ready code=${code} signal=${signal} stderr=${stderr}`));
       });
     });
-    expect(ready).toContain("ready leases=1");
+    const childPid = Number(/childPid=(\d+)/.exec(ready)?.[1] ?? "");
+    expect(childPid).toBeGreaterThan(1);
+    expect(ready).toContain("leases=1");
+    expect(isAlive(childPid)).toBe(true);
 
     const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
-      child.on("exit", (code, signal) => resolve({ code, signal }));
+      parent.on("exit", (code, signal) => resolve({ code, signal }));
     });
-    child.kill("SIGTERM");
+    parent.kill("SIGTERM");
+
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(isAlive(childPid)).toBe(true);
+    const duringGrace = await readOccupancy({ stateDir });
+    expect(duringGrace.leases).toHaveLength(1);
 
     const timeout = new Promise<never>((_, reject) => {
-      setTimeout(() => reject(new Error("child stayed alive after SIGTERM")), 4000);
+      setTimeout(() => reject(new Error("parent stayed alive after SIGTERM")), 5000);
     });
     const result = await Promise.race([exited, timeout]);
     expect(result.signal === "SIGTERM" || result.code === 143).toBe(true);
+    expect(isAlive(childPid)).toBe(false);
 
     const occupancy = await readOccupancy({ stateDir });
     expect(occupancy.leases).toHaveLength(0);
