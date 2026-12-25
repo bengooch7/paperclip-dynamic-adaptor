@@ -83,6 +83,16 @@ node select-local-seat.mjs --release --host forge --seat 1
 
 `execute()` reports `provider` as `"local"`, `"openrouter"`, or `"xai"` from the selected route and endpoint, so Paperclip `cost_events` are not hardcoded to `xai`.
 
+### Compaction-thrash escalation
+
+When an enforce-mode local seat run emits 2 `auto_compact_started` events within 15 minutes (`dynamicRouter.compactionEscalation.windowMs` / `threshold`, or `PAPERCLIP_COMPACTION_WINDOW_MS` / `PAPERCLIP_COMPACTION_THRESHOLD`), the adaptor:
+
+1. Aborts the child (`SIGTERM`, then `SIGKILL` after a short grace period) and immediately releases the current seat lease.
+2. Retries once on a 128k seat, preferring Forge (`100.90.33.121:8095`) and then Caroline (`100.65.221.107:52415`), using `grok --resume <sessionId> --model <escalated-model>`. If the session id is missing or `--resume` fails with a session/resume/cross-endpoint error before work completes, it falls back once to a fresh session with a compact handoff summary.
+3. If the run is already on 128k, no undrained 128k seat is free, or the 128k retry thrashes/overflows: non-local-only cards escalate once to the cloud runner-up; local-only cards never call cloud and return `errorCode: "local_only_context_overflow"` so a lead can route the card back to Isabelle for decomposition.
+
+Escalation depth is bounded to one 128k retry and one beyond-128k retry.
+
 ### Subscription & Credits Behavior (`enforce: true`)
 
 When a `subscription` or `credits` provider wins in enforce mode, `providerCommands[providerId]` and `providerModels[providerId]` are applied if configured. When unset, the adapter preserves the agent's configured `command` and `model` (while still applying `turnBudget` and `reasoningEffort` overrides and setting `PAPERCLIP_DYNAMIC_ROUTER_PROVIDER` and `PAPERCLIP_DYNAMIC_ROUTER_PROVIDER_KIND`).

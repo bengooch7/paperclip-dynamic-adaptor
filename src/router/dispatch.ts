@@ -28,6 +28,15 @@ export interface DynamicRouterAdapterConfig {
   providerModels?: Record<string, string>;
   providerCommands?: Record<string, string>;
   overrides?: AgentRoutingOverrides;
+  compactionEscalation?: {
+    enabled?: boolean;
+    windowMs?: number;
+    threshold?: number;
+    ringBufferBytes?: number;
+    killGraceMs?: number;
+  };
+  localOnly?: boolean;
+  allowCloudEscalation?: boolean;
 }
 
 export type DynamicRouterErrorCode =
@@ -173,6 +182,11 @@ export function parseDynamicRouterConfig(raw: unknown): DynamicRouterAdapterConf
     ...(obj.overrides && typeof obj.overrides === "object"
       ? { overrides: obj.overrides as AgentRoutingOverrides }
       : {}),
+    ...(obj.compactionEscalation && typeof obj.compactionEscalation === "object" && !Array.isArray(obj.compactionEscalation)
+      ? { compactionEscalation: obj.compactionEscalation as DynamicRouterAdapterConfig["compactionEscalation"] }
+      : {}),
+    ...(obj.localOnly === true ? { localOnly: true } : {}),
+    ...(obj.allowCloudEscalation === false ? { allowCloudEscalation: false } : {}),
   };
 }
 

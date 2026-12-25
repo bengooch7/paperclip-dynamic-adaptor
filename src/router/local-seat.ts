@@ -98,6 +98,7 @@ export interface SelectLocalSeatInput {
   pid?: number;
   ttlSeconds?: number;
   requiredTokens?: number;
+  allowedHosts?: string[];
   now?: Date;
   stateDir?: string;
   warn?: (message: string) => void;
@@ -199,11 +200,18 @@ function hostFitsContext(host: LocalSeatHostConfig, requiredTokens?: number): bo
   return Number(host.contextCap) >= Number(requiredTokens);
 }
 
-function appendDecisionLog(stateDir: string, entry: LocalSeatDecisionLogEntry): void {
+export function appendLocalSeatDecisionLog(
+  stateDir: string,
+  entry: LocalSeatDecisionLogEntry | (LocalSeatDecisionLogEntry & Record<string, unknown>),
+): void {
   const logPath = decisionLogPath(stateDir);
   mkdirSync(path.dirname(logPath), { recursive: true });
   appendFileSync(logPath, `${JSON.stringify(entry)}\n`, { encoding: "utf8", mode: STATE_FILE_MODE });
   tryChmod(logPath, STATE_FILE_MODE);
+}
+
+function appendDecisionLog(stateDir: string, entry: LocalSeatDecisionLogEntry): void {
+  appendLocalSeatDecisionLog(stateDir, entry);
 }
 
 function pickSeat(input: {
@@ -213,6 +221,7 @@ function pickSeat(input: {
   drain: DrainReadResult;
   now: Date;
   requiredTokens?: number;
+  allowedHosts?: Set<string>;
 }): { slot: SeatSlot | null; host: LocalSeatHostConfig | null; skipped: SeatSkipSummary; reason: string } {
   const skipped = emptySkipSummary();
   const byId = new Map(input.hosts.map((host) => [host.id, host]));
@@ -221,6 +230,9 @@ function pickSeat(input: {
     const host = byId.get(slot.host);
     if (!host) {
       pushUnique(skipped.unknownHost, slot.host);
+      continue;
+    }
+    if (input.allowedHosts && input.allowedHosts.size > 0 && !input.allowedHosts.has(host.id)) {
       continue;
     }
     if (!hostIsHealthy(host)) {
@@ -308,6 +320,9 @@ export async function selectLocalSeat(input: SelectLocalSeatInput = {}): Promise
       drain,
       now,
       requiredTokens: input.requiredTokens,
+      allowedHosts: Array.isArray(input.allowedHosts) && input.allowedHosts.length > 0
+        ? new Set(input.allowedHosts)
+        : undefined,
     });
 
     let lease: SeatLease | null = null;

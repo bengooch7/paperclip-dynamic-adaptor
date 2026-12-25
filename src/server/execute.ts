@@ -58,6 +58,7 @@ import {
   createStuckDetector,
   detectEmptySuccess,
   fetchIssueProgressSnapshot,
+  isContextOverflowError,
   markContextOverflow,
   markMaxTurnsExhausted,
   parseGuardrailsConfig,
@@ -65,7 +66,25 @@ import {
   resetRetryCounters,
 } from "../guardrails/index.js";
 import type { CompactionTripInfo, IssueProgressSnapshot, StuckTripInfo } from "../guardrails/index.js";
-import { resolveDynamicRoute } from "../router/dispatch.js";
+import { parseDynamicRouterConfig, resolveDynamicRoute } from "../router/dispatch.js";
+import {
+  abortChildProcess,
+  createCompactionEscalationMonitor,
+  resolveCompactionEscalationConfig,
+  resumeFailedBeforeWork,
+  type CompactionEscalationMonitor,
+} from "../router/compaction-escalation.js";
+import {
+  LOCAL_ONLY_OVERFLOW_ERROR_CODE,
+  bindEscalatedLocalHost,
+  isLocalOnlyTask,
+  loadEscalationPolicy,
+  logEscalationDecision,
+  planThrashEscalation,
+  releaseHeldSeatLease,
+} from "../router/context-escalation.js";
+import { resolveInferenceStateDir } from "../router/inference-state.js";
+import type { ProviderEvaluation } from "../router/types.js";
 import { releaseSeatLease, type SeatLease } from "../router/occupancy.js";
 import { resolveExecutionBiller, resolveExecutionProvider } from "./execution-provider.js";
 import { copyBackGrokAuth } from "./grok-auth-copyback.js";
@@ -311,6 +330,8 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
   let localSeatLease: SeatLease | null = null;
   let routedProviderKind: string | null = null;
   let routedProviderId: string | null = null;
+  let routedEvaluations: ProviderEvaluation[] = [];
+  const parsedDynamicRouter = parseDynamicRouterConfig(config.dynamicRouter);
 
   if (config.dynamicRouter) {
     const isEnforce = Boolean(
@@ -349,6 +370,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
           if (routeOutcome.decision.kind === "run") {
             routedProviderKind = routeOutcome.decision.providerKind;
             routedProviderId = routeOutcome.decision.providerId;
+            routedEvaluations = routeOutcome.decision.evaluations;
           }
           if (routeOutcome.seatLease) localSeatLease = routeOutcome.seatLease;
           if (routeOutcome.commandOverride) command = routeOutcome.commandOverride;
@@ -401,6 +423,11 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       jobId: lease.jobId,
     }).catch(() => undefined);
   };
+  const releaseLeaseOnSignal = () => {
+    void releaseLocalSeat();
+  };
+  process.on("SIGINT", releaseLeaseOnSignal);
+  process.on("SIGTERM", releaseLeaseOnSignal);
   try {
   const workspaceContext = parseObject(context.paperclipWorkspace);
   const workspaceCwd = asString(workspaceContext.cwd, "");
@@ -626,12 +653,22 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       resolvedCommand,
     });
     const billingType = resolveBillingType(effectiveEnv);
-    const executionProvider = resolveExecutionProvider({
-      providerKind: routedProviderKind,
-      providerId: routedProviderId,
-      env: effectiveEnv,
-      model,
-    });
+    const currentExecutionProvider = () =>
+      resolveExecutionProvider({
+        providerKind: routedProviderKind,
+        providerId: routedProviderId,
+        env: {
+          ...effectiveEnv,
+          ...env,
+          ...(dynamicRouteEnvOverrides ?? {}),
+          GROK_MODELS_BASE_URL: env.GROK_MODELS_BASE_URL ?? "",
+          PAPERCLIP_DYNAMIC_ROUTER_ENDPOINT: env.PAPERCLIP_DYNAMIC_ROUTER_ENDPOINT ?? "",
+        },
+        model,
+      });
+    const refreshExecutionProvider = () => {
+      currentExecutionProvider();
+    };
 
     const runtimeSessionParams = parseObject(runtime.sessionParams);
     const runtimeSessionId = asString(runtimeSessionParams.sessionId, runtime.sessionId ?? "");
@@ -715,7 +752,12 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       return args;
     };
 
-    const runAttempt = async (resumeSessionId: string | null) => {
+    const escalationConfig = resolveCompactionEscalationConfig(parsedDynamicRouter?.compactionEscalation);
+    const escalationEnabled = Boolean(localSeatLease) && escalationConfig.enabled;
+    let activeEscalationMonitor: CompactionEscalationMonitor | null = null;
+    let lastSpawnedPid: number | null = null;
+
+    const runAttempt = async (resumeSessionId: string | null, handoffSummary?: string | null) => {
     await hydrateFreshSessionHandoff(ctx, { resumedSession: Boolean(resumeSessionId) });
       ctx.signal?.throwIfAborted();
       const attemptSections = selectPaperclipPromptSections(context, {
@@ -736,6 +778,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         attemptRenderedPrompt,
       ]);
       const prompt = joinPromptSections([
+        handoffSummary ?? "",
         selectInitialCommunicationGuidance(context, { resumedSession: Boolean(resumeSessionId) }),
         attemptBasePrompt,
       ]);
@@ -801,6 +844,16 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       let spawnedPid: number | null = null;
       let killedForGuardrail = false;
       let sawStdoutLogChunks = false;
+      const escalationMonitor = escalationEnabled
+        ? createCompactionEscalationMonitor({
+            ...escalationConfig,
+            onTrip: () => {
+              stopForGuardrail();
+              void abortChildProcess(spawnedPid, escalationConfig.killGraceMs);
+            },
+          })
+        : null;
+      activeEscalationMonitor = escalationMonitor;
 
       const stopForGuardrail = () => {
         if (spawnedPid != null && spawnedPid > 1 && !killedForGuardrail) {
@@ -813,37 +866,39 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         }
       };
 
-      const guardedOnSpawn: typeof onSpawn =
-        guardrailsConfig
-          ? async (pidOrMeta: unknown, meta?: unknown) => {
-              const rawPid =
-                typeof pidOrMeta === "number"
-                  ? pidOrMeta
-                  : pidOrMeta && typeof pidOrMeta === "object"
-                    ? (pidOrMeta as { pid?: unknown }).pid
-                    : null;
-              spawnedPid = typeof rawPid === "number" && Number.isInteger(rawPid) && rawPid > 1 ? rawPid : null;
-              if (stuckDetector?.getState().tripped || compactionMonitor?.getState().tripped) {
-                stopForGuardrail();
-              }
-              if (typeof onSpawn === "function") {
-                return (onSpawn as (a: unknown, b?: unknown) => unknown)(pidOrMeta, meta) as Promise<void>;
-              }
-            }
-          : onSpawn;
+      const guardedOnSpawn: typeof onSpawn = async (pidOrMeta: unknown, meta?: unknown) => {
+        const rawPid =
+          typeof pidOrMeta === "number"
+            ? pidOrMeta
+            : pidOrMeta && typeof pidOrMeta === "object"
+              ? (pidOrMeta as { pid?: unknown }).pid
+              : null;
+        spawnedPid = typeof rawPid === "number" && Number.isInteger(rawPid) && rawPid > 1 ? rawPid : null;
+        lastSpawnedPid = spawnedPid;
+        if (
+          stuckDetector?.getState().tripped ||
+          compactionMonitor?.getState().tripped ||
+          escalationMonitor?.getState().tripped
+        ) {
+          stopForGuardrail();
+        }
+        if (typeof onSpawn === "function") {
+          return (onSpawn as (a: unknown, b?: unknown) => unknown)(pidOrMeta, meta) as Promise<void>;
+        }
+      };
 
-      const guardedOnLog: typeof onLog =
-        guardrailsConfig
-          ? async (stream, chunk) => {
-              if (stream === "stdout" && typeof chunk === "string") {
-                sawStdoutLogChunks = true;
-                stuckDetector?.feed(chunk);
-                compactionMonitor?.feed(chunk);
-                cardProgressTracker?.feed(chunk);
-              }
-              return onLog(stream, chunk);
-            }
-          : onLog;
+      const guardedOnLog: typeof onLog = async (stream, chunk) => {
+        if ((stream === "stdout" || stream === "stderr") && typeof chunk === "string") {
+          if (stream === "stdout") {
+            sawStdoutLogChunks = true;
+            stuckDetector?.feed(chunk);
+            compactionMonitor?.feed(chunk);
+            cardProgressTracker?.feed(chunk);
+          }
+          escalationMonitor?.feed(chunk);
+        }
+        return onLog(stream, chunk);
+      };
 
       const proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
         onProcessStopped: providerStop.beginInvocation(),
@@ -868,6 +923,13 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         stuckDetector?.flush();
         compactionMonitor?.flush();
         cardProgressTracker?.flush();
+      }
+      if (escalationMonitor) {
+        if (!sawStdoutLogChunks && proc.stdout) escalationMonitor.feed(proc.stdout);
+        if (proc.stderr) escalationMonitor.feed(proc.stderr);
+        escalationMonitor.flush();
+      }
+      if (guardrailsConfig) {
         stuckTrip = stuckDetector?.getState().tripped ?? null;
         const compactionState = compactionMonitor?.getState();
         compactionTrip = compactionState?.tripped ?? null;
@@ -876,10 +938,17 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         );
       }
 
+      const parsed = parseGrokJsonl(proc.stdout);
+      const escalationState = escalationMonitor?.getState();
       return {
         proc,
-        parsed: parseGrokJsonl(proc.stdout),
+        parsed,
         guardrails: { stuckTrip, compactionTrip, streamCardProgress },
+        escalation: {
+          tripped: Boolean(escalationState?.tripped),
+          sessionId: escalationState?.sessionId ?? parsed.sessionId,
+          handoffSummary: escalationMonitor?.buildHandoffSummary() ?? "",
+        },
       };
       } finally {
         if (promptDir) {
@@ -950,14 +1019,14 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         sessionId: resolvedSessionId,
         sessionParams: resolvedSessionParams,
         sessionDisplayId: resolvedSessionId,
-        provider: executionProvider,
-        biller: resolveExecutionBiller(executionProvider, billingType),
+        provider: currentExecutionProvider(),
+        biller: resolveExecutionBiller(currentExecutionProvider(), billingType),
         model,
         billingType,
         // Subscription billing (OAuth/SuperGrok) has no marginal dollar cost per run,
         // so we only surface costUsd for metered API-key billing. Local runs have
         // no xAI dollar cost even when an API key is present in the environment.
-        costUsd: executionProvider === "local" ? null : billingType === "api" ? attempt.parsed.costUsd : null,
+        costUsd: currentExecutionProvider() === "local" ? null : billingType === "api" ? attempt.parsed.costUsd : null,
         resultJson: {
           stopReason: attempt.parsed.stopReason,
           finalResponseRecorded: attempt.parsed.stopReason === "EndTurn" && Boolean(attempt.parsed.summary?.trim()),
@@ -1127,6 +1196,199 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       return finalResult;
     };
 
+    const overflowed = (attempt: Awaited<ReturnType<typeof runAttempt>>): boolean =>
+      isContextOverflowError(attempt.proc.stdout) ||
+      isContextOverflowError(attempt.proc.stderr) ||
+      isContextOverflowError(attempt.parsed.errorMessage);
+
+    const shouldEscalate = (attempt: Awaited<ReturnType<typeof runAttempt>>): boolean =>
+      escalationEnabled && (attempt.escalation.tripped || overflowed(attempt));
+
+    const applyLocalDispatch = (nextEnv: Record<string, string>, secret?: Record<string, string>) => {
+      Object.assign(env, nextEnv);
+      dynamicRouteEnvOverrides = { ...(dynamicRouteEnvOverrides ?? {}), ...nextEnv };
+      dynamicRouteSecretEnvOverrides = secret;
+      refreshExecutionProvider();
+    };
+
+    const runEscalatedAttempt = async (
+      resumeSessionId: string | null,
+      handoffSummary: string,
+    ): Promise<Awaited<ReturnType<typeof runAttempt>>> => {
+      if (resumeSessionId) {
+        const resumed = await runAttempt(resumeSessionId);
+        if (
+          resumeFailedBeforeWork({
+            exitCode: resumed.proc.exitCode,
+            stdout: resumed.proc.stdout,
+            stderr: resumed.proc.stderr,
+            summary: resumed.parsed.summary,
+          })
+        ) {
+          await onLog(
+            "stdout",
+            `[paperclip] Cross-endpoint resume of "${resumeSessionId}" failed; retrying once with a compact handoff summary.\n`,
+          );
+          return await runAttempt(null, handoffSummary);
+        }
+        return resumed;
+      }
+      return await runAttempt(null, handoffSummary);
+    };
+
+    const escalateAfterThrash = async (
+      attempt: Awaited<ReturnType<typeof runAttempt>>,
+      depth: { to128k: number; beyond128k: number },
+    ): Promise<AdapterExecutionResult | null> => {
+      await abortChildProcess(lastSpawnedPid, escalationConfig.killGraceMs);
+      const previousLease = localSeatLease;
+      const previousHost = previousLease?.host ?? env.PAPERCLIP_DYNAMIC_ROUTER_HOST ?? null;
+      if (previousLease) {
+        localSeatLease = null;
+        await releaseHeldSeatLease(previousLease, resolveInferenceStateDir());
+      }
+      const localOnly = isLocalOnlyTask({
+        config,
+        context,
+        env: { ...process.env, ...env },
+        routerMode: parsedDynamicRouter?.mode,
+      });
+      const policy = loadEscalationPolicy(parsedDynamicRouter?.policyPath);
+      const plan = await planThrashEscalation({
+        currentHost: previousHost,
+        localHosts: parsedDynamicRouter?.localHosts ?? [],
+        localOnly,
+        evaluations: routedEvaluations,
+        providerModels: parsedDynamicRouter?.providerModels,
+        providerCommands: parsedDynamicRouter?.providerCommands,
+        providers: policy?.providers,
+        fallbackPrecedence: policy?.fallbackPrecedence,
+        depth,
+        jobId: previousLease?.jobId,
+        agentId: agent.id,
+        agentName: agent.name,
+        issueId: previousLease?.issueId,
+        pid: process.pid,
+        stateDir: resolveInferenceStateDir(),
+      });
+      const handoff = attempt.escalation.handoffSummary;
+      const resumeId = attempt.escalation.sessionId ?? attempt.parsed.sessionId ?? sessionId;
+
+      if (plan.kind === "retry-128k") {
+        const target = parsedDynamicRouter?.localHosts?.find((host) => host.id === plan.host);
+        const bound = bindEscalatedLocalHost({
+          target,
+          providerId: routedProviderId ?? "local",
+          host: plan.host,
+          seat: plan.seat,
+        });
+        if (!bound.ok || !bound.envOverrides) {
+          await releaseHeldSeatLease(plan.lease, resolveInferenceStateDir());
+          logEscalationDecision({
+            jobId: previousLease?.jobId,
+            agentName: agent.name,
+            reason: "compaction-thrash-128k-misconfigured",
+            extra: { fromHost: previousHost, error: bound.error ?? "misconfigured" },
+          });
+          return null;
+        }
+        localSeatLease = plan.lease;
+        depth.to128k += 1;
+        if (bound.command) command = bound.command;
+        if (bound.model) model = bound.model;
+        routedProviderKind = "local";
+        routedProviderId = routedProviderId ?? "local";
+        applyLocalDispatch(bound.envOverrides, bound.secretEnvOverrides);
+        logEscalationDecision({
+          jobId: plan.lease.jobId,
+          agentName: agent.name,
+          selectedHost: plan.host,
+          selectedSeat: plan.seat,
+          model,
+          reason: "compaction-thrash-escalate-128k",
+          extra: { fromHost: previousHost, endpoint: plan.endpoint ?? target?.endpoint ?? null },
+        });
+        await onLog(
+          "stdout",
+          `[compaction-escalation] thrash on ${previousHost ?? "unknown"}; retrying on ${plan.host}/${plan.seat}\n`,
+        );
+        const retried = await runEscalatedAttempt(resumeId, handoff);
+        if (shouldEscalate(retried) || overflowed(retried) || retried.escalation.tripped) {
+          return await escalateAfterThrash(retried, depth);
+        }
+        return await finalizeWithGuardrails(retried, toResult(retried));
+      }
+
+      if (plan.kind === "retry-cloud") {
+        depth.beyond128k += 1;
+        routedProviderKind = plan.providerKind;
+        routedProviderId = plan.providerId;
+        command = plan.command ?? asString(config.command, "grok");
+        model = plan.model ?? asString(config.model, DEFAULT_GROK_LOCAL_MODEL).trim();
+        delete env.PAPERCLIP_DYNAMIC_ROUTER_HOST;
+        delete env.PAPERCLIP_DYNAMIC_ROUTER_SEAT;
+        delete env.PAPERCLIP_DYNAMIC_ROUTER_ENDPOINT;
+        delete env.GROK_MODELS_BASE_URL;
+        applyLocalDispatch({
+          PAPERCLIP_DYNAMIC_ROUTER_PROVIDER: plan.providerId,
+          PAPERCLIP_DYNAMIC_ROUTER_PROVIDER_KIND: plan.providerKind,
+        });
+        logEscalationDecision({
+          jobId: previousLease?.jobId,
+          agentName: agent.name,
+          model,
+          reason: "compaction-thrash-escalate-cloud",
+          extra: {
+            fromHost: previousHost,
+            providerId: plan.providerId,
+            providerKind: plan.providerKind,
+          },
+        });
+        await onLog(
+          "stdout",
+          `[compaction-escalation] beyond-128k; retrying on cloud runner-up ${plan.providerId}\n`,
+        );
+        const retried = await runEscalatedAttempt(resumeId, handoff);
+        return await finalizeWithGuardrails(retried, toResult(retried));
+      }
+
+      if (plan.kind === "local-only-overflow") {
+        logEscalationDecision({
+          jobId: previousLease?.jobId,
+          agentName: agent.name,
+          reason: "compaction-thrash-local-only-overflow",
+          extra: {
+            fromHost: previousHost,
+            localOnly: true,
+            leadRoute: plan.leadRoute,
+          },
+        });
+        return {
+          exitCode: 1,
+          signal: null,
+          timedOut: false,
+          errorCode: LOCAL_ONLY_OVERFLOW_ERROR_CODE,
+          errorMessage: "local-only context overflow beyond 128k; route card back to Isabelle for decomposition",
+          provider: "local",
+          biller: "local",
+          resultJson: {
+            localOnly: true,
+            contextOverflowBeyond128k: true,
+            leadRoute: plan.leadRoute,
+            reason: plan.reason,
+          },
+        };
+      }
+
+      logEscalationDecision({
+        jobId: previousLease?.jobId,
+        agentName: agent.name,
+        reason: `compaction-thrash-${plan.reason}`,
+        extra: { fromHost: previousHost },
+      });
+      return null;
+    };
+
     const initial = await runAttempt(sessionId);
     ctx.signal?.throwIfAborted();
     if (
@@ -1140,7 +1402,16 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         `[paperclip] Grok resume session "${sessionId}" is unavailable; retrying with a fresh session.\n`,
       );
       const retry = await runAttempt(null);
+      if (shouldEscalate(retry)) {
+        const escalated = await escalateAfterThrash(retry, { to128k: 0, beyond128k: 0 });
+        if (escalated) return escalated;
+      }
       return await finalizeWithGuardrails(retry, toResult(retry, true, true));
+    }
+
+    if (shouldEscalate(initial)) {
+      const escalated = await escalateAfterThrash(initial, { to128k: 0, beyond128k: 0 });
+      if (escalated) return escalated;
     }
 
     return await finalizeWithGuardrails(initial, toResult(initial, missingManagedSession));
@@ -1174,6 +1445,8 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       async () => { await restoreRemoteWorkspace?.(); },
     );
   } finally {
+    process.off("SIGINT", releaseLeaseOnSignal);
+    process.off("SIGTERM", releaseLeaseOnSignal);
     await releaseLocalSeat();
     // Cleanup runs after settlement on both success and failure.
     if (stagedGrokHomeDir) {

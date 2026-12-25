@@ -1807,4 +1807,364 @@ describe("grok_local execute", () => {
       expect(res.errorCode).toBeUndefined();
     });
   });
+
+  describe("compaction-thrash escalation", () => {
+    let previousStateDir: string | undefined;
+    let inferenceStateDir = "";
+
+    beforeEach(async () => {
+      previousStateDir = process.env.PAPERCLIP_INFERENCE_STATE_DIR;
+      inferenceStateDir = await fs.mkdtemp(path.join(os.tmpdir(), "execute-escalation-"));
+      process.env.PAPERCLIP_INFERENCE_STATE_DIR = inferenceStateDir;
+    });
+
+    afterEach(async () => {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+      if (previousStateDir === undefined) delete process.env.PAPERCLIP_INFERENCE_STATE_DIR;
+      else process.env.PAPERCLIP_INFERENCE_STATE_DIR = previousStateDir;
+      await fs.rm(inferenceStateDir, { recursive: true, force: true }).catch(() => undefined);
+    });
+
+    const localHosts = [
+      {
+        id: "bluepill",
+        endpoint: "http://100.64.0.10:8080",
+        model: "bluepill-model",
+        seats: 1,
+        contextCap: 32768,
+        useConfiguredProfile: true,
+      },
+      {
+        id: "forge",
+        endpoint: "http://100.90.33.121:8095",
+        model: "forge-model",
+        seats: 3,
+        contextCap: 131072,
+        useConfiguredProfile: true,
+      },
+      {
+        id: "caroline",
+        endpoint: "http://100.65.221.107:52415",
+        model: "caroline-model",
+        seats: 3,
+        contextCap: 131072,
+        useConfiguredProfile: true,
+      },
+    ];
+
+    async function writeEscalationFixtures(root: string, mode: "smart" | "local-only" = "smart") {
+      const policyPath = path.join(root, "router-policy.json");
+      const subscriptionsPath = path.join(root, "subscriptions.json");
+      const creditsPath = path.join(root, "credits.json");
+      await fs.writeFile(
+        policyPath,
+        JSON.stringify({
+          providers: [
+            { id: "local", kind: "local" },
+            { id: "sub-primary", kind: "subscription", botSharePercent: 30, safetyBufferPercent: 10 },
+            { id: "sub-runner", kind: "subscription", botSharePercent: 30, safetyBufferPercent: 10 },
+            { id: "credits", kind: "credits" },
+          ],
+          fallbackPrecedence: ["local", "sub-primary", "sub-runner", "credits"],
+          maxReadingAgeMs: 900_000,
+          maxTokPerSecAgeMs: 300_000,
+          minHighPriorityTokPerSec: 1,
+          localTrajectoryFactor: 1,
+          localTurnOverheadTokens: 0,
+          sensitiveLocalBoost: 80,
+          useExtraCredits: true,
+          ignorePace: true,
+          ignoreReserve: true,
+          defaultBotSharePercent: 30,
+          defaultSafetyBufferPercent: 10,
+          defaultExtraCreditsMultiplier: 1,
+          maxTurnBudget: 60,
+          maxRetries: 2,
+          cooldownMs: 60_000,
+          variables: [
+            {
+              id: "workType",
+              field: "workType",
+              weight: 1,
+              discrete: {
+                default: {
+                  local: 220,
+                  subscription: 80,
+                  credits: 40,
+                  byProvider: { "sub-primary": 160, "sub-runner": 120, credits: 90 },
+                },
+              },
+            },
+          ],
+          effortRules: [{ size: "general", effort: "medium" }],
+        }),
+        { mode: 0o600 },
+      );
+      const now = new Date().toISOString();
+      await fs.writeFile(
+        subscriptionsPath,
+        JSON.stringify([
+          { id: "sub-primary", readAt: now, cycleStart: now, remainingPercent: 80 },
+          { id: "sub-runner", readAt: now, cycleStart: now, remainingPercent: 80 },
+        ]),
+        { mode: 0o600 },
+      );
+      await fs.writeFile(
+        creditsPath,
+        JSON.stringify([{ id: "credits", readAt: now, balance: 25 }]),
+        { mode: 0o600 },
+      );
+      return { policyPath, subscriptionsPath, creditsPath, mode };
+    }
+
+    function stubHosts() {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => {
+          if (String(url).endsWith("/v1/models")) {
+            return { ok: true, status: 200, json: async () => ({ data: [] }) };
+          }
+          const nCtx = String(url).includes("100.90.33.121") || String(url).includes("100.65.221.107") ? 131072 : 32768;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => [{ id: 0, n_ctx: nCtx, is_processing: false, predicted_per_second: 40 }],
+          };
+        }),
+      );
+    }
+
+    async function makeEscalationCtx(
+      runId: string,
+      root: string,
+      files: { policyPath: string; subscriptionsPath: string; creditsPath: string; mode: "smart" | "local-only" },
+      extra: Record<string, unknown> = {},
+    ) {
+      const ctx = await makeCtx(runId, root);
+      ctx.config = {
+        cwd: root,
+        command: "grok",
+        model: "configured-model",
+        dynamicRouter: {
+          enabled: true,
+          enforce: true,
+          mode: files.mode,
+          policyPath: files.policyPath,
+          subscriptionsPath: files.subscriptionsPath,
+          creditsPath: files.creditsPath,
+          localHosts,
+          seatLadder: extra.seatLadder ?? ["bluepill/1", "forge/1", "forge/2", "forge/3", "caroline/1"],
+          providerModels: { "sub-primary": "cloud-primary", "sub-runner": "cloud-runner", credits: "cloud-credits" },
+          ...(extra.dynamicRouter as Record<string, unknown> | undefined),
+        },
+        ...extra.config as Record<string, unknown> | undefined,
+      };
+      ctx.context = { issueId: "issue-esc", ...(extra.context as Record<string, unknown> | undefined) };
+      return ctx;
+    }
+
+    function compactChunk(ts: string) {
+      return `${JSON.stringify({ type: "auto_compact_started", percentage: 91, timestamp: ts, sessionId: "sess-thrash" })}\n`;
+    }
+
+    it("does not abort after one compaction", async () => {
+      const root = await makeTempRoot();
+      const files = await writeEscalationFixtures(root);
+      stubHosts();
+      runProcessMock.mockImplementation(async (_runId, _target, _command, _args, options) => {
+        const opts = options as { onLog?: (stream: string, chunk: string) => Promise<void> };
+        await opts.onLog?.("stdout", compactChunk("2026-12-25T03:00:00.000Z"));
+        return makeSuccessfulRunResult({ sessionId: "sess-one" });
+      });
+      const res = await execute(await makeEscalationCtx("run-one-compact", root, files));
+      expect(res.exitCode).toBe(0);
+      expect(runProcessMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not abort when two compactions are more than 15 minutes apart", async () => {
+      const root = await makeTempRoot();
+      const files = await writeEscalationFixtures(root);
+      stubHosts();
+      runProcessMock.mockImplementation(async (_runId, _target, _command, _args, options) => {
+        const opts = options as { onLog?: (stream: string, chunk: string) => Promise<void> };
+        await opts.onLog?.("stdout", compactChunk("2026-12-25T03:00:00.000Z"));
+        await opts.onLog?.("stdout", compactChunk("2026-12-25T03:16:00.000Z"));
+        return makeSuccessfulRunResult({ sessionId: "sess-apart" });
+      });
+      const res = await execute(await makeEscalationCtx("run-apart", root, files));
+      expect(res.exitCode).toBe(0);
+      expect(runProcessMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("aborts, releases the lease, and escalates to Forge 128k, or Caroline if Forge is drained", async () => {
+      const root = await makeTempRoot();
+      const files = await writeEscalationFixtures(root);
+      stubHosts();
+      const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
+      const seenHosts: string[] = [];
+      runProcessMock.mockImplementation(async (_runId, _target, _command, args, options) => {
+        const opts = options as {
+          env?: Record<string, string>;
+          onSpawn?: (pid: number) => Promise<void>;
+          onLog?: (stream: string, chunk: string) => Promise<void>;
+        };
+        seenHosts.push(String(opts.env?.PAPERCLIP_DYNAMIC_ROUTER_HOST ?? ""));
+        await opts.onSpawn?.(51515);
+        if (seenHosts.length === 1) {
+          await opts.onLog?.("stdout", `${JSON.stringify({ type: "tool_call", toolName: "bash", rawInput: { command: "ls" } })}\n`);
+          await opts.onLog?.("stdout", compactChunk("2026-12-25T03:00:00.000Z"));
+          await opts.onLog?.("stdout", compactChunk("2026-12-25T03:05:00.000Z"));
+          return { exitCode: 1, signal: "SIGTERM", timedOut: false, stdout: "", stderr: "terminated" };
+        }
+        expect((args as string[]).includes("--resume")).toBe(true);
+        expect((args as string[])[(args as string[]).indexOf("--resume") + 1]).toBe("sess-thrash");
+        return makeSuccessfulRunResult({ sessionId: "sess-128k" });
+      });
+
+      const res = await execute(await makeEscalationCtx("run-escalate-forge", root, files));
+      expect(res.exitCode).toBe(0);
+      expect(seenHosts[0]).toBe("bluepill");
+      expect(seenHosts[1]).toBe("forge");
+      expect(killSpy).toHaveBeenCalledWith(51515, "SIGTERM");
+      const occupancy = JSON.parse(await fs.readFile(path.join(inferenceStateDir, "occupancy.json"), "utf8")) as {
+        leases: unknown[];
+      };
+      expect(occupancy.leases).toHaveLength(0);
+      const decisions = (await fs.readFile(path.join(inferenceStateDir, "local-seat-decisions.jsonl"), "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { reason: string });
+      expect(decisions.some((row) => row.reason === "compaction-thrash-escalate-128k")).toBe(true);
+
+      const drainDir = path.join(inferenceStateDir, "drain");
+      await fs.mkdir(drainDir, { recursive: true });
+      await fs.writeFile(
+        path.join(drainDir, "hosts.json"),
+        JSON.stringify({ hosts: { forge: { drained: true, resumeAt: null } } }),
+      );
+      seenHosts.length = 0;
+      runProcessMock.mockClear();
+      const caroline = await execute(await makeEscalationCtx("run-escalate-caroline", root, files));
+      expect(caroline.exitCode).toBe(0);
+      expect(seenHosts[1]).toBe("caroline");
+    });
+
+    it("falls back to a fresh session with a compact handoff when --resume fails", async () => {
+      const root = await makeTempRoot();
+      const files = await writeEscalationFixtures(root);
+      stubHosts();
+      const prompts: string[] = [];
+      let calls = 0;
+      runProcessMock.mockImplementation(async (_runId, _target, _command, args, options) => {
+        calls += 1;
+        const opts = options as { onLog?: (stream: string, chunk: string) => Promise<void> };
+        const flagIdx = (args as string[]).indexOf("--prompt-file");
+        const promptText = flagIdx >= 0 ? await fs.readFile(String((args as string[])[flagIdx + 1] ?? ""), "utf8") : "";
+        prompts.push(promptText);
+        if (calls === 1) {
+          await opts.onLog?.("stdout", compactChunk("2026-12-25T03:00:00.000Z"));
+          await opts.onLog?.("stdout", compactChunk("2026-12-25T03:04:00.000Z"));
+          return { exitCode: 1, signal: "SIGTERM", timedOut: false, stdout: "", stderr: "" };
+        }
+        if (calls === 2) {
+          expect((args as string[]).includes("--resume")).toBe(true);
+          return { exitCode: 1, signal: null, timedOut: false, stdout: "", stderr: "cross-endpoint resume failed" };
+        }
+        expect((args as string[]).includes("--resume")).toBe(false);
+        return makeSuccessfulRunResult({ sessionId: "sess-fresh" });
+      });
+      const res = await execute(await makeEscalationCtx("run-resume-fallback", root, files));
+      expect(res.exitCode).toBe(0);
+      expect(calls).toBe(3);
+      expect(prompts[2]).toContain("Compact handoff summary");
+      expect(prompts[2]).toContain("compaction-thrash");
+    });
+
+    it("escalates beyond 128k to the cloud runner-up when the card is not local-only", async () => {
+      const root = await makeTempRoot();
+      const files = await writeEscalationFixtures(root, "smart");
+      stubHosts();
+      const seen: Array<{ provider: string; kind: string; model: string }> = [];
+      runProcessMock.mockImplementation(async (_runId, _target, _command, args, options) => {
+        const opts = options as { env?: Record<string, string>; onLog?: (stream: string, chunk: string) => Promise<void> };
+        seen.push({
+          provider: String(opts.env?.PAPERCLIP_DYNAMIC_ROUTER_PROVIDER ?? ""),
+          kind: String(opts.env?.PAPERCLIP_DYNAMIC_ROUTER_PROVIDER_KIND ?? ""),
+          model: (args as string[])[(args as string[]).indexOf("--model") + 1] ?? "",
+        });
+        if (seen.length === 1) {
+          await opts.onLog?.("stdout", compactChunk("2026-12-25T03:00:00.000Z"));
+          await opts.onLog?.("stdout", compactChunk("2026-12-25T03:02:00.000Z"));
+          return { exitCode: 1, signal: "SIGTERM", timedOut: false, stdout: "", stderr: "" };
+        }
+        return makeSuccessfulRunResult({ sessionId: "sess-cloud" });
+      });
+      const ctx = await makeEscalationCtx("run-cloud-runner", root, files, {
+        seatLadder: ["forge/1", "caroline/1", "bluepill/1"],
+      });
+      const previousOpenRouter = process.env.OPENROUTER_API_KEY;
+      try {
+        process.env.OPENROUTER_API_KEY = "test";
+        const res = await execute(ctx);
+        expect(res.exitCode).toBe(0);
+        expect(seen[0]?.kind).toBe("local");
+        expect(seen[1]?.kind).not.toBe("local");
+        expect(res.provider).not.toBe("local");
+      } finally {
+        if (previousOpenRouter === undefined) delete process.env.OPENROUTER_API_KEY;
+        else process.env.OPENROUTER_API_KEY = previousOpenRouter;
+      }
+    });
+
+    it("refuses cloud escalation for local-only cards and returns a lead decomposition result", async () => {
+      const root = await makeTempRoot();
+      const files = await writeEscalationFixtures(root, "local-only");
+      stubHosts();
+      runProcessMock.mockImplementation(async (_runId, _target, _command, _args, options) => {
+        const opts = options as { onLog?: (stream: string, chunk: string) => Promise<void> };
+        await opts.onLog?.("stdout", compactChunk("2026-12-25T03:00:00.000Z"));
+        await opts.onLog?.("stdout", compactChunk("2026-12-25T03:01:00.000Z"));
+        return { exitCode: 1, signal: "SIGTERM", timedOut: false, stdout: "", stderr: "" };
+      });
+      const ctx = await makeEscalationCtx("run-local-only", root, files, {
+        seatLadder: ["forge/1"],
+        context: { localOnly: true, labels: ["local-only"] },
+      });
+      const res = await execute(ctx);
+      expect(res.exitCode).toBe(1);
+      expect(res.errorCode).toBe("local_only_context_overflow");
+      expect(res.resultJson).toMatchObject({
+        localOnly: true,
+        contextOverflowBeyond128k: true,
+        leadRoute: "isabelle-decomposition",
+      });
+      expect(runProcessMock).toHaveBeenCalledTimes(1);
+      expect(res.provider).toBe("local");
+      const occupancy = JSON.parse(await fs.readFile(path.join(inferenceStateDir, "occupancy.json"), "utf8")) as {
+        leases: unknown[];
+      };
+      expect(occupancy.leases).toHaveLength(0);
+    });
+
+    it("keeps provider attribution stable with and without OPENROUTER_API_KEY", async () => {
+      const root = await makeTempRoot();
+      const files = await writeEscalationFixtures(root);
+      stubHosts();
+      runProcessMock.mockImplementation(async () => makeSuccessfulRunResult());
+      const ctx = await makeEscalationCtx("run-provider-local-esc", root, files);
+      const withoutKey = await execute(ctx);
+      expect(withoutKey.provider).toBe("local");
+
+      const previous = process.env.OPENROUTER_API_KEY;
+      try {
+        process.env.OPENROUTER_API_KEY = "test";
+        const withKey = await execute(await makeEscalationCtx("run-provider-local-esc-key", root, files));
+        expect(withKey.provider).toBe("local");
+      } finally {
+        if (previous === undefined) delete process.env.OPENROUTER_API_KEY;
+        else process.env.OPENROUTER_API_KEY = previous;
+      }
+    });
+  });
 });
