@@ -93,12 +93,16 @@ describe("context escalation planner", () => {
     expect(isLocalOnlyTask({ env: { PAPERCLIP_LOCAL_ONLY: "on" } })).toBe(true);
     expect(isLocalOnlyTask({ routerMode: "Local-Only" })).toBe(true);
     expect(isLocalOnlyTask({ context: { localOnly: false } })).toBe(false);
+    expect(isLocalOnlyTask({ context: { issueId: "issue-1" } })).toBe(false);
   });
 
   it("fails closed on missing, unreadable, or sensitive card classifications", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "class-local-"));
     const storePath = path.join(dir, "cards.json");
     try {
+      expect(classificationRequiresLocal(undefined, "issue-1")).toBe(false);
+      expect(classificationRequiresLocal("", "issue-1")).toBe(false);
+      expect(classificationRequiresLocal(storePath, "")).toBe(true);
       expect(classificationRequiresLocal(storePath, "issue-missing")).toBe(true);
       fs.writeFileSync(
         storePath,

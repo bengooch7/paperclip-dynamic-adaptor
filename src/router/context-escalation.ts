@@ -152,8 +152,9 @@ function labelsIndicateLocalOnly(labels: string[]): boolean {
 }
 
 /**
- * Fail closed when a classification store or issue id is in play:
- * missing, unreadable, malformed, or sensitivity !== "no" requires local-only.
+ * Fail closed only when a classification store is configured:
+ * missing id/entry, unreadable/malformed store, or sensitivity !== "no"
+ * requires local-only. An omitted classificationsPath does not force local-only.
  */
 export function classificationRequiresLocal(
   classificationsPath?: string | null,
@@ -161,8 +162,8 @@ export function classificationRequiresLocal(
 ): boolean {
   const storePath = typeof classificationsPath === "string" ? classificationsPath.trim() : "";
   const id = typeof issueId === "string" ? issueId.trim() : "";
-  if (!storePath && !id) return false;
-  if (!storePath || !id) return true;
+  if (!storePath) return false;
+  if (!id) return true;
   const classification = readCardClassification(storePath, id);
   if (!classification) return true;
   return classification.sensitivity !== "no";

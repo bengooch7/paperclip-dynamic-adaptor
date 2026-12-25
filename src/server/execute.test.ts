@@ -2120,6 +2120,33 @@ describe("grok_local execute", () => {
       expect(prompts[2]).toContain("compaction-thrash");
     });
 
+    it("escalates to the cloud runner-up when classificationsPath is omitted and issueId is present", async () => {
+      const root = await makeTempRoot();
+      const files = await writeEscalationFixtures(root, "smart");
+      stubHosts();
+      const seen: Array<{ kind: string }> = [];
+      runProcessMock.mockImplementation(async (_runId, _target, _command, _args, options) => {
+        const opts = options as { env?: Record<string, string>; onLog?: (stream: string, chunk: string) => Promise<void> };
+        seen.push({ kind: String(opts.env?.PAPERCLIP_DYNAMIC_ROUTER_PROVIDER_KIND ?? "") });
+        if (seen.length === 1) {
+          await opts.onLog?.("stdout", compactChunk("2026-12-25T03:00:00.000Z"));
+          await opts.onLog?.("stdout", compactChunk("2026-12-25T03:02:00.000Z"));
+          return { exitCode: 1, signal: "SIGTERM", timedOut: false, stdout: "", stderr: "" };
+        }
+        return makeSuccessfulRunResult({ sessionId: "sess-cloud-nopath" });
+      });
+      const ctx = await makeEscalationCtx("run-cloud-no-classifications", root, files, {
+        seatLadder: ["forge/1", "caroline/1", "bluepill/1"],
+      });
+      delete (ctx.config.dynamicRouter as Record<string, unknown>).classificationsPath;
+      const res = await execute(ctx);
+      expect(res.exitCode).toBe(0);
+      expect(res.errorCode).not.toBe("local_only_context_overflow");
+      expect(seen).toHaveLength(2);
+      expect(seen[0]?.kind).toBe("local");
+      expect(seen[1]?.kind).not.toBe("local");
+    });
+
     it("escalates beyond 128k to the cloud runner-up when the card is not local-only", async () => {
       const root = await makeTempRoot();
       const files = await writeEscalationFixtures(root, "smart");
