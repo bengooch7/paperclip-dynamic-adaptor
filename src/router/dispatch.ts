@@ -1,6 +1,15 @@
 import { readCardClassification } from "./classification-store.js";
 import { appendDecisionLog } from "./decision-log.js";
+import { readDrainState } from "./drain.js";
 import { route } from "./engine.js";
+import { resolveInferenceStateDir } from "./inference-state.js";
+import {
+  applySeatAvailabilityToHosts,
+  selectLocalSeat,
+  type LocalSeatHostConfig,
+  type SeatSlot,
+} from "./local-seat.js";
+import { readOccupancy, type SeatLease } from "./occupancy.js";
 import { collectSnapshot, readPrivateFile, readRouterPolicy, type LocalHostTarget } from "./probes.js";
 import type { AgentRoutingOverrides, Decision, EffortLevel, RouterMode } from "./types.js";
 
@@ -14,6 +23,8 @@ export interface DynamicRouterAdapterConfig {
   subscriptionsPath?: string;
   creditsPath?: string;
   localHosts?: LocalHostTarget[];
+  /** Optional ranked (host, seat) ladder. Falls back to the default throughput ladder. */
+  seatLadder?: Array<string | SeatSlot>;
   providerModels?: Record<string, string>;
   providerCommands?: Record<string, string>;
   overrides?: AgentRoutingOverrides;
@@ -43,6 +54,8 @@ export type DynamicRouteOutcome =
       effortOverride?: EffortLevel;
       envOverrides?: Record<string, string>;
       secretEnvOverrides?: Record<string, string>;
+      selectedSeat?: number;
+      seatLease?: SeatLease;
       logLine: string;
     }
   | {
@@ -119,9 +132,19 @@ export function parseDynamicRouterConfig(raw: unknown): DynamicRouterAdapterConf
             ...(Number.isFinite(Number(h.timeoutMs)) ? { timeoutMs: Number(h.timeoutMs) } : {}),
             ...(Number.isFinite(Number(h.contextCap)) ? { contextCap: Number(h.contextCap) } : {}),
             ...(Number.isFinite(Number(h.tokPerSec)) ? { tokPerSec: Number(h.tokPerSec) } : {}),
+            ...(Number.isFinite(Number(h.seats)) && Number(h.seats) > 0 ? { seats: Math.floor(Number(h.seats)) } : {}),
+            ...(h.healthy === false ? { healthy: false } : {}),
+            ...(h.healthy === true ? { healthy: true } : {}),
           };
         })
     : [];
+
+  const seatLadder = Array.isArray(obj.seatLadder)
+    ? obj.seatLadder.filter((slot): slot is string | SeatSlot => {
+        if (typeof slot === "string" && slot.trim()) return true;
+        return Boolean(slot && typeof slot === "object" && typeof (slot as SeatSlot).host === "string");
+      })
+    : undefined;
 
   const providerModels = parseStringRecord(obj.providerModels);
   const providerCommands = parseStringRecord(obj.providerCommands);
@@ -144,6 +167,7 @@ export function parseDynamicRouterConfig(raw: unknown): DynamicRouterAdapterConf
       ? { creditsPath: obj.creditsPath.trim() }
       : {}),
     localHosts,
+    ...(seatLadder && seatLadder.length > 0 ? { seatLadder } : {}),
     ...(providerModels ? { providerModels } : {}),
     ...(providerCommands ? { providerCommands } : {}),
     ...(obj.overrides && typeof obj.overrides === "object"
@@ -167,7 +191,7 @@ function formatLogLine(enforce: boolean, decision: Decision): string {
   if (decision.kind === "run") {
     return (
       `[dynamic-router] mode=${modeTag} kind=run provider=${decision.providerId} ` +
-      `host=${decision.selectedHost?.id ?? "none"} model=${decision.selectedModel ?? "default"} ` +
+      `host=${decision.selectedHost?.id ?? "none"} seat=${decision.selectedSeat ?? "none"} model=${decision.selectedModel ?? "default"} ` +
       `effort=${decision.effort} turns=${decision.turnBudget} sens=${decision.profile.sensitivity} ` +
       `size=${decision.profile.size} reason=${decision.reason}`
     );
@@ -186,6 +210,7 @@ export async function resolveDynamicRoute(input: {
   config: Record<string, unknown>;
   context: Record<string, unknown>;
   agentId?: string;
+  agentName?: string;
   now?: Date;
   fetchImpl?: FetchLike;
 }): Promise<DynamicRouteOutcome> {
@@ -222,6 +247,29 @@ export async function resolveDynamicRoute(input: {
     { fetchImpl: input.fetchImpl, now },
   );
 
+  const stateDir = resolveInferenceStateDir();
+  const occupancy = await readOccupancy({ stateDir, now });
+  const drain = readDrainState({ stateDir, now });
+  const hostConfigs: LocalSeatHostConfig[] = (parsed.localHosts ?? []).map((host) => ({
+    id: host.id,
+    seats: host.seats,
+    healthy: host.healthy,
+    contextCap: host.contextCap,
+    model: host.model,
+  }));
+  const requiredTokens = classification?.estTokens;
+  snapshot.localHosts = applySeatAvailabilityToHosts(
+    snapshot.localHosts,
+    hostConfigs,
+    occupancy.leases,
+    drain,
+    now,
+    requiredTokens,
+  );
+  if (occupancy.malformed) {
+    snapshot.localHosts = snapshot.localHosts.map((host) => ({ ...host, openSeats: 0, healthy: false }));
+  }
+
   const retryCount = Number.isFinite(Number(safeContext.routerRetryCount))
     ? Math.max(0, Math.floor(Number(safeContext.routerRetryCount)))
     : 0;
@@ -229,7 +277,7 @@ export async function resolveDynamicRoute(input: {
     ? Math.max(0, Math.floor(Number(safeContext.previousFailures)))
     : 0;
 
-  const decision = route(
+  let decision = route(
     {
       id: jobId,
       mode: parsed.mode,
@@ -242,6 +290,54 @@ export async function resolveDynamicRoute(input: {
     now,
     classification,
   );
+
+  const seatHosts: LocalSeatHostConfig[] = snapshot.localHosts.map((reading) => {
+    const configured = parsed.localHosts?.find((host) => host.id === reading.id);
+    return {
+      id: reading.id,
+      healthy: reading.healthy && configured?.healthy !== false,
+      seats: configured?.seats ?? reading.totalSeats,
+      contextCap: configured?.contextCap ?? reading.contextCap,
+      totalSeats: reading.totalSeats,
+      openSeats: reading.openSeats,
+      model: reading.model,
+    };
+  });
+
+  if (decision.kind === "run" && decision.providerKind === "local") {
+    const seatDecision = await selectLocalSeat({
+      hosts: seatHosts,
+      ladder: parsed.seatLadder,
+      acquire: false,
+      logDecision: !parsed.enforce,
+      jobId,
+      agentId: input.agentId,
+      agentName: input.agentName,
+      issueId: issueId || undefined,
+      model: decision.selectedModel,
+      requiredTokens,
+      now,
+      stateDir,
+    });
+    if (seatDecision.ok && seatDecision.selectedHost) {
+      const rankedHost = snapshot.localHosts.find((host) => host.id === seatDecision.selectedHost);
+      decision = {
+        ...decision,
+        ...(rankedHost ? { selectedHost: rankedHost, selectedModel: rankedHost.model } : {}),
+        selectedSeat: seatDecision.selectedSeat ?? undefined,
+        reason: `${decision.reason};seat=${seatDecision.selectedHost}/${seatDecision.selectedSeat}`,
+      };
+    } else if (parsed.enforce) {
+      decision = {
+        kind: "wait",
+        cooldownMs: Math.max(0, Math.floor(Number(policy.cooldownMs ?? 60_000))),
+        reason: seatDecision.reason === "all-drained" ? "local-hosts-drained" : "no-local-seat",
+        evaluations: decision.evaluations,
+        pace: decision.pace,
+        profile: decision.profile,
+      };
+    }
+  }
 
   const logLine = formatLogLine(parsed.enforce, decision);
 
@@ -299,18 +395,6 @@ export async function resolveDynamicRoute(input: {
         };
       }
 
-      const envOverrides: Record<string, string> = {
-        ...(target.env ?? {}),
-        PAPERCLIP_DYNAMIC_ROUTER_PROVIDER: decision.providerId,
-        PAPERCLIP_DYNAMIC_ROUTER_PROVIDER_KIND: decision.providerKind,
-        PAPERCLIP_DYNAMIC_ROUTER_HOST: target.id,
-        PAPERCLIP_DYNAMIC_ROUTER_ENDPOINT: target.endpoint,
-      };
-      if (target.endpointEnv) {
-        envOverrides[target.endpointEnv] = target.endpoint;
-      }
-
-      let secretEnvOverrides: Record<string, string> | undefined;
       if (target.apiKeyEnv) {
         const secret = target.keyPath ? readPrivateFile(target.keyPath)?.trim() : null;
         if (!target.keyPath || !secret) {
@@ -324,20 +408,74 @@ export async function resolveDynamicRoute(input: {
             logLine,
           };
         }
-        secretEnvOverrides = { [target.apiKeyEnv]: secret };
+      }
+
+      const leased = await selectLocalSeat({
+        hosts: seatHosts,
+        ladder: parsed.seatLadder,
+        acquire: true,
+        jobId,
+        agentId: input.agentId,
+        agentName: input.agentName,
+        issueId: issueId || undefined,
+        model: decision.selectedModel ?? target.model,
+        requiredTokens,
+        now,
+        stateDir,
+      });
+      if (!leased.ok || !leased.lease || !leased.selectedHost || !leased.selectedSeat) {
+        return {
+          active: true,
+          enforce: true,
+          blocked: true,
+          decision: {
+            kind: "wait",
+            cooldownMs: Math.max(0, Math.floor(Number(policy.cooldownMs ?? 60_000))),
+            reason: leased.reason === "all-drained" ? "local-hosts-drained" : "no-local-seat",
+            evaluations: decision.evaluations,
+            pace: decision.pace,
+            profile: decision.profile,
+          },
+          errorCode: "dynamic_router_wait",
+          errorMessage: `dynamic router wait: ${leased.reason}`,
+          logLine,
+        };
+      }
+
+      const envOverrides: Record<string, string> = {
+        ...(target.env ?? {}),
+        PAPERCLIP_DYNAMIC_ROUTER_PROVIDER: decision.providerId,
+        PAPERCLIP_DYNAMIC_ROUTER_PROVIDER_KIND: decision.providerKind,
+        PAPERCLIP_DYNAMIC_ROUTER_HOST: target.id,
+        PAPERCLIP_DYNAMIC_ROUTER_SEAT: String(leased.selectedSeat),
+        PAPERCLIP_DYNAMIC_ROUTER_ENDPOINT: target.endpoint,
+      };
+      if (target.endpointEnv) {
+        envOverrides[target.endpointEnv] = target.endpoint;
+      }
+
+      let secretEnvOverrides: Record<string, string> | undefined;
+      if (target.apiKeyEnv) {
+        const secret = target.keyPath ? readPrivateFile(target.keyPath)?.trim() : null;
+        secretEnvOverrides = { [target.apiKeyEnv]: secret ?? "" };
       }
 
       return {
         active: true,
         enforce: true,
         blocked: false,
-        decision,
+        decision: {
+          ...decision,
+          selectedSeat: leased.selectedSeat,
+        },
         ...(target.command ? { commandOverride: target.command } : {}),
         ...(decision.selectedModel ? { modelOverride: decision.selectedModel } : {}),
         turnBudgetOverride: decision.turnBudget,
         effortOverride: decision.effort,
         envOverrides,
         ...(secretEnvOverrides ? { secretEnvOverrides } : {}),
+        selectedSeat: leased.selectedSeat,
+        seatLease: leased.lease,
         logLine,
       };
     }

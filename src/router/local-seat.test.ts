@@ -1,0 +1,303 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { isHostDrained, readDrainState } from "./drain.js";
+import { DEFAULT_SEAT_LADDER, resolveSeatLadder, selectLocalSeat } from "./local-seat.js";
+import { readOccupancy, releaseSeatLease } from "./occupancy.js";
+import { runSelectLocalSeatCli } from "../cli/select-local-seat.js";
+
+const HOSTS = [
+  { id: "forge", seats: 3, healthy: true, contextCap: 131072 },
+  { id: "bluepill", seats: 1, healthy: true, contextCap: 32768 },
+  { id: "caroline", seats: 4, healthy: true, contextCap: 131072 },
+  { id: "pbody", seats: 2, healthy: true, contextCap: 32768 },
+  { id: "atlas", seats: 2, healthy: true, contextCap: 32768 },
+];
+
+function makeStateDir(): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "local-seat-"));
+}
+
+function writeDrain(stateDir: string, body: unknown): void {
+  const drainDir = path.join(stateDir, "drain");
+  fs.mkdirSync(drainDir, { recursive: true });
+  fs.writeFileSync(path.join(drainDir, "hosts.json"), typeof body === "string" ? body : JSON.stringify(body));
+}
+
+describe("ranked local seat router", () => {
+  let stateDir = "";
+
+  beforeEach(() => {
+    stateDir = makeStateDir();
+  });
+
+  afterEach(() => {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  });
+
+  it("uses the default throughput ladder order", () => {
+    expect(DEFAULT_SEAT_LADDER.map((slot) => `${slot.host}/${slot.seat}`)).toEqual([
+      "forge/1",
+      "bluepill/1",
+      "forge/2",
+      "forge/3",
+      "caroline/1",
+      "pbody/1",
+      "atlas/1",
+      "caroline/2",
+      "pbody/2",
+      "atlas/2",
+      "caroline/3",
+      "caroline/4",
+    ]);
+    expect(resolveSeatLadder(HOSTS).map((slot) => `${slot.host}/${slot.seat}`)).toEqual(
+      DEFAULT_SEAT_LADDER.map((slot) => `${slot.host}/${slot.seat}`),
+    );
+  });
+
+  it("falls back from occupied and unhealthy higher seats", async () => {
+    const first = await selectLocalSeat({
+      hosts: HOSTS,
+      acquire: true,
+      pid: process.pid,
+      jobId: "job-1",
+      agentName: "Ada",
+      stateDir,
+    });
+    expect(first.selectedHost).toBe("forge");
+    expect(first.selectedSeat).toBe(1);
+
+    const second = await selectLocalSeat({
+      hosts: HOSTS,
+      acquire: true,
+      pid: process.pid,
+      jobId: "job-2",
+      stateDir,
+    });
+    expect(`${second.selectedHost}/${second.selectedSeat}`).toBe("bluepill/1");
+
+    const third = await selectLocalSeat({
+      hosts: HOSTS.map((host) => (host.id === "forge" ? { ...host, healthy: false } : host)),
+      acquire: false,
+      stateDir,
+    });
+    expect(`${third.selectedHost}/${third.selectedSeat}`).toBe("caroline/1");
+  });
+
+  it("honors a configured ladder and extra host seats", async () => {
+    const decision = await selectLocalSeat({
+      hosts: [...HOSTS, { id: "node-1", seats: 1, healthy: true }],
+      ladder: ["node-1/1", "forge/1"],
+      acquire: false,
+      stateDir,
+    });
+    expect(`${decision.selectedHost}/${decision.selectedSeat}`).toBe("node-1/1");
+  });
+
+  it("treats drain resumeAt rules correctly", async () => {
+    const now = new Date("2026-12-25T12:00:00.000Z");
+
+    writeDrain(stateDir, { hosts: { forge: { drained: true, resumeAt: null, reason: "maint" } } });
+    expect(isHostDrained("forge", readDrainState({ stateDir, now }), now)).toBe(true);
+    const drained = await selectLocalSeat({ hosts: HOSTS, now, stateDir, acquire: false });
+    expect(`${drained.selectedHost}/${drained.selectedSeat}`).toBe("bluepill/1");
+    expect(drained.skipped.drained).toContain("forge");
+
+    writeDrain(stateDir, { forge: { drained: true, resumeAt: "2026-12-25T13:00:00.000Z" } });
+    const future = await selectLocalSeat({ hosts: HOSTS, now, stateDir, acquire: false });
+    expect(future.selectedHost).toBe("bluepill");
+
+    writeDrain(stateDir, { hosts: { forge: { drained: true, resumeAt: "2026-12-25T11:00:00.000Z" } } });
+    const expired = await selectLocalSeat({ hosts: HOSTS, now, stateDir, acquire: false });
+    expect(`${expired.selectedHost}/${expired.selectedSeat}`).toBe("forge/1");
+
+    fs.rmSync(path.join(stateDir, "drain", "hosts.json"));
+    const missing = readDrainState({ stateDir, now });
+    expect(missing.missing).toBe(true);
+    expect(isHostDrained("forge", missing, now)).toBe(false);
+
+    const warnings: string[] = [];
+    writeDrain(stateDir, "{not-json");
+    const malformed = readDrainState({ stateDir, now, warn: (message) => warnings.push(message) });
+    expect(malformed.malformed).toBe(true);
+    expect(warnings.length).toBeGreaterThan(0);
+    const afterMalformed = await selectLocalSeat({
+      hosts: HOSTS,
+      now,
+      stateDir,
+      acquire: false,
+      warn: (message) => warnings.push(message),
+    });
+    expect(`${afterMalformed.selectedHost}/${afterMalformed.selectedSeat}`).toBe("forge/1");
+  });
+
+  it("prunes stale leases by dead pid and TTL expiry", async () => {
+    const occupancyFile = path.join(stateDir, "occupancy.json");
+    fs.writeFileSync(
+      occupancyFile,
+      JSON.stringify({
+        leases: [
+          {
+            host: "forge",
+            seat: 1,
+            pid: 999_999_999,
+            agentId: "a",
+            agentName: "dead",
+            jobId: "dead-job",
+            model: "m",
+            startedAt: new Date().toISOString(),
+            ttlSeconds: 1800,
+          },
+          {
+            host: "bluepill",
+            seat: 1,
+            pid: process.pid,
+            agentId: "a",
+            agentName: "ttl",
+            jobId: "ttl-job",
+            model: "m",
+            startedAt: "2020-01-01T00:00:00.000Z",
+            ttlSeconds: 1,
+          },
+        ],
+      }),
+    );
+
+    const occupancy = await readOccupancy({ stateDir });
+    expect(occupancy.leases).toHaveLength(0);
+    expect(occupancy.pruned).toHaveLength(2);
+
+    const next = await selectLocalSeat({ hosts: HOSTS, acquire: true, pid: process.pid, stateDir });
+    expect(`${next.selectedHost}/${next.selectedSeat}`).toBe("forge/1");
+  });
+
+  it("does not double-book a seat under concurrent acquisition", async () => {
+    const results = await Promise.all(
+      Array.from({ length: 8 }, (_, idx) =>
+        selectLocalSeat({
+          hosts: [{ id: "forge", seats: 1, healthy: true }],
+          acquire: true,
+          pid: process.pid,
+          jobId: `job-${idx}`,
+          stateDir,
+        }),
+      ),
+    );
+    const winners = results.filter((row) => row.ok);
+    expect(winners).toHaveLength(1);
+    expect(winners[0]?.selectedSeat).toBe(1);
+
+    const occupancy = await readOccupancy({ stateDir });
+    expect(occupancy.leases).toHaveLength(1);
+  });
+
+  it("serializes concurrent process acquisitions with the occupancy lock", async () => {
+    if (!fs.existsSync(path.resolve("dist/router/local-seat.js"))) {
+      throw new Error("dist/router/local-seat.js is required for the concurrent process test; run npm run build");
+    }
+
+    const childScript = `
+      import { selectLocalSeat } from ${JSON.stringify(path.resolve("dist/router/local-seat.js"))};
+      const decision = await selectLocalSeat({
+        hosts: [{ id: "forge", seats: 1, healthy: true }],
+        acquire: true,
+        pid: process.pid,
+        jobId: "child-" + process.pid,
+        stateDir: process.argv[2],
+      });
+      process.stdout.write(JSON.stringify({ ok: decision.ok, host: decision.selectedHost, seat: decision.selectedSeat, pid: process.pid }) + "\\n");
+      setInterval(() => {}, 1000);
+    `;
+    const scriptPath = path.join(stateDir, "child-acquire.mjs");
+    fs.writeFileSync(scriptPath, childScript);
+
+    const children = Array.from({ length: 6 }, () => {
+      const child = spawn(process.execPath, [scriptPath, stateDir], { stdio: ["ignore", "pipe", "pipe"] });
+      const result = new Promise<string>((resolve, reject) => {
+        let out = "";
+        let err = "";
+        child.stdout.on("data", (chunk) => {
+          out += String(chunk);
+          if (out.includes("\n")) resolve(out);
+        });
+        child.stderr.on("data", (chunk) => {
+          err += String(chunk);
+        });
+        child.on("exit", (code) => {
+          if (!out) reject(new Error(err || `child exited ${code}`));
+        });
+      });
+      return { child, result };
+    });
+
+    try {
+      const parsed = (await Promise.all(children.map((row) => row.result))).map(
+        (row) => JSON.parse(row) as { ok: boolean },
+      );
+      expect(parsed.filter((row) => row.ok)).toHaveLength(1);
+      const occupancy = await readOccupancy({ stateDir });
+      expect(occupancy.leases).toHaveLength(1);
+    } finally {
+      for (const row of children) {
+        row.child.kill("SIGKILL");
+      }
+    }
+  });
+
+  it("releases a lease cleanly", async () => {
+    const acquired = await selectLocalSeat({
+      hosts: HOSTS,
+      acquire: true,
+      pid: process.pid,
+      jobId: "release-me",
+      stateDir,
+    });
+    expect(acquired.lease).toBeTruthy();
+    const released = await releaseSeatLease({
+      host: acquired.selectedHost!,
+      seat: acquired.selectedSeat!,
+      pid: process.pid,
+      jobId: "release-me",
+      stateDir,
+    });
+    expect(released).toBe(true);
+    const occupancy = await readOccupancy({ stateDir });
+    expect(occupancy.leases).toHaveLength(0);
+  });
+
+  it("appends a JSONL decision log and serves CLI JSON", async () => {
+    const peek = await selectLocalSeat({
+      hosts: HOSTS,
+      acquire: false,
+      jobId: "log-job",
+      agentName: "Wirt",
+      model: "local-model",
+      stateDir,
+    });
+    expect(peek.ok).toBe(true);
+    const logPath = path.join(stateDir, "local-seat-decisions.jsonl");
+    const lines = fs.readFileSync(logPath, "utf8").trim().split("\n");
+    expect(lines).toHaveLength(1);
+    const entry = JSON.parse(lines[0]!) as Record<string, unknown>;
+    expect(entry.jobId).toBe("log-job");
+    expect(entry.selectedHost).toBe("forge");
+    expect(entry.selectedSeat).toBe(1);
+    expect(entry.reason).toBe("ranked-ladder");
+
+    let stdout = "";
+    const code = await runSelectLocalSeatCli(
+      ["--peek", "--state-dir", stateDir, "--hosts", JSON.stringify(HOSTS), "--job-id", "cli-job"],
+      {
+        stdout: { write: (chunk) => { stdout += chunk; } },
+        stderr: { write: () => undefined },
+      },
+    );
+    expect(code).toBe(0);
+    const cli = JSON.parse(stdout) as { ok: boolean; selectedHost: string; selectedSeat: number };
+    expect(cli.ok).toBe(true);
+    expect(cli.selectedHost).toBe("forge");
+    expect(cli.selectedSeat).toBe(1);
+  });
+});

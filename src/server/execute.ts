@@ -66,6 +66,8 @@ import {
 } from "../guardrails/index.js";
 import type { CompactionTripInfo, IssueProgressSnapshot, StuckTripInfo } from "../guardrails/index.js";
 import { resolveDynamicRoute } from "../router/dispatch.js";
+import { releaseSeatLease, type SeatLease } from "../router/occupancy.js";
+import { resolveExecutionBiller, resolveExecutionProvider } from "./execution-provider.js";
 import { copyBackGrokAuth } from "./grok-auth-copyback.js";
 import { grokHomeHasSession, grokHomeHasUsableAuth, resolveManagedGrokHomeDir, stageGrokHomeForSync } from "./grok-home.js";
 import { isGrokUnknownSessionError, parseGrokJsonl } from "./parse.js";
@@ -306,6 +308,9 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
   const guardrailsConfig = parseGuardrailsConfig(config.guardrails);
   let dynamicRouteEnvOverrides: Record<string, string> | undefined;
   let dynamicRouteSecretEnvOverrides: Record<string, string> | undefined;
+  let localSeatLease: SeatLease | null = null;
+  let routedProviderKind: string | null = null;
+  let routedProviderId: string | null = null;
 
   if (config.dynamicRouter) {
     const isEnforce = Boolean(
@@ -318,6 +323,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         config,
         context,
         agentId: agent.id,
+        agentName: agent.name,
       });
       if (routeOutcome.active) {
         await onLog("stdout", `${routeOutcome.logLine}\n`);
@@ -340,6 +346,11 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
               },
             };
           }
+          if (routeOutcome.decision.kind === "run") {
+            routedProviderKind = routeOutcome.decision.providerKind;
+            routedProviderId = routeOutcome.decision.providerId;
+          }
+          if (routeOutcome.seatLease) localSeatLease = routeOutcome.seatLease;
           if (routeOutcome.commandOverride) command = routeOutcome.commandOverride;
           if (routeOutcome.modelOverride) model = routeOutcome.modelOverride;
           if (routeOutcome.turnBudgetOverride && (maxTurns <= 0 || routeOutcome.turnBudgetOverride < maxTurns)) {
@@ -367,6 +378,39 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
     }
   }
 
+  let stagedAssets: StagedGrokAssets = {
+    stagedSkillsCount: 0,
+    stagedInstructionsPath: null,
+    rulesFilePath: null,
+    cleanup: async () => undefined,
+  };
+  let restoreRemoteWorkspace: (() => Promise<void>) | null = null;
+  // Declared here (not inside the try) so the outer `finally` can remove it on
+  // every exit path (teardown and setup failure alike), mirroring the Codex
+  // adapter's `stagedCodexHomeDir` handling.
+  let stagedGrokHomeDir: string | null = null;
+
+  const releaseLocalSeat = async () => {
+    if (!localSeatLease) return;
+    const lease = localSeatLease;
+    localSeatLease = null;
+    await releaseSeatLease({
+      host: lease.host,
+      seat: lease.seat,
+      pid: lease.pid,
+      jobId: lease.jobId,
+    }).catch(() => undefined);
+  };
+  const onLeaseSignal = () => {
+    void releaseLocalSeat();
+  };
+  if (localSeatLease) {
+    process.once("exit", onLeaseSignal);
+    process.once("SIGINT", onLeaseSignal);
+    process.once("SIGTERM", onLeaseSignal);
+  }
+
+  try {
   const workspaceContext = parseObject(context.paperclipWorkspace);
   const workspaceCwd = asString(workspaceContext.cwd, "");
   const workspaceSource = asString(workspaceContext.source, "");
@@ -389,18 +433,13 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
   const grokSkillEntries = await readPaperclipRuntimeSkillEntries(config, __moduleDir);
   const desiredGrokSkillNames = resolveLegacyPaperclipDesiredSkillNames(config, grokSkillEntries);
   const instructionsFilePath = asString(config.instructionsFilePath, "").trim();
-  const stagedAssets = await stageGrokProjectAssets({
+  stagedAssets = await stageGrokProjectAssets({
     cwd,
     instructionsFilePath,
     skillEntries: grokSkillEntries,
     desiredSkillNames: desiredGrokSkillNames,
     onLog,
   });
-  let restoreRemoteWorkspace: (() => Promise<void>) | null = null;
-  // Declared here (not inside the try) so the outer `finally` can remove it on
-  // every exit path (teardown and setup failure alike), mirroring the Codex
-  // adapter's `stagedCodexHomeDir` handling.
-  let stagedGrokHomeDir: string | null = null;
 
   const executeTurn = async (): Promise<AdapterExecutionResult> => {
     const envConfig = parseObject(config.env);
@@ -596,6 +635,12 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       resolvedCommand,
     });
     const billingType = resolveBillingType(effectiveEnv);
+    const executionProvider = resolveExecutionProvider({
+      providerKind: routedProviderKind,
+      providerId: routedProviderId,
+      env: effectiveEnv,
+      model,
+    });
 
     const runtimeSessionParams = parseObject(runtime.sessionParams);
     const runtimeSessionId = asString(runtimeSessionParams.sessionId, runtime.sessionId ?? "");
@@ -914,13 +959,14 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         sessionId: resolvedSessionId,
         sessionParams: resolvedSessionParams,
         sessionDisplayId: resolvedSessionId,
-        provider: "xai",
-        biller: billingType === "api" ? "xai" : "grok",
+        provider: executionProvider,
+        biller: resolveExecutionBiller(executionProvider, billingType),
         model,
         billingType,
         // Subscription billing (OAuth/SuperGrok) has no marginal dollar cost per run,
-        // so we only surface costUsd for metered API-key billing.
-        costUsd: billingType === "api" ? attempt.parsed.costUsd : null,
+        // so we only surface costUsd for metered API-key billing. Local runs have
+        // no xAI dollar cost even when an API key is present in the environment.
+        costUsd: executionProvider === "local" ? null : billingType === "api" ? attempt.parsed.costUsd : null,
         resultJson: {
           stopReason: attempt.parsed.stopReason,
           finalResponseRecorded: attempt.parsed.stopReason === "EndTurn" && Boolean(attempt.parsed.summary?.trim()),
@@ -1109,7 +1155,6 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
     return await finalizeWithGuardrails(initial, toResult(initial, missingManagedSession));
   };
 
-  try {
     return await withWorkspaceRestore(
       async () => {
         let result: AdapterExecutionResult;
@@ -1138,6 +1183,10 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       async () => { await restoreRemoteWorkspace?.(); },
     );
   } finally {
+    process.removeListener("exit", onLeaseSignal);
+    process.removeListener("SIGINT", onLeaseSignal);
+    process.removeListener("SIGTERM", onLeaseSignal);
+    await releaseLocalSeat();
     // Cleanup runs after settlement on both success and failure.
     if (stagedGrokHomeDir) {
       await fs.rm(stagedGrokHomeDir, { recursive: true, force: true }).catch(async (error) => {

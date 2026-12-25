@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { resolveDynamicRoute } from "./dispatch.js";
 
 const NOW = new Date("2026-12-22T20:00:00.000Z");
@@ -80,6 +80,21 @@ function writeFixtureFiles(dir: string) {
 }
 
 describe("resolveDynamicRoute", () => {
+  let previousStateDir: string | undefined;
+  let stateDir = "";
+
+  beforeEach(() => {
+    previousStateDir = process.env.PAPERCLIP_INFERENCE_STATE_DIR;
+    stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "dispatch-inference-"));
+    process.env.PAPERCLIP_INFERENCE_STATE_DIR = stateDir;
+  });
+
+  afterEach(() => {
+    if (previousStateDir === undefined) delete process.env.PAPERCLIP_INFERENCE_STATE_DIR;
+    else process.env.PAPERCLIP_INFERENCE_STATE_DIR = previousStateDir;
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  });
+
   it("returns inactive when disabled or policy is unreadable", async () => {
     expect((await resolveDynamicRoute({ config: {}, context: {} })).active).toBe(false);
     expect(
@@ -333,6 +348,16 @@ describe("resolveDynamicRoute", () => {
         expect(ok.commandOverride).toBeUndefined();
         expect(ok.modelOverride).toBe("profile-local-1");
         expect(ok.envOverrides?.PAPERCLIP_DYNAMIC_ROUTER_HOST).toBe("node-1");
+        if (ok.seatLease) {
+          const { releaseSeatLease } = await import("./occupancy.js");
+          await releaseSeatLease({
+            host: ok.seatLease.host,
+            seat: ok.seatLease.seat,
+            pid: ok.seatLease.pid,
+            jobId: ok.seatLease.jobId,
+            stateDir,
+          });
+        }
       }
 
       const missingKey = await resolveDynamicRoute({

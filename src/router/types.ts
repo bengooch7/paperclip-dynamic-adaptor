@@ -218,6 +218,7 @@ export type Decision =
       providerId: string;
       providerKind: ProviderKind;
       selectedHost?: LocalHostReading;
+      selectedSeat?: number;
       selectedModel?: string;
       effort: EffortLevel;
       turnBudget: number;
