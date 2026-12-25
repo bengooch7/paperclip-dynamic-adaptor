@@ -46,6 +46,7 @@ export const DEFAULT_SEAT_LADDER: readonly SeatSlot[] = [
   { host: "atlas", seat: 2 },
   { host: "caroline", seat: 3 },
   { host: "caroline", seat: 4 },
+  { host: "black-mesa", seat: 1 },
 ];
 
 export const DEFAULT_HOST_SEAT_COUNTS: Readonly<Record<string, number>> = {
@@ -54,6 +55,7 @@ export const DEFAULT_HOST_SEAT_COUNTS: Readonly<Record<string, number>> = {
   caroline: 4,
   pbody: 2,
   atlas: 2,
+  "black-mesa": 1,
 };
 
 export interface SeatSkipSummary {
@@ -172,11 +174,15 @@ export function resolveSeatLadder(
   return defaultLadderForHosts(configuredHosts);
 }
 
+export const BLACK_MESA_CONTEXT_CAP = 32768;
+export const BLACK_MESA_ENDPOINT = "100.65.50.25:8095";
+
 export function defaultHostsFromLadder(): LocalSeatHostConfig[] {
   return Object.entries(DEFAULT_HOST_SEAT_COUNTS).map(([id, seats]) => ({
     id,
     seats,
     healthy: true,
+    ...(id === "black-mesa" ? { contextCap: BLACK_MESA_CONTEXT_CAP } : {}),
   }));
 }
 
