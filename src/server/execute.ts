@@ -68,6 +68,16 @@ import {
 import type { CompactionTripInfo, IssueProgressSnapshot, StuckTripInfo } from "../guardrails/index.js";
 import { parseDynamicRouterConfig, resolveDynamicRoute } from "../router/dispatch.js";
 import {
+  deriveModelFamily,
+  emitCompactionEscalationTrace,
+  emitRunOutcomeTrace,
+  emitSeatLeaseTrace,
+  mapTraceEndpoint,
+  mapTraceProvider,
+  resolveHostTier,
+  type FlowTraceRunStatus,
+} from "../router/flow-trace.js";
+import {
   abortChildProcess,
   createCompactionEscalationMonitor,
   resolveCompactionEscalationConfig,
@@ -238,10 +248,87 @@ function resolveBillingType(env: Record<string, string>): "api" | "subscription"
   return hasNonEmptyEnvValue(env, "XAI_API_KEY") ? "api" : "subscription";
 }
 
+interface CapturedRunOutcome {
+  decisionId: string;
+  runId: string;
+  jobId?: string;
+  issueId?: string;
+  agentId?: string;
+  provider?: string;
+  endpoint?: string;
+  model?: string;
+  durationMs: number;
+  result: AdapterExecutionResult | null;
+}
+
+const capturedRunOutcomes = new Map<string, CapturedRunOutcome>();
+
+function isCancellationFailure(error: unknown, signal?: AbortSignal | null): boolean {
+  if (signal?.aborted) return true;
+  if (!error || typeof error !== "object") return false;
+  const name = "name" in error ? String((error as { name?: unknown }).name ?? "") : "";
+  return name === "AbortError";
+}
+
+function emitSettledFlowRunOutcome(
+  ctx: AdapterExecutionContext,
+  settled: AdapterExecutionResult | null | undefined,
+  thrown?: unknown,
+): void {
+  const captured = capturedRunOutcomes.get(ctx.runId);
+  capturedRunOutcomes.delete(ctx.runId);
+  if (!captured) return;
+  try {
+    const cancelled = settled?.errorCode === "cancelled" || isCancellationFailure(thrown, ctx.signal);
+    const result: AdapterExecutionResult = cancelled
+      ? {
+          exitCode: settled?.exitCode ?? captured.result?.exitCode ?? null,
+          signal: settled?.signal ?? captured.result?.signal ?? null,
+          timedOut: false,
+          ...(captured.result ?? {}),
+          ...(settled ?? {}),
+          errorCode: "cancelled",
+        }
+      : (settled ?? captured.result ?? {
+          exitCode: 1,
+          signal: null,
+          timedOut: false,
+          errorCode: "execute_error",
+        });
+    const model = captured.model
+      || (typeof result.model === "string" && result.model.trim())
+      || undefined;
+    emitRunOutcomeTrace({
+      decisionId: captured.decisionId,
+      runId: captured.runId,
+      jobId: captured.jobId,
+      issueId: captured.issueId,
+      agentId: captured.agentId,
+      status: mapRunTraceStatus(result),
+      provider: captured.provider ?? (typeof result.provider === "string" ? result.provider : undefined),
+      endpoint: captured.endpoint,
+      model,
+      modelFamily: deriveModelFamily(model),
+      exitCode: typeof result.exitCode === "number" && Number.isFinite(result.exitCode) ? result.exitCode : null,
+      errorCode: shortTraceCode(result.errorCode) ?? (cancelled ? "cancelled" : thrown ? "execute_error" : undefined),
+      durationMs: captured.durationMs,
+    });
+  } catch {
+    // Trace emission must never affect execution.
+  }
+}
+
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const target = ctx.executionTarget;
   if (!ctx.signal || !ctx.stopRemoteStartup || target?.kind !== "remote" || target.transport !== "sandbox" || !target.runner) {
-    return executeTurn(ctx);
+    try {
+      const result = await executeTurn(ctx);
+      emitSettledFlowRunOutcome(ctx, result);
+      return result;
+    } catch (error) {
+      emitSettledFlowRunOutcome(ctx, null, error);
+      throw error;
+    }
   }
 
   // Direct remote commands have no host child process to kill. Register before
@@ -282,9 +369,35 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     failure = error;
     failed = true;
   }
-  if (cancellation.stopAcknowledged()) return cancelled(result);
-  if (failed) throw failure;
+  if (cancellation.stopAcknowledged()) {
+    const cancelledResult = cancelled(result);
+    emitSettledFlowRunOutcome(ctx, cancelledResult);
+    return cancelledResult;
+  }
+  if (failed) {
+    emitSettledFlowRunOutcome(ctx, result ?? null, failure);
+    throw failure;
+  }
+  emitSettledFlowRunOutcome(ctx, result!);
   return result!;
+}
+
+function mapRunTraceStatus(result: {
+  exitCode: number | null;
+  timedOut?: boolean;
+  signal?: string | null;
+  errorCode?: string | null;
+}): FlowTraceRunStatus {
+  if (result.timedOut) return "timeout";
+  if (result.errorCode === "cancelled") return "cancelled";
+  if ((result.exitCode ?? 0) === 0 && !result.errorCode) return "success";
+  return "failure";
+}
+
+function shortTraceCode(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/.test(trimmed) ? trimmed : undefined;
 }
 
 function sanitizeRouterErrorMessage(err: unknown): string {
@@ -331,7 +444,49 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
   let routedProviderKind: string | null = null;
   let routedProviderId: string | null = null;
   let routedEvaluations: ProviderEvaluation[] = [];
+  let flowDecisionId: string | null = null;
+  let flowJobId: string | undefined;
+  let flowIssueId: string | undefined;
+  let flowEndpoint: string | undefined;
+  let lastResolvedModel: string | null = null;
+  let lastFlowResult: AdapterExecutionResult | null = null;
+  const flowStartedAt = Date.now();
   const parsedDynamicRouter = parseDynamicRouterConfig(config.dynamicRouter);
+  const flowIssueFromContext =
+    (typeof context.issueId === "string" && context.issueId.trim()) ||
+    (typeof context.taskId === "string" && context.taskId.trim()) ||
+    "";
+  if (flowIssueFromContext) {
+    flowIssueId = flowIssueFromContext;
+    flowJobId = flowIssueFromContext;
+  } else if (agent.id) {
+    flowJobId = agent.id;
+  }
+
+  const captureFlowRunOutcome = (result: AdapterExecutionResult | null, resolvedModel?: string | null) => {
+    if (!flowDecisionId) return;
+    try {
+      const provider = mapTraceProvider(routedProviderId, routedProviderKind)
+        ?? (typeof result?.provider === "string" ? result.provider : undefined);
+      const resolved = (typeof resolvedModel === "string" && resolvedModel.trim())
+        || (typeof result?.model === "string" && result.model.trim())
+        || model;
+      capturedRunOutcomes.set(runId, {
+        decisionId: flowDecisionId,
+        runId,
+        jobId: flowJobId,
+        issueId: flowIssueId,
+        agentId: agent.id,
+        provider,
+        endpoint: flowEndpoint ?? mapTraceEndpoint({ provider, hostId: localSeatLease?.host, providerId: routedProviderId }),
+        model: resolved,
+        durationMs: Math.max(0, Date.now() - flowStartedAt),
+        result,
+      });
+    } catch {
+      // Trace capture must never affect execution.
+    }
+  };
 
   if (config.dynamicRouter) {
     const isEnforce = Boolean(
@@ -345,12 +500,24 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         context,
         agentId: agent.id,
         agentName: agent.name,
+        runId,
       });
       if (routeOutcome.active) {
+        flowDecisionId = routeOutcome.decisionId;
         await onLog("stdout", `${routeOutcome.logLine}\n`);
+        if (routeOutcome.decision.kind === "run") {
+          routedProviderKind = routeOutcome.decision.providerKind;
+          routedProviderId = routeOutcome.decision.providerId;
+          routedEvaluations = routeOutcome.decision.evaluations;
+          flowEndpoint = mapTraceEndpoint({
+            provider: mapTraceProvider(routeOutcome.decision.providerId, routeOutcome.decision.providerKind),
+            hostId: routeOutcome.decision.selectedHost?.id,
+            providerId: routeOutcome.decision.providerId,
+          });
+        }
         if (routeOutcome.enforce) {
           if (routeOutcome.blocked) {
-            return {
+            const blockedResult: AdapterExecutionResult = {
               exitCode: 1,
               signal: null,
               timedOut: false,
@@ -366,13 +533,13 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
                 },
               },
             };
+            captureFlowRunOutcome(blockedResult);
+            return blockedResult;
           }
-          if (routeOutcome.decision.kind === "run") {
-            routedProviderKind = routeOutcome.decision.providerKind;
-            routedProviderId = routeOutcome.decision.providerId;
-            routedEvaluations = routeOutcome.decision.evaluations;
+          if (routeOutcome.seatLease) {
+            localSeatLease = routeOutcome.seatLease;
+            flowEndpoint = routeOutcome.seatLease.host;
           }
-          if (routeOutcome.seatLease) localSeatLease = routeOutcome.seatLease;
           if (routeOutcome.commandOverride) command = routeOutcome.commandOverride;
           if (routeOutcome.modelOverride) model = routeOutcome.modelOverride;
           if (routeOutcome.turnBudgetOverride && (maxTurns <= 0 || routeOutcome.turnBudgetOverride < maxTurns)) {
@@ -389,13 +556,15 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       const errMsg = sanitizeRouterErrorMessage(err);
       await onLog("stderr", `[dynamic-router] mode=${isEnforce ? "enforce" : "shadow"} error=${errMsg}\n`);
       if (isEnforce) {
-        return {
+        const errorResult: AdapterExecutionResult = {
           exitCode: 1,
           signal: null,
           timedOut: false,
           errorCode: "dynamic_router_error",
           errorMessage: `dynamic router error: ${errMsg}`,
         };
+        captureFlowRunOutcome(errorResult);
+        return errorResult;
       }
     }
   }
@@ -434,6 +603,20 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       pid: lease.pid,
       jobId: lease.jobId,
     }).catch(() => undefined);
+    if (flowDecisionId) {
+      emitSeatLeaseTrace({
+        decisionId: flowDecisionId,
+        runId,
+        jobId: lease.jobId || flowJobId,
+        issueId: lease.issueId || flowIssueId,
+        agentId: lease.agentId || agent.id,
+        action: "release",
+        host: lease.host,
+        seatId: `${lease.host}/${lease.seat}`,
+        tier: resolveHostTier(lease.host),
+        reason: "run-complete",
+      });
+    }
   };
   const releaseLocalSeatSync = () => {
     if (!localSeatLease) return;
@@ -448,6 +631,20 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       });
     } catch {
       // Best-effort during signal teardown.
+    }
+    if (flowDecisionId) {
+      emitSeatLeaseTrace({
+        decisionId: flowDecisionId,
+        runId,
+        jobId: lease.jobId || flowJobId,
+        issueId: lease.issueId || flowIssueId,
+        agentId: lease.agentId || agent.id,
+        action: "release",
+        host: lease.host,
+        seatId: `${lease.host}/${lease.seat}`,
+        tier: resolveHostTier(lease.host),
+        reason: "signal-teardown",
+      });
     }
   };
   const signalGuard = createLeaseSignalGuard({
@@ -980,6 +1177,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       }
 
       const parsed = parseGrokJsonl(proc.stdout);
+      if (parsed.model) lastResolvedModel = parsed.model;
       const escalationState = escalationMonitor?.getState();
       return {
         proc,
@@ -989,6 +1187,8 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
           tripped: Boolean(escalationState?.tripped),
           sessionId: escalationState?.sessionId ?? parsed.sessionId,
           handoffSummary: escalationMonitor?.buildHandoffSummary() ?? "",
+          compactionCount: escalationState?.compactionCount ?? 0,
+          windowMs: escalationConfig.windowMs,
         },
       };
       } finally {
@@ -1289,7 +1489,38 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         localSeatLease = null;
         signalGuard.detach();
         await releaseHeldSeatLease(previousLease, resolveInferenceStateDir());
+        if (flowDecisionId) {
+          emitSeatLeaseTrace({
+            decisionId: flowDecisionId,
+            runId,
+            jobId: previousLease.jobId || flowJobId,
+            issueId: previousLease.issueId || flowIssueId,
+            agentId: previousLease.agentId || agent.id,
+            action: "release",
+            host: previousLease.host,
+            seatId: `${previousLease.host}/${previousLease.seat}`,
+            tier: resolveHostTier(previousLease.host),
+            reason: "compaction-escalation",
+          });
+        }
       }
+      const emitEscalation = (toHost: string | null, reason: string) => {
+        if (!flowDecisionId) return;
+        emitCompactionEscalationTrace({
+          decisionId: flowDecisionId,
+          runId,
+          jobId: previousLease?.jobId || flowJobId,
+          issueId: previousLease?.issueId || flowIssueId,
+          agentId: agent.id,
+          compactionCount: attempt.escalation.compactionCount,
+          windowMs: attempt.escalation.windowMs,
+          fromHost: previousHost ?? undefined,
+          fromTier: previousHost ? resolveHostTier(previousHost) : undefined,
+          toHost: toHost ?? undefined,
+          toTier: toHost ? resolveHostTier(toHost) : undefined,
+          reason,
+        });
+      };
       const localOnly = isLocalOnlyTask({
         config,
         context,
@@ -1333,6 +1564,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         });
         if (!bound.ok || !bound.envOverrides) {
           await releaseHeldSeatLease(plan.lease, resolveInferenceStateDir());
+          emitEscalation(plan.host, "compaction-thrash-128k-misconfigured");
           logEscalationDecision({
             jobId: previousLease?.jobId,
             agentName: agent.name,
@@ -1343,6 +1575,22 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         }
         localSeatLease = plan.lease;
         signalGuard.attach();
+        flowEndpoint = plan.host;
+        if (flowDecisionId) {
+          emitSeatLeaseTrace({
+            decisionId: flowDecisionId,
+            runId,
+            jobId: plan.lease.jobId || flowJobId,
+            issueId: plan.lease.issueId || flowIssueId,
+            agentId: plan.lease.agentId || agent.id,
+            action: "acquire",
+            host: plan.host,
+            seatId: `${plan.host}/${plan.seat}`,
+            tier: resolveHostTier(plan.host),
+            reason: "compaction-thrash-escalate-128k",
+          });
+        }
+        emitEscalation(plan.host, "compaction-thrash-escalate-128k");
         depth.to128k += 1;
         if (bound.command) command = bound.command;
         if (bound.model) model = bound.model;
@@ -1373,6 +1621,11 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         depth.beyond128k += 1;
         routedProviderKind = plan.providerKind;
         routedProviderId = plan.providerId;
+        flowEndpoint = mapTraceEndpoint({
+          provider: mapTraceProvider(plan.providerId, plan.providerKind),
+          providerId: plan.providerId,
+        });
+        emitEscalation(plan.providerId, "compaction-thrash-escalate-cloud");
         command = plan.command ?? asString(config.command, "grok");
         model = plan.model ?? asString(config.model, DEFAULT_GROK_LOCAL_MODEL).trim();
         delete env.PAPERCLIP_DYNAMIC_ROUTER_HOST;
@@ -1403,6 +1656,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       }
 
       if (plan.kind === "local-only-overflow") {
+        emitEscalation(null, "compaction-thrash-local-only-overflow");
         logEscalationDecision({
           jobId: previousLease?.jobId,
           agentName: agent.name,
@@ -1430,6 +1684,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         };
       }
 
+      emitEscalation(null, `compaction-thrash-${plan.reason}`.replace(/[^A-Za-z0-9._:-]/g, "-").slice(0, 64));
       logEscalationDecision({
         jobId: previousLease?.jobId,
         agentName: agent.name,
@@ -1482,19 +1737,33 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
             await onLog("stderr", `[paperclip] ${collectionFailureMessage}\n`).catch(() => undefined);
           }
         }
-        if (!collectionFailed) return result;
+        if (!collectionFailed) {
+          lastFlowResult = result;
+          return result;
+        }
         const providerFailed = result.timedOut || result.signal || result.errorCode
           || (result.exitCode !== null && result.exitCode !== 0);
-        return {
+        const failedResult = {
           ...result,
           ...(!providerFailed ? { errorCode: "instruction_collection_failed" } : {}),
           errorMessage: [result.errorMessage, collectionFailureMessage].filter(Boolean).join(" "),
           resultJson: { ...result.resultJson, instructionCollectionFailure: "collection_failed" },
         };
+        lastFlowResult = failedResult;
+        return failedResult;
       },
       async () => { await restoreRemoteWorkspace?.(); },
     );
   } finally {
+    if (lastFlowResult) captureFlowRunOutcome(lastFlowResult, lastResolvedModel);
+    else if (flowDecisionId) {
+      captureFlowRunOutcome({
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        errorCode: "execute_error",
+      });
+    }
     ctx.signal?.removeEventListener("abort", onAbortSignal);
     signalGuard.detach();
     await releaseLocalSeat();

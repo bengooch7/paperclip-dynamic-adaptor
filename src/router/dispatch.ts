@@ -2,10 +2,23 @@ import { readCardClassification } from "./classification-store.js";
 import { appendDecisionLog } from "./decision-log.js";
 import { readDrainState } from "./drain.js";
 import { route } from "./engine.js";
+import {
+  buildProviderEvalSteps,
+  createFlowDecisionId,
+  emitRouteDecisionTrace,
+  emitSeatLeaseTrace,
+  mapRouteTraceOutcome,
+  mapTraceEndpoint,
+  mapTraceMode,
+  mapTraceProvider,
+  resolveHostTier,
+  type FlowTraceStep,
+} from "./flow-trace.js";
 import { resolveInferenceStateDir } from "./inference-state.js";
 import {
   applySeatAvailabilityToHosts,
   selectLocalSeat,
+  type LocalSeatEvalStep,
   type LocalSeatHostConfig,
   type SeatSlot,
 } from "./local-seat.js";
@@ -51,6 +64,7 @@ export type DynamicRouteOutcome =
       enforce: false;
       decision: Decision;
       logLine: string;
+      decisionId: string;
     }
   | {
       active: true;
@@ -66,6 +80,7 @@ export type DynamicRouteOutcome =
       selectedSeat?: number;
       seatLease?: SeatLease;
       logLine: string;
+      decisionId: string;
     }
   | {
       active: true;
@@ -75,6 +90,7 @@ export type DynamicRouteOutcome =
       errorCode: DynamicRouterErrorCode;
       errorMessage: string;
       logLine: string;
+      decisionId: string;
     };
 
 type FetchLike = (
@@ -220,11 +236,76 @@ function formatLogLine(enforce: boolean, decision: Decision): string {
  * Evaluate the opt-in dynamic router for one adapter execution turn.
  * Returns { active: false } when disabled or policy cannot be read.
  */
+function seatIdOf(host: string | null | undefined, seat: number | null | undefined): string | undefined {
+  if (!host || !Number.isInteger(seat) || Number(seat) < 1) return undefined;
+  return `${host}/${seat}`;
+}
+
+function emitExpiredLeaseTraces(pruned: SeatLease[]): void {
+  for (const lease of pruned) {
+    emitSeatLeaseTrace({
+      jobId: lease.jobId || undefined,
+      issueId: lease.issueId,
+      agentId: lease.agentId || undefined,
+      action: "expired",
+      host: lease.host,
+      seatId: seatIdOf(lease.host, lease.seat),
+      tier: resolveHostTier(lease.host),
+      reason: "ttl-or-dead-pid",
+    });
+  }
+}
+
+function emitResolvedRouteTrace(input: {
+  decisionId: string;
+  runId?: string;
+  jobId: string;
+  issueId: string;
+  agentId?: string;
+  agentName?: string;
+  enforce: boolean;
+  decision: Decision;
+  blocked?: boolean;
+  requiredContextTokens?: number;
+  steps: FlowTraceStep[];
+  now: Date;
+}): void {
+  const decision = input.decision;
+  const provider = decision.kind === "run"
+    ? mapTraceProvider(decision.providerId, decision.providerKind)
+    : undefined;
+  const hostId = decision.kind === "run" ? decision.selectedHost?.id : undefined;
+  const selectedEval = decision.kind === "run"
+    ? decision.evaluations.find((row) => row.id === decision.providerId)
+    : undefined;
+  emitRouteDecisionTrace({
+    ts: input.now.toISOString(),
+    decisionId: input.decisionId,
+    runId: input.runId,
+    jobId: input.jobId,
+    issueId: input.issueId || undefined,
+    agentId: input.agentId,
+    agentName: input.agentName,
+    mode: mapTraceMode(input.enforce),
+    outcome: mapRouteTraceOutcome(decision, input.blocked === true),
+    provider,
+    endpoint: mapTraceEndpoint({ provider, hostId, providerId: decision.kind === "run" ? decision.providerId : undefined }),
+    tier: hostId ? resolveHostTier(hostId, decision.kind === "run" ? decision.selectedHost?.contextCap : undefined) : undefined,
+    model: decision.kind === "run" ? decision.selectedModel : undefined,
+    reason: decision.reason.split(";")[0] || decision.reason,
+    priority: decision.profile.priority,
+    requiredContextTokens: input.requiredContextTokens ?? decision.profile.effectiveEstTokens,
+    selectedScore: selectedEval?.finalScore,
+    steps: input.steps,
+  });
+}
+
 export async function resolveDynamicRoute(input: {
   config: Record<string, unknown>;
   context: Record<string, unknown>;
   agentId?: string;
   agentName?: string;
+  runId?: string;
   now?: Date;
   fetchImpl?: FetchLike;
 }): Promise<DynamicRouteOutcome> {
@@ -246,6 +327,9 @@ export async function resolveDynamicRoute(input: {
   const now = input.now instanceof Date ? input.now : new Date();
   const issueId = extractIssueId(safeContext);
   const jobId = issueId || input.agentId || "unknown-job";
+  const decisionId = createFlowDecisionId();
+  const runId = typeof input.runId === "string" && input.runId.trim() ? input.runId.trim() : undefined;
+  const flowSteps: FlowTraceStep[] = [];
 
   const classification =
     parsed.classificationsPath && issueId
@@ -263,6 +347,7 @@ export async function resolveDynamicRoute(input: {
 
   const stateDir = resolveInferenceStateDir();
   const occupancy = await readOccupancy({ stateDir, now });
+  emitExpiredLeaseTraces(occupancy.pruned);
   const drain = readDrainState({ stateDir, now });
   const hostConfigs: LocalSeatHostConfig[] = (parsed.localHosts ?? []).map((host) => ({
     id: host.id,
@@ -318,6 +403,7 @@ export async function resolveDynamicRoute(input: {
     };
   });
 
+  let peekSeatSteps: LocalSeatEvalStep[] = [];
   if (decision.kind === "run" && decision.providerKind === "local") {
     const seatDecision = await selectLocalSeat({
       hosts: seatHosts,
@@ -333,6 +419,7 @@ export async function resolveDynamicRoute(input: {
       now,
       stateDir,
     });
+    peekSeatSteps = seatDecision.steps ?? [];
     if (seatDecision.ok && seatDecision.selectedHost) {
       const rankedHost = snapshot.localHosts.find((host) => host.id === seatDecision.selectedHost);
       decision = {
@@ -354,6 +441,11 @@ export async function resolveDynamicRoute(input: {
   }
 
   const logLine = formatLogLine(parsed.enforce, decision);
+  flowSteps.push(
+    { gate: "mode", target: parsed.mode, result: "pass", reason: parsed.mode },
+    ...buildProviderEvalSteps(decision.evaluations, snapshot.localHosts),
+    ...peekSeatSteps,
+  );
 
   if (parsed.decisionLogPath) {
     appendDecisionLog(parsed.decisionLogPath, {
@@ -384,7 +476,20 @@ export async function resolveDynamicRoute(input: {
   }
 
   if (!parsed.enforce) {
-    return { active: true, enforce: false, decision, logLine };
+    emitResolvedRouteTrace({
+      decisionId,
+      runId,
+      jobId,
+      issueId,
+      agentId: input.agentId,
+      agentName: input.agentName,
+      enforce: false,
+      decision,
+      requiredContextTokens: requiredTokens,
+      steps: flowSteps,
+      now,
+    });
+    return { active: true, enforce: false, decision, logLine, decisionId };
   }
 
   if (decision.kind === "run") {
@@ -403,27 +508,63 @@ export async function resolveDynamicRoute(input: {
         stateDir,
       });
       if (!leased.ok || !leased.lease || !leased.selectedHost || !leased.selectedSeat) {
+        const waitDecision: Decision = {
+          kind: "wait",
+          cooldownMs: Math.max(0, Math.floor(Number(policy.cooldownMs ?? 60_000))),
+          reason: leased.reason === "all-drained" ? "local-hosts-drained" : "no-local-seat",
+          evaluations: decision.evaluations,
+          pace: decision.pace,
+          profile: decision.profile,
+        };
+        emitSeatLeaseTrace({
+          decisionId,
+          runId,
+          jobId,
+          issueId: issueId || undefined,
+          agentId: input.agentId,
+          action: "denied",
+          reason: leased.reason === "all-drained" ? "all-drained" : "no-seat",
+        });
+        emitResolvedRouteTrace({
+          decisionId,
+          runId,
+          jobId,
+          issueId,
+          agentId: input.agentId,
+          agentName: input.agentName,
+          enforce: true,
+          decision: waitDecision,
+          blocked: true,
+          requiredContextTokens: requiredTokens,
+          steps: [...flowSteps, ...(leased.steps ?? [])],
+          now,
+        });
         return {
           active: true,
           enforce: true,
           blocked: true,
-          decision: {
-            kind: "wait",
-            cooldownMs: Math.max(0, Math.floor(Number(policy.cooldownMs ?? 60_000))),
-            reason: leased.reason === "all-drained" ? "local-hosts-drained" : "no-local-seat",
-            evaluations: decision.evaluations,
-            pace: decision.pace,
-            profile: decision.profile,
-          },
+          decision: waitDecision,
           errorCode: "dynamic_router_wait",
           errorMessage: `dynamic router wait: ${leased.reason}`,
           logLine,
+          decisionId,
         };
       }
 
       const lease = leased.lease;
       const target = parsed.localHosts?.find((h) => h.id === lease.host);
       const rankedHost = snapshot.localHosts.find((host) => host.id === lease.host);
+      const leaseTrace = {
+        decisionId,
+        runId,
+        jobId,
+        issueId: issueId || undefined,
+        agentId: input.agentId,
+        host: lease.host,
+        seatId: seatIdOf(lease.host, lease.seat),
+        tier: resolveHostTier(lease.host, rankedHost?.contextCap ?? target?.contextCap),
+      };
+      emitSeatLeaseTrace({ ...leaseTrace, action: "acquire", reason: "ranked-ladder" });
       const releaseLease = async () => {
         await releaseSeatLease({
           host: lease.host,
@@ -432,6 +573,7 @@ export async function resolveDynamicRoute(input: {
           jobId: lease.jobId,
           stateDir,
         });
+        emitSeatLeaseTrace({ ...leaseTrace, action: "release", reason: "dispatch-unwind" });
       };
       const hasLocalBinding = Boolean(
         target &&
@@ -441,6 +583,20 @@ export async function resolveDynamicRoute(input: {
       );
       if (!target || !hasLocalBinding) {
         await releaseLease();
+        emitResolvedRouteTrace({
+          decisionId,
+          runId,
+          jobId,
+          issueId,
+          agentId: input.agentId,
+          agentName: input.agentName,
+          enforce: true,
+          decision,
+          blocked: true,
+          requiredContextTokens: requiredTokens,
+          steps: [...flowSteps, ...(leased.steps ?? [])],
+          now,
+        });
         return {
           active: true,
           enforce: true,
@@ -449,6 +605,7 @@ export async function resolveDynamicRoute(input: {
           errorCode: "dynamic_router_misconfigured",
           errorMessage: `dynamic router misconfigured: local host "${lease.host}" selected in enforce mode without command, useConfiguredProfile, or endpointEnv="${DEFAULT_GROK_ENDPOINT_ENV}"`,
           logLine,
+          decisionId,
         };
       }
 
@@ -457,6 +614,20 @@ export async function resolveDynamicRoute(input: {
         const secret = target.keyPath ? readPrivateFile(target.keyPath)?.trim() : null;
         if (!target.keyPath || !secret) {
           await releaseLease();
+          emitResolvedRouteTrace({
+            decisionId,
+            runId,
+            jobId,
+            issueId,
+            agentId: input.agentId,
+            agentName: input.agentName,
+            enforce: true,
+            decision,
+            blocked: true,
+            requiredContextTokens: requiredTokens,
+            steps: [...flowSteps, ...(leased.steps ?? [])],
+            now,
+          });
           return {
             active: true,
             enforce: true,
@@ -465,6 +636,7 @@ export async function resolveDynamicRoute(input: {
             errorCode: "dynamic_router_misconfigured",
             errorMessage: `dynamic router misconfigured: local host "${target.id}" specifies apiKeyEnv "${target.apiKeyEnv}" but keyPath is missing or unreadable`,
             logLine,
+            decisionId,
           };
         }
         secretEnvOverrides = { [target.apiKeyEnv]: secret };
@@ -483,16 +655,30 @@ export async function resolveDynamicRoute(input: {
       }
 
       const selectedModel = rankedHost?.model ?? target.model;
+      const leasedDecision = {
+        ...decision,
+        ...(rankedHost ? { selectedHost: rankedHost } : {}),
+        selectedSeat: lease.seat,
+        selectedModel,
+      };
+      emitResolvedRouteTrace({
+        decisionId,
+        runId,
+        jobId,
+        issueId,
+        agentId: input.agentId,
+        agentName: input.agentName,
+        enforce: true,
+        decision: leasedDecision,
+        requiredContextTokens: requiredTokens,
+        steps: [...flowSteps, ...(leased.steps ?? [])],
+        now,
+      });
       return {
         active: true,
         enforce: true,
         blocked: false,
-        decision: {
-          ...decision,
-          ...(rankedHost ? { selectedHost: rankedHost } : {}),
-          selectedSeat: lease.seat,
-          selectedModel,
-        },
+        decision: leasedDecision,
         ...(target.command ? { commandOverride: target.command } : {}),
         modelOverride: selectedModel,
         turnBudgetOverride: decision.turnBudget,
@@ -502,6 +688,7 @@ export async function resolveDynamicRoute(input: {
         selectedSeat: lease.seat,
         seatLease: lease,
         logLine,
+        decisionId,
       };
     }
 
@@ -515,6 +702,19 @@ export async function resolveDynamicRoute(input: {
       PAPERCLIP_DYNAMIC_ROUTER_PROVIDER_KIND: decision.providerKind,
     };
 
+    emitResolvedRouteTrace({
+      decisionId,
+      runId,
+      jobId,
+      issueId,
+      agentId: input.agentId,
+      agentName: input.agentName,
+      enforce: true,
+      decision,
+      requiredContextTokens: requiredTokens,
+      steps: flowSteps,
+      now,
+    });
     return {
       active: true,
       enforce: true,
@@ -526,9 +726,24 @@ export async function resolveDynamicRoute(input: {
       effortOverride: decision.effort,
       envOverrides,
       logLine,
+      decisionId,
     };
   }
 
+  emitResolvedRouteTrace({
+    decisionId,
+    runId,
+    jobId,
+    issueId,
+    agentId: input.agentId,
+    agentName: input.agentName,
+    enforce: true,
+    decision,
+    blocked: true,
+    requiredContextTokens: requiredTokens,
+    steps: flowSteps,
+    now,
+  });
   return {
     active: true,
     enforce: true,
@@ -537,5 +752,6 @@ export async function resolveDynamicRoute(input: {
     errorCode: decision.kind === "wait" ? "dynamic_router_wait" : "dynamic_router_hold",
     errorMessage: `dynamic router ${decision.kind}: ${decision.reason}`,
     logLine,
+    decisionId,
   };
 }

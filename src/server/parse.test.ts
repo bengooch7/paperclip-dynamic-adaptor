@@ -18,6 +18,7 @@ describe("parseGrokJsonl", () => {
       errorMessage: null,
       stopReason: "EndTurn",
       requestId: "req-1",
+      model: null,
       inputTokens: 0,
       outputTokens: 0,
       cachedInputTokens: 0,
@@ -42,6 +43,18 @@ describe("parseGrokJsonl", () => {
     expect(parsed.outputTokens).toBe(960);
     expect(parsed.cachedInputTokens).toBe(25216);
     expect(parsed.costUsd).toBe(0.0564448);
+  });
+
+  it("captures the resolved model from the end event", () => {
+    const parsed = parseGrokJsonl([
+      JSON.stringify({
+        type: "end",
+        stopReason: "EndTurn",
+        sessionId: "sess-1",
+        model: "anthropic/claude-sonnet-4.5",
+      }),
+    ].join("\n"));
+    expect(parsed.model).toBe("anthropic/claude-sonnet-4.5");
   });
 
   it("reads structured error payloads", () => {
