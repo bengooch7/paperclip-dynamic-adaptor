@@ -63,6 +63,9 @@ export interface RouteDecisionTraceEvent {
   model?: string;
   reason: string;
   priority?: string;
+  workType?: string;
+  size?: string;
+  sensitivity?: string;
   requiredContextTokens?: number;
   selectedScore?: number;
   steps?: FlowTraceStep[];
@@ -369,6 +372,12 @@ export function sanitizeFlowTraceEvent(raw: unknown): FlowTraceEvent | null {
     if (model) out.model = model;
     const priority = sanitizeCode(obj.priority);
     if (priority) out.priority = priority;
+    const workType = sanitizeCode(obj.workType);
+    if (workType) out.workType = workType;
+    const size = sanitizeCode(obj.size);
+    if (size) out.size = size;
+    const sensitivity = sanitizeCode(obj.sensitivity);
+    if (sensitivity) out.sensitivity = sensitivity;
     const requiredContextTokens = sanitizeFinite(obj.requiredContextTokens);
     if (requiredContextTokens !== undefined) out.requiredContextTokens = requiredContextTokens;
     const selectedScore = sanitizeFinite(obj.selectedScore);
