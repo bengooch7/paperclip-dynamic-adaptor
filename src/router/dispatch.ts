@@ -241,15 +241,9 @@ function seatIdOf(host: string | null | undefined, seat: number | null | undefin
   return `${host}/${seat}`;
 }
 
-function emitExpiredLeaseTraces(input: {
-  decisionId: string;
-  runId?: string;
-  pruned: SeatLease[];
-}): void {
-  for (const lease of input.pruned) {
+function emitExpiredLeaseTraces(pruned: SeatLease[]): void {
+  for (const lease of pruned) {
     emitSeatLeaseTrace({
-      decisionId: input.decisionId,
-      runId: input.runId,
       jobId: lease.jobId || undefined,
       issueId: lease.issueId,
       agentId: lease.agentId || undefined,
@@ -353,7 +347,7 @@ export async function resolveDynamicRoute(input: {
 
   const stateDir = resolveInferenceStateDir();
   const occupancy = await readOccupancy({ stateDir, now });
-  emitExpiredLeaseTraces({ decisionId, runId, pruned: occupancy.pruned });
+  emitExpiredLeaseTraces(occupancy.pruned);
   const drain = readDrainState({ stateDir, now });
   const hostConfigs: LocalSeatHostConfig[] = (parsed.localHosts ?? []).map((host) => ({
     id: host.id,

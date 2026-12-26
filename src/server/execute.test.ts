@@ -1697,6 +1697,173 @@ describe("grok_local execute", () => {
         else process.env.PAPERCLIP_ROUTER_FLOW_TRACE_PATH = previousTrace;
       }
     });
+
+    async function readRunOutcomes(tracePath: string) {
+      await flushFlowTraceWrites();
+      try {
+        const disk = await fs.readFile(tracePath, "utf8");
+        return disk
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as Record<string, unknown>)
+          .filter((row) => row.event === "run_outcome");
+      } catch {
+        return [];
+      }
+    }
+
+    it("emits exactly one successful run_outcome after a normal routed run", async () => {
+      const root = await makeTempRoot();
+      const files = await writeRouterFixtures(root);
+      stubHealthyLocalHost();
+      const tracePath = path.join(root, "router-flow-trace.jsonl");
+      const previousTrace = process.env.PAPERCLIP_ROUTER_FLOW_TRACE_PATH;
+      process.env.PAPERCLIP_ROUTER_FLOW_TRACE_PATH = tracePath;
+      runProcessMock.mockImplementation(async () => makeSuccessfulRunResult());
+      try {
+        const ctx = await makeCtx("run-flow-success", root);
+        ctx.config = {
+          cwd: root,
+          dynamicRouter: {
+            enabled: true,
+            enforce: true,
+            mode: "smart",
+            policyPath: files.policyPath,
+            classificationsPath: files.classificationsPath,
+            localHosts: [
+              {
+                id: "node-1",
+                endpoint: "http://127.0.0.1:8080/v1",
+                model: "local-node-1",
+                useConfiguredProfile: true,
+              },
+            ],
+          },
+        };
+        ctx.context = { issueId: "issue-1" };
+        const result = await execute(ctx);
+        expect(result.exitCode).toBe(0);
+        const outcomes = await readRunOutcomes(tracePath);
+        expect(outcomes).toHaveLength(1);
+        expect(outcomes[0]).toMatchObject({
+          event: "run_outcome",
+          runId: "run-flow-success",
+          status: "success",
+        });
+      } finally {
+        if (previousTrace === undefined) delete process.env.PAPERCLIP_ROUTER_FLOW_TRACE_PATH;
+        else process.env.PAPERCLIP_ROUTER_FLOW_TRACE_PATH = previousTrace;
+      }
+    });
+
+    it("emits exactly one failure run_outcome when execute throws a non-cancellation error", async () => {
+      const root = await makeTempRoot();
+      const files = await writeRouterFixtures(root);
+      stubHealthyLocalHost();
+      const tracePath = path.join(root, "router-flow-trace.jsonl");
+      const previousTrace = process.env.PAPERCLIP_ROUTER_FLOW_TRACE_PATH;
+      process.env.PAPERCLIP_ROUTER_FLOW_TRACE_PATH = tracePath;
+      runProcessMock.mockImplementation(async () => {
+        throw new Error("spawn failed");
+      });
+      try {
+        const ctx = await makeCtx("run-flow-throw", root);
+        ctx.config = {
+          cwd: root,
+          dynamicRouter: {
+            enabled: true,
+            enforce: true,
+            mode: "smart",
+            policyPath: files.policyPath,
+            classificationsPath: files.classificationsPath,
+            localHosts: [
+              {
+                id: "node-1",
+                endpoint: "http://127.0.0.1:8080/v1",
+                model: "local-node-1",
+                useConfiguredProfile: true,
+              },
+            ],
+          },
+        };
+        ctx.context = { issueId: "issue-1" };
+        await expect(execute(ctx)).rejects.toThrow(/spawn failed/);
+        const outcomes = await readRunOutcomes(tracePath);
+        expect(outcomes).toHaveLength(1);
+        expect(outcomes[0]).toMatchObject({
+          event: "run_outcome",
+          runId: "run-flow-throw",
+          status: "failure",
+          errorCode: "execute_error",
+        });
+      } finally {
+        if (previousTrace === undefined) delete process.env.PAPERCLIP_ROUTER_FLOW_TRACE_PATH;
+        else process.env.PAPERCLIP_ROUTER_FLOW_TRACE_PATH = previousTrace;
+      }
+    });
+
+    it("emits exactly one cancelled run_outcome after acknowledged remote sandbox cancellation", async () => {
+      const root = await makeTempRoot();
+      const files = await writeRouterFixtures(root);
+      stubHealthyLocalHost();
+      const tracePath = path.join(root, "router-flow-trace.jsonl");
+      const previousTrace = process.env.PAPERCLIP_ROUTER_FLOW_TRACE_PATH;
+      process.env.PAPERCLIP_ROUTER_FLOW_TRACE_PATH = tracePath;
+      const ctx = await makeCtx("run-flow-cancel", root);
+      const controller = new AbortController();
+      const remoteExecute = vi.fn(() => new Promise<ReturnType<typeof makeSuccessfulRunResult>>(() => {}));
+      ctx.signal = controller.signal;
+      ctx.stopRemoteStartup = vi.fn(async () => {});
+      ctx.onCancellationReady = vi.fn(async () => {});
+      ctx.executionTarget = {
+        kind: "remote",
+        transport: "sandbox",
+        providerKey: "daytona",
+        remoteCwd: "/remote/workspace",
+        runner: { execute: remoteExecute },
+      };
+      ctx.config = {
+        cwd: root,
+        dynamicRouter: {
+          enabled: true,
+          enforce: false,
+          mode: "smart",
+          policyPath: files.policyPath,
+          classificationsPath: files.classificationsPath,
+          localHosts: [
+            {
+              id: "node-1",
+              endpoint: "http://127.0.0.1:8080/v1",
+              model: "local-node-1",
+              useConfiguredProfile: true,
+            },
+          ],
+        },
+      };
+      ctx.context = { issueId: "issue-1" };
+      remoteState.isRemote = true;
+      runProcessMock.mockImplementation(async (_runId, target) => target.runner.execute({ command: "grok" }));
+      try {
+        const execution = execute(ctx);
+        await vi.waitFor(() => expect(remoteExecute).toHaveBeenCalledOnce());
+        controller.abort(new Error("Interrupted to send queued messages"));
+        const result = await execution;
+        expect(result.errorCode).toBe("cancelled");
+        const outcomes = await readRunOutcomes(tracePath);
+        expect(outcomes).toHaveLength(1);
+        expect(outcomes[0]).toMatchObject({
+          event: "run_outcome",
+          runId: "run-flow-cancel",
+          status: "cancelled",
+          errorCode: "cancelled",
+        });
+      } finally {
+        remoteState.isRemote = false;
+        if (previousTrace === undefined) delete process.env.PAPERCLIP_ROUTER_FLOW_TRACE_PATH;
+        else process.env.PAPERCLIP_ROUTER_FLOW_TRACE_PATH = previousTrace;
+      }
+    });
   });
 
   describe("guardrails integration", () => {

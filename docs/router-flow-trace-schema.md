@@ -26,7 +26,7 @@ Every event includes:
 | `schemaVersion` | `1` | Always `1` for this contract |
 | `ts` | ISO-8601 UTC string | Example `2026-12-26T01:23:00.000Z` |
 | `event` | enum | `route_decision` \| `seat_lease` \| `run_outcome` \| `compaction_escalation` |
-| `decisionId` | string | UUID generated per routing decision; join key |
+| `decisionId` | string | UUID generated per routing decision; join key. Required on `route_decision`, `run_outcome`, and `compaction_escalation`. Optional on `seat_lease` so occupancy prune can emit a foreign expired lease without attaching the current call's `decisionId` |
 | `runId` | string, optional | Paperclip run id |
 | `jobId` | string, optional | Usually the issue id |
 | `issueId` | string, optional | Card/issue id |
@@ -78,11 +78,11 @@ GULP can render the 5-column heat map from `gate`, `target`, `result`, `reason`,
 | `tier` | string, optional | `128k` or `standard` |
 | `reason` | short code, optional | `ranked-ladder`, `no-seat`, `ttl-or-dead-pid`, `run-complete`, … |
 
-Expired rows are emitted when occupancy pruning drops a stale lease during routing.
+Expired rows are emitted when occupancy pruning drops a stale lease during routing. Those prune rows keep the expired lease's own `jobId` / `issueId` / `agentId` and omit the current routing call's `decisionId` and `runId`.
 
 ## `run_outcome`
 
-Emitted after a routed execution settles, including enforce-mode wait/hold blocks.
+Emitted once after a routed execution settles, including enforce-mode wait/hold blocks. Remote sandbox runs emit only after `cancellation.stopAcknowledged()` settles, so an acknowledged abort logs `status: "cancelled"` and `errorCode: "cancelled"`.
 
 | Field | Type | Notes |
 | --- | --- | --- |
@@ -111,4 +111,4 @@ Emitted when compaction-thrash escalation hooks run.
 
 ## Correlation
 
-Join `route_decision`, `seat_lease`, `run_outcome`, and `compaction_escalation` on `decisionId`. Use `runId` to attach Paperclip run records. `router-decisions.jsonl` is unchanged and remains a separate log.
+Join `route_decision`, `seat_lease`, `run_outcome`, and `compaction_escalation` on `decisionId`. Use `runId` to attach Paperclip run records. Foreign `seat_lease` `expired` rows omit `decisionId`/`runId` and should be joined by the expired lease's `jobId`/`issueId` instead. `router-decisions.jsonl` is unchanged and remains a separate log.

@@ -248,10 +248,87 @@ function resolveBillingType(env: Record<string, string>): "api" | "subscription"
   return hasNonEmptyEnvValue(env, "XAI_API_KEY") ? "api" : "subscription";
 }
 
+interface CapturedRunOutcome {
+  decisionId: string;
+  runId: string;
+  jobId?: string;
+  issueId?: string;
+  agentId?: string;
+  provider?: string;
+  endpoint?: string;
+  model?: string;
+  durationMs: number;
+  result: AdapterExecutionResult | null;
+}
+
+const capturedRunOutcomes = new Map<string, CapturedRunOutcome>();
+
+function isCancellationFailure(error: unknown, signal?: AbortSignal | null): boolean {
+  if (signal?.aborted) return true;
+  if (!error || typeof error !== "object") return false;
+  const name = "name" in error ? String((error as { name?: unknown }).name ?? "") : "";
+  return name === "AbortError";
+}
+
+function emitSettledFlowRunOutcome(
+  ctx: AdapterExecutionContext,
+  settled: AdapterExecutionResult | null | undefined,
+  thrown?: unknown,
+): void {
+  const captured = capturedRunOutcomes.get(ctx.runId);
+  capturedRunOutcomes.delete(ctx.runId);
+  if (!captured) return;
+  try {
+    const cancelled = settled?.errorCode === "cancelled" || isCancellationFailure(thrown, ctx.signal);
+    const result: AdapterExecutionResult = cancelled
+      ? {
+          exitCode: settled?.exitCode ?? captured.result?.exitCode ?? null,
+          signal: settled?.signal ?? captured.result?.signal ?? null,
+          timedOut: false,
+          ...(captured.result ?? {}),
+          ...(settled ?? {}),
+          errorCode: "cancelled",
+        }
+      : (settled ?? captured.result ?? {
+          exitCode: 1,
+          signal: null,
+          timedOut: false,
+          errorCode: "execute_error",
+        });
+    const model = captured.model
+      || (typeof result.model === "string" && result.model.trim())
+      || undefined;
+    emitRunOutcomeTrace({
+      decisionId: captured.decisionId,
+      runId: captured.runId,
+      jobId: captured.jobId,
+      issueId: captured.issueId,
+      agentId: captured.agentId,
+      status: mapRunTraceStatus(result),
+      provider: captured.provider ?? (typeof result.provider === "string" ? result.provider : undefined),
+      endpoint: captured.endpoint,
+      model,
+      modelFamily: deriveModelFamily(model),
+      exitCode: typeof result.exitCode === "number" && Number.isFinite(result.exitCode) ? result.exitCode : null,
+      errorCode: shortTraceCode(result.errorCode) ?? (cancelled ? "cancelled" : thrown ? "execute_error" : undefined),
+      durationMs: captured.durationMs,
+    });
+  } catch {
+    // Trace emission must never affect execution.
+  }
+}
+
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const target = ctx.executionTarget;
   if (!ctx.signal || !ctx.stopRemoteStartup || target?.kind !== "remote" || target.transport !== "sandbox" || !target.runner) {
-    return executeTurn(ctx);
+    try {
+      const result = await executeTurn(ctx);
+      emitSettledFlowRunOutcome(ctx, result);
+      return result;
+    } catch (error) {
+      emitSettledFlowRunOutcome(ctx, null, error);
+      throw error;
+    }
   }
 
   // Direct remote commands have no host child process to kill. Register before
@@ -292,8 +369,16 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     failure = error;
     failed = true;
   }
-  if (cancellation.stopAcknowledged()) return cancelled(result);
-  if (failed) throw failure;
+  if (cancellation.stopAcknowledged()) {
+    const cancelledResult = cancelled(result);
+    emitSettledFlowRunOutcome(ctx, cancelledResult);
+    return cancelledResult;
+  }
+  if (failed) {
+    emitSettledFlowRunOutcome(ctx, result ?? null, failure);
+    throw failure;
+  }
+  emitSettledFlowRunOutcome(ctx, result!);
   return result!;
 }
 
@@ -378,31 +463,28 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
     flowJobId = agent.id;
   }
 
-  const emitFlowRunOutcome = (result: AdapterExecutionResult, resolvedModel?: string | null) => {
+  const captureFlowRunOutcome = (result: AdapterExecutionResult | null, resolvedModel?: string | null) => {
     if (!flowDecisionId) return;
     try {
       const provider = mapTraceProvider(routedProviderId, routedProviderKind)
-        ?? (typeof result.provider === "string" ? result.provider : undefined);
+        ?? (typeof result?.provider === "string" ? result.provider : undefined);
       const resolved = (typeof resolvedModel === "string" && resolvedModel.trim())
-        || (typeof result.model === "string" && result.model.trim())
+        || (typeof result?.model === "string" && result.model.trim())
         || model;
-      emitRunOutcomeTrace({
+      capturedRunOutcomes.set(runId, {
         decisionId: flowDecisionId,
         runId,
         jobId: flowJobId,
         issueId: flowIssueId,
         agentId: agent.id,
-        status: mapRunTraceStatus(result),
         provider,
         endpoint: flowEndpoint ?? mapTraceEndpoint({ provider, hostId: localSeatLease?.host, providerId: routedProviderId }),
         model: resolved,
-        modelFamily: deriveModelFamily(resolved),
-        exitCode: typeof result.exitCode === "number" && Number.isFinite(result.exitCode) ? result.exitCode : null,
-        errorCode: shortTraceCode(result.errorCode),
         durationMs: Math.max(0, Date.now() - flowStartedAt),
+        result,
       });
     } catch {
-      // Trace emission must never affect execution.
+      // Trace capture must never affect execution.
     }
   };
 
@@ -451,7 +533,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
                 },
               },
             };
-            emitFlowRunOutcome(blockedResult);
+            captureFlowRunOutcome(blockedResult);
             return blockedResult;
           }
           if (routeOutcome.seatLease) {
@@ -481,7 +563,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
           errorCode: "dynamic_router_error",
           errorMessage: `dynamic router error: ${errMsg}`,
         };
-        emitFlowRunOutcome(errorResult);
+        captureFlowRunOutcome(errorResult);
         return errorResult;
       }
     }
@@ -1673,9 +1755,9 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       async () => { await restoreRemoteWorkspace?.(); },
     );
   } finally {
-    if (lastFlowResult) emitFlowRunOutcome(lastFlowResult, lastResolvedModel);
+    if (lastFlowResult) captureFlowRunOutcome(lastFlowResult, lastResolvedModel);
     else if (flowDecisionId) {
-      emitFlowRunOutcome({
+      captureFlowRunOutcome({
         exitCode: 1,
         signal: null,
         timedOut: false,

@@ -8,7 +8,7 @@
 
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { chmod, mkdir, open, rename, stat, unlink } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, rename, unlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { is128kCapableSeat } from "./host-tiers.js";
@@ -72,7 +72,7 @@ export interface SeatLeaseTraceEvent {
   schemaVersion: typeof FLOW_TRACE_SCHEMA_VERSION;
   ts: string;
   event: "seat_lease";
-  decisionId: string;
+  decisionId?: string;
   runId?: string;
   jobId?: string;
   issueId?: string;
@@ -336,7 +336,7 @@ export function sanitizeFlowTraceEvent(raw: unknown): FlowTraceEvent | null {
   const event = sanitizeEnum(obj.event, EVENT_NAMES);
   if (!event) return null;
   const decisionId = sanitizeId(obj.decisionId);
-  if (!decisionId) return null;
+  if (event !== "seat_lease" && !decisionId) return null;
   const ts = sanitizeIso(obj.ts) ?? new Date().toISOString();
 
   if (event === "route_decision") {
@@ -348,7 +348,7 @@ export function sanitizeFlowTraceEvent(raw: unknown): FlowTraceEvent | null {
       schemaVersion: FLOW_TRACE_SCHEMA_VERSION,
       ts,
       event,
-      decisionId,
+      decisionId: decisionId!,
       mode,
       outcome,
       reason,
@@ -385,9 +385,9 @@ export function sanitizeFlowTraceEvent(raw: unknown): FlowTraceEvent | null {
       schemaVersion: FLOW_TRACE_SCHEMA_VERSION,
       ts,
       event,
-      decisionId,
       action,
     };
+    if (decisionId) out.decisionId = decisionId;
     copyOptionalId(out as unknown as Record<string, unknown>, "runId", obj.runId);
     copyOptionalId(out as unknown as Record<string, unknown>, "jobId", obj.jobId);
     copyOptionalId(out as unknown as Record<string, unknown>, "issueId", obj.issueId);
@@ -412,7 +412,7 @@ export function sanitizeFlowTraceEvent(raw: unknown): FlowTraceEvent | null {
       schemaVersion: FLOW_TRACE_SCHEMA_VERSION,
       ts,
       event,
-      decisionId,
+      decisionId: decisionId!,
       status,
       exitCode: exitCode === undefined ? null : exitCode,
       durationMs: durationMs === undefined ? null : durationMs,
@@ -440,7 +440,7 @@ export function sanitizeFlowTraceEvent(raw: unknown): FlowTraceEvent | null {
     schemaVersion: FLOW_TRACE_SCHEMA_VERSION,
     ts,
     event: "compaction_escalation",
-    decisionId,
+    decisionId: decisionId!,
     reason,
   };
   copyOptionalId(out as unknown as Record<string, unknown>, "runId", obj.runId);
@@ -494,8 +494,8 @@ async function renameQuiet(fromPath: string, toPath: string): Promise<void> {
 async function rotateIfNeeded(filePath: string, maxBytes: number, maxArchives: number): Promise<void> {
   let size = 0;
   try {
-    const st = await stat(filePath);
-    if (!st.isFile()) return;
+    const st = await lstat(filePath);
+    if (st.isSymbolicLink() || !st.isFile()) return;
     size = st.size;
   } catch (err) {
     if (errnoCode(err) === "ENOENT") return;

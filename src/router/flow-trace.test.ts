@@ -424,6 +424,128 @@ describe("router flow trace", () => {
     }
   });
 
+  it("does not chmod or rotate through a symlink at the trace path", async () => {
+    const dir = tmpDir("flow-symlink-");
+    dirs.push(dir);
+    const targetPath = path.join(dir, "target.jsonl");
+    const linkPath = path.join(dir, "router-flow-trace.jsonl");
+    fs.writeFileSync(targetPath, `${"x".repeat(200)}\n`, { mode: 0o644 });
+    fs.symlinkSync(targetPath, linkPath);
+    const beforeMode = fs.statSync(targetPath).mode & 0o777;
+
+    appendFlowTraceEvent(
+      {
+        event: "route_decision",
+        decisionId: "dec-symlink",
+        mode: "shadow",
+        outcome: "routed",
+        reason: "highest-score",
+      },
+      { path: linkPath, maxBytes: 50, maxArchives: 3 },
+    );
+    await flushFlowTraceWrites();
+
+    expect(fs.lstatSync(linkPath).isSymbolicLink()).toBe(true);
+    expect(fs.existsSync(`${linkPath}.1`)).toBe(false);
+    expect(fs.statSync(targetPath).mode & 0o777).toBe(beforeMode);
+    expect(fs.readFileSync(targetPath, "utf8")).toBe(`${"x".repeat(200)}\n`);
+  });
+
+  it("omits the current decisionId and runId from foreign expired seat_lease rows", async () => {
+    const dir = tmpDir("flow-expired-");
+    dirs.push(dir);
+    const logPath = path.join(dir, "router-flow-trace.jsonl");
+    const previous = process.env.PAPERCLIP_ROUTER_FLOW_TRACE_PATH;
+    const previousState = process.env.PAPERCLIP_INFERENCE_STATE_DIR;
+    const stateDir = path.join(dir, "state");
+    fs.mkdirSync(stateDir);
+    process.env.PAPERCLIP_ROUTER_FLOW_TRACE_PATH = logPath;
+    process.env.PAPERCLIP_INFERENCE_STATE_DIR = stateDir;
+    fs.writeFileSync(
+      path.join(stateDir, "occupancy.json"),
+      JSON.stringify({
+        leases: [
+          {
+            host: "forge",
+            seat: 1,
+            pid: 999_999,
+            agentId: "other-agent",
+            agentName: "Other",
+            jobId: "foreign-job",
+            issueId: "foreign-issue",
+            model: "local-forge",
+            startedAt: "2020-01-01T00:00:00.000Z",
+            ttlSeconds: 1,
+          },
+        ],
+      }),
+    );
+
+    const policyPath = path.join(dir, "policy.json");
+    fs.writeFileSync(
+      policyPath,
+      JSON.stringify({
+        providers: [{ id: "local", kind: "local" }],
+        fallbackPrecedence: ["local"],
+        maxReadingAgeMs: 900_000,
+        maxTokPerSecAgeMs: 300_000,
+        minHighPriorityTokPerSec: 0,
+        localTrajectoryFactor: 1,
+        localTurnOverheadTokens: 0,
+        sensitiveLocalBoost: 0,
+        useExtraCredits: true,
+        ignorePace: true,
+        ignoreReserve: true,
+        defaultBotSharePercent: 25,
+        defaultSafetyBufferPercent: 10,
+        defaultExtraCreditsMultiplier: 1,
+        maxTurnBudget: 60,
+        maxRetries: 2,
+        cooldownMs: 1000,
+        variables: [],
+        effortRules: [],
+      }),
+      { mode: 0o600 },
+    );
+
+    try {
+      const outcome = await resolveDynamicRoute({
+        config: {
+          dynamicRouter: {
+            enabled: true,
+            enforce: false,
+            policyPath,
+            localHosts: [{ id: "forge", endpoint: "http://127.0.0.1:8080/v1", model: "local-forge" }],
+          },
+        },
+        context: { issueId: "issue-current" },
+        runId: "run-current",
+        now: NOW,
+        fetchImpl: async (url: string) => {
+          if (url.endsWith("/v1/models")) return { ok: true, status: 200, json: async () => ({ data: [] }) };
+          return { ok: true, status: 200, json: async () => [{ id: 0, n_ctx: 65536, is_processing: false }] };
+        },
+      });
+      expect(outcome.active).toBe(true);
+      await flushFlowTraceWrites();
+      const rows = readJsonl(logPath);
+      const expired = rows.find((row) => row.event === "seat_lease" && row.action === "expired");
+      expect(expired).toBeTruthy();
+      expect(expired?.decisionId).toBeUndefined();
+      expect(expired?.runId).toBeUndefined();
+      expect(expired?.jobId).toBe("foreign-job");
+      expect(expired?.issueId).toBe("foreign-issue");
+      const route = rows.find((row) => row.event === "route_decision");
+      expect(route?.decisionId).toBeTruthy();
+      expect(route?.runId).toBe("run-current");
+    } finally {
+      if (previous === undefined) delete process.env.PAPERCLIP_ROUTER_FLOW_TRACE_PATH;
+      else process.env.PAPERCLIP_ROUTER_FLOW_TRACE_PATH = previous;
+      if (previousState === undefined) delete process.env.PAPERCLIP_INFERENCE_STATE_DIR;
+      else process.env.PAPERCLIP_INFERENCE_STATE_DIR = previousState;
+    }
+  });
+
   it("creates a decision id", () => {
     expect(createFlowDecisionId()).toMatch(
       /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
