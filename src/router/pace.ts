@@ -55,10 +55,6 @@ export function resetGrokPaceExportState(): void {
   lastGrokPaceWrite = null;
 }
 
-function errnoCode(err: unknown): string {
-  return err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code) : "";
-}
-
 function atomicWriteGrokPace(filePath: string, snapshot: GrokPaceSnapshot): void {
   const dir = path.dirname(filePath);
   const tmpPath = path.join(
@@ -95,7 +91,6 @@ function atomicWriteGrokPace(filePath: string, snapshot: GrokPaceSnapshot): void
   }
   tryChmod(tmpPath, STATE_FILE_MODE);
   renameSync(tmpPath, filePath);
-  tryChmod(filePath, STATE_FILE_MODE);
 }
 
 /**
@@ -140,11 +135,7 @@ export function exportGrokPaceSnapshot(input: {
       writtenAtMs: nowMs,
     };
     return true;
-  } catch (err) {
-    const code = errnoCode(err);
-    if (code === "ENOENT" || code === "EACCES" || code === "EPERM" || code === "EROFS" || code === "ENOTDIR") {
-      return false;
-    }
+  } catch {
     return false;
   }
 }

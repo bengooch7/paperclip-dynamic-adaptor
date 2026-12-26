@@ -24,8 +24,9 @@ import {
 } from "./local-seat.js";
 import { extractIssueMetadataFromContext } from "./issue-metadata.js";
 import { readOccupancy, releaseSeatLease, type SeatLease } from "./occupancy.js";
+import { exportGrokPaceSnapshot } from "./pace.js";
 import { collectSnapshot, readPrivateFile, readRouterPolicy, type LocalHostTarget } from "./probes.js";
-import type { AgentRoutingOverrides, Decision, EffortLevel, RouterMode } from "./types.js";
+import type { AgentRoutingOverrides, Decision, EffortLevel, PaceEvaluation, RouterMode, Snapshot } from "./types.js";
 
 export interface DynamicRouterAdapterConfig {
   enabled: boolean;
@@ -205,6 +206,35 @@ export function parseDynamicRouterConfig(raw: unknown): DynamicRouterAdapterConf
     ...(obj.localOnly === true ? { localOnly: true } : {}),
     ...(obj.allowCloudEscalation === false ? { allowCloudEscalation: false } : {}),
   };
+}
+
+const PRIMARY_GROK_SUBSCRIPTION_ID = "x-ultra";
+
+function selectPrimaryGrokPace(pace: PaceEvaluation[] | undefined): PaceEvaluation | null {
+  const list = Array.isArray(pace) ? pace.filter((row) => row && typeof row.providerId === "string") : [];
+  if (list.length === 0) return null;
+  return list.find((row) => row.providerId === PRIMARY_GROK_SUBSCRIPTION_ID) ?? list[0] ?? null;
+}
+
+function exportPrimaryGrokPaceSnapshot(input: {
+  decision: Decision;
+  snapshot: Snapshot;
+  now: Date;
+  overrides?: AgentRoutingOverrides;
+}): void {
+  // A per-agent ignorePace override must not reset the global speedometer to 1.00.
+  if (input.overrides?.ignorePace === true) return;
+  const primary = selectPrimaryGrokPace(input.decision.pace);
+  if (!primary) return;
+  const reading = (Array.isArray(input.snapshot.subscriptions) ? input.snapshot.subscriptions : []).find(
+    (row) => row && row.id === primary.providerId,
+  );
+  exportGrokPaceSnapshot({
+    paceMultiplier: primary.multiplier,
+    reason: primary.reason,
+    readAt: input.now.toISOString(),
+    poolSnapshotReadAt: reading?.readAt ?? "",
+  });
 }
 
 function extractIssueId(context: unknown): string {
@@ -398,6 +428,12 @@ export async function resolveDynamicRoute(input: {
     now,
     classification,
   );
+  exportPrimaryGrokPaceSnapshot({
+    decision,
+    snapshot,
+    now,
+    overrides: parsed.overrides,
+  });
 
   const seatHosts: LocalSeatHostConfig[] = snapshot.localHosts.map((reading) => {
     const configured = parsed.localHosts?.find((host) => host.id === reading.id);

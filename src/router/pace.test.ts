@@ -162,67 +162,9 @@ describe("grok-pace.json export", () => {
         filePath: missing,
       }),
     ).toBe(false);
-
-    const policy: RouterPolicy = {
-      providers: [
-        { id: "local", kind: "local" },
-        { id: "sub-primary", kind: "subscription", botSharePercent: 30, safetyBufferPercent: 10 },
-      ],
-      fallbackPrecedence: ["local", "sub-primary"],
-      maxReadingAgeMs: 900_000,
-      maxTokPerSecAgeMs: 300_000,
-      minHighPriorityTokPerSec: 0,
-      localTrajectoryFactor: 1.5,
-      localTurnOverheadTokens: 500,
-      sensitiveLocalBoost: 80,
-      useExtraCredits: true,
-      ignorePace: false,
-      ignoreReserve: false,
-      defaultBotSharePercent: 30,
-      defaultSafetyBufferPercent: 10,
-      defaultExtraCreditsMultiplier: 1,
-      maxTurnBudget: 60,
-      maxRetries: 2,
-      cooldownMs: 60_000,
-      variables: [],
-      effortRules: [],
-    };
-    const snapshot: Snapshot = {
-      localHosts: [
-        {
-          id: "host-a",
-          endpoint: "http://127.0.0.1:8080/v1",
-          model: "local-15b",
-          readAt: "2026-12-22T17:58:00.000Z",
-          healthy: true,
-          openSeats: 1,
-          totalSeats: 1,
-          contextCap: 65536,
-        },
-      ],
-      subscriptions: [
-        {
-          id: "sub-primary",
-          readAt: "2026-12-22T17:58:00.000Z",
-          cycleStart: "2026-12-19T18:00:00.000Z",
-          remainingPercent: 80,
-          botUsedPercent: 10,
-        },
-      ],
-      credits: [],
-    };
-    process.env.GROK_PACE_PATH = missing;
-    resetGrokPaceExportState();
-    const decision = route(
-      { id: "j-pace", mode: "smart", size: "light", workType: "ops", sensitivity: "no" },
-      snapshot,
-      policy,
-      new Date("2026-12-22T18:00:00.000Z"),
-    );
-    expect(decision.kind).toBe("run");
   });
 
-  it("exports a snapshot from route() after subscription pace evaluation", () => {
+  it("does not write grok-pace.json when route() is called directly", () => {
     const policy: RouterPolicy = {
       providers: [{ id: "sub-primary", kind: "subscription", botSharePercent: 30, safetyBufferPercent: 10 }],
       fallbackPrecedence: ["sub-primary"],
@@ -244,31 +186,27 @@ describe("grok-pace.json export", () => {
       variables: [],
       effortRules: [],
     };
-    route(
+    const snapshot: Snapshot = {
+      localHosts: [],
+      subscriptions: [
+        {
+          id: "sub-primary",
+          readAt: "2026-12-22T17:58:00.000Z",
+          cycleStart: "2026-12-19T18:00:00.000Z",
+          remainingPercent: 80,
+          botUsedPercent: 10,
+        },
+      ],
+      credits: [],
+    };
+    const decision = route(
       { id: "j-export", mode: "smart", size: "light", sensitivity: "no" },
-      {
-        localHosts: [],
-        subscriptions: [
-          {
-            id: "sub-primary",
-            readAt: "2026-12-22T17:58:00.000Z",
-            cycleStart: "2026-12-19T18:00:00.000Z",
-            remainingPercent: 80,
-            botUsedPercent: 10,
-          },
-        ],
-        credits: [],
-      },
+      snapshot,
       policy,
       new Date("2026-12-22T18:00:00.000Z"),
     );
-    const parsed = JSON.parse(fs.readFileSync(pacePath, "utf8")) as Record<string, unknown>;
-    expect(parsed.version).toBe(1);
-    expect(typeof parsed.paceMultiplier).toBe("number");
-    expect(parsed.paceMultiplier).toBeGreaterThanOrEqual(0);
-    expect(parsed.paceMultiplier).toBeLessThanOrEqual(2);
-    expect(parsed.poolSnapshotReadAt).toBe("2026-12-22T17:58:00.000Z");
-    expect(parsed.readAt).toBe("2026-12-22T18:00:00.000Z");
-    expect(JSON.stringify(parsed)).not.toMatch(/token|secret|authorization|bearer/i);
+    expect(decision.pace.length).toBeGreaterThan(0);
+    expect(fs.existsSync(pacePath)).toBe(false);
+    expect(fs.readdirSync(dir)).toEqual([]);
   });
 });
