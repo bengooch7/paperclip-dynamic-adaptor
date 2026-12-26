@@ -84,12 +84,10 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-function firstPositiveNumber(values: unknown[]): number | null {
-  for (const value of values) {
-    const n = Number(value);
-    if (Number.isFinite(n) && n > 0) return n;
-  }
-  return null;
+function readFiniteNumber(value: unknown): number | null {
+  if (value === undefined || value === null || value === "") return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
 }
 
 function nestedTokPerSecRecords(value: unknown): Record<string, unknown>[] {
@@ -117,7 +115,18 @@ function readSlotTokPerSec(slot: Record<string, unknown>): number | null {
   ]) {
     candidates.push(nested.predicted_per_second, nested.tok_per_sec, nested.n_predict_per_second);
   }
-  return firstPositiveNumber(candidates);
+
+  let maxPositive: number | null = null;
+  let zeroSeen = false;
+  for (const candidate of candidates) {
+    const n = readFiniteNumber(candidate);
+    if (n === null) continue;
+    if (n > 0) maxPositive = maxPositive === null ? n : Math.max(maxPositive, n);
+    else if (n === 0) zeroSeen = true;
+  }
+  if (maxPositive !== null) return maxPositive;
+  if (zeroSeen) return 0;
+  return null;
 }
 
 function parseSlotsPayload(
@@ -212,7 +221,7 @@ export async function probeLocalHost(
     const parsed = parseSlotsPayload(slotsPayload, fallbackContextCap);
     if (!parsed) return unavailable;
 
-    const tokPerSec = parsed.tokPerSec ?? target.tokPerSec ?? null;
+    const tokPerSec = parsed.tokPerSec !== null ? parsed.tokPerSec : (target.tokPerSec ?? null);
     const tokPerSecReadAt = parsed.tokPerSec !== null
       ? readAt
       : (target.tokPerSecReadAt ?? (tokPerSec !== null ? readAt : null));

@@ -298,6 +298,18 @@ describe("dynamic router engine", () => {
     const snap = baseSnapshot({
       localHosts: [
         {
+          id: "host-fast-stale",
+          endpoint: "http://127.0.0.1:8080/v1",
+          model: "local-15b",
+          readAt: FRESH,
+          healthy: true,
+          openSeats: 2,
+          totalSeats: 2,
+          contextCap: 65536,
+          tokPerSec: 90,
+          tokPerSecReadAt: STALE,
+        },
+        {
           id: "host-slow",
           endpoint: "http://127.0.0.1:8081/v1",
           model: "local-15b",
@@ -311,13 +323,15 @@ describe("dynamic router engine", () => {
         },
       ],
     });
-    const d = route(
-      { id: "j-7", mode: "local-only", size: "light", priority: "high", retryCount: 0 },
-      snap,
-      basePolicy({ minHighPriorityTokPerSec: 30 }),
-      NOW,
-    );
-    expect(d.kind).toBe("wait");
+    for (const priority of ["high", "critical"] as const) {
+      const d = route(
+        { id: `j-7-${priority}`, mode: "local-only", size: "light", priority, retryCount: 0 },
+        snap,
+        basePolicy({ minHighPriorityTokPerSec: 30 }),
+        NOW,
+      );
+      expect(d.kind).toBe("wait");
+    }
   });
 
   function hostReading(
@@ -396,6 +410,72 @@ describe("dynamic router engine", () => {
       const accepted = routeLocal(priority, fastBaseline);
       expect(accepted.kind).toBe("run");
       if (accepted.kind === "run") expect(accepted.selectedHost?.id).toBe("host-baseline-fast");
+    }
+  });
+
+  it("rejects a stale live tok/s reading for high and critical cards", () => {
+    const staleFast = hostReading({
+      id: "host-fast-stale",
+      tokPerSec: 90,
+      tokPerSecReadAt: STALE,
+    });
+    for (const priority of ["high", "critical"] as const) {
+      const decision = routeLocal(priority, staleFast, { minHighPriorityTokPerSec: 30 });
+      expect(decision.kind).toBe("wait");
+      if (decision.kind !== "run") {
+        expect(decision.evaluations.find((e) => e.id === "local")?.maskReason).toBe("no-eligible-local-host");
+      }
+    }
+  });
+
+  it("rejects explicit zero tok/s for high and critical cards", () => {
+    const zeroHost = hostReading({ id: "host-zero", tokPerSec: 0, tokPerSecReadAt: FRESH });
+    for (const priority of ["high", "critical"] as const) {
+      const decision = routeLocal(priority, zeroHost);
+      expect(decision.kind).toBe("wait");
+      if (decision.kind !== "run") {
+        expect(decision.evaluations.find((e) => e.id === "local")?.maskReason).toBe("no-eligible-local-host");
+      }
+    }
+  });
+
+  it("rejects non-finite tok/s and never lets NaN outrank a valid or idle host", () => {
+    const nanHost = hostReading({ id: "host-nan", tokPerSec: Number.NaN, tokPerSecReadAt: FRESH, openSeats: 2 });
+    const stringHost = hostReading({
+      id: "host-nan-string",
+      tokPerSec: "fast" as unknown as number,
+      tokPerSecReadAt: FRESH,
+      openSeats: 2,
+    });
+    const fastHost = hostReading({ id: "host-fast", tokPerSec: 50, tokPerSecReadAt: FRESH, openSeats: 2 });
+    const idleHost = hostReading({ id: "host-idle", tokPerSec: null, tokPerSecReadAt: null, openSeats: 2 });
+
+    for (const priority of ["high", "critical"] as const) {
+      expect(routeLocal(priority, nanHost).kind).toBe("wait");
+      expect(routeLocal(priority, stringHost).kind).toBe("wait");
+    }
+
+    const mixed = route(
+      { id: "j-nan-rank", mode: "local-only", size: "light", priority: "high", retryCount: 0 },
+      baseSnapshot({ localHosts: [nanHost, stringHost, idleHost, fastHost] }),
+      basePolicy({ minHighPriorityTokPerSec: 20 }),
+      NOW,
+    );
+    expect(mixed.kind).toBe("run");
+    if (mixed.kind === "run") {
+      expect(mixed.selectedHost?.id).toBe("host-fast");
+      expect(mixed.selectedHost?.id).not.toBe("host-nan");
+    }
+
+    const mediumMixed = route(
+      { id: "j-nan-rank-medium", mode: "local-only", size: "light", priority: "medium", retryCount: 0 },
+      baseSnapshot({ localHosts: [nanHost, stringHost, idleHost, fastHost] }),
+      basePolicy({ minHighPriorityTokPerSec: 20 }),
+      NOW,
+    );
+    expect(mediumMixed.kind).toBe("run");
+    if (mediumMixed.kind === "run") {
+      expect(mediumMixed.selectedHost?.id).toBe("host-fast");
     }
   });
 

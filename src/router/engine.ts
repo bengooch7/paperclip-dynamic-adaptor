@@ -36,30 +36,43 @@ function isFresh(iso: string | null | undefined, nowMs: number, maxAgeMs: number
   return age >= 0 && age <= Math.max(0, maxAgeMs);
 }
 
-function finiteTokPerSec(value: unknown): number | null {
-  if (value === null || value === undefined || value === "") return null;
+function comparableTokPerSec(value: unknown): number {
   const n = Number(value);
-  return Number.isFinite(n) ? n : null;
+  return Number.isFinite(n) ? n : 0;
+}
+
+function hasLiveTokPerSecTimestamp(iso: string | null | undefined): boolean {
+  return typeof iso === "string" && iso.trim().length > 0;
 }
 
 /**
  * High/critical cards need a speed signal when one exists, but idle llama.cpp
  * `/slots` payloads often omit tok/s entirely. Missing tok/s is not treated as slow.
  *
- * Preference order:
- * 1. Fresh live tok/s reading
- * 2. Configured/stored tokPerSec baseline when no fresh live reading is present
- * 3. No signal → eligible (other local gates still apply)
+ * Rules:
+ * 1. Non-finite tokPerSec (NaN / ±Infinity) is invalid and rejected
+ * 2. A live reading (tokPerSecReadAt present) must be fresh and meet the floor
+ * 3. A configured baseline (tokPerSec present, tokPerSecReadAt absent) must meet the floor
+ * 4. Genuinely absent tokPerSec (null/undefined) stays eligible
  */
-function meetsHighPriorityTokPerSec(host: LocalHostReading, policy: RouterPolicy): boolean {
+function meetsHighPriorityTokPerSec(
+  host: LocalHostReading,
+  policy: RouterPolicy,
+  nowMs: number,
+): boolean {
   const minTps = Number(policy.minHighPriorityTokPerSec);
   if (!(minTps > 0)) return true;
 
-  const tps = finiteTokPerSec(host.tokPerSec);
-  // No live reading and no configured baseline: idle slots stay eligible.
-  if (tps === null) return true;
-  // Fresh live tok/s, or a stored/configured baseline when slots are idle.
-  return tps >= minTps;
+  const raw = host.tokPerSec as unknown;
+  if (raw === null || raw === undefined || raw === "") return true;
+
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return false;
+
+  if (hasLiveTokPerSecTimestamp(host.tokPerSecReadAt)) {
+    if (!isFresh(host.tokPerSecReadAt, nowMs, policy.maxTokPerSecAgeMs)) return false;
+  }
+  return n >= minTps;
 }
 
 export function selectEffort(
@@ -89,7 +102,7 @@ function selectEligibleLocalHosts(
     if (!isFresh(host.readAt, nowMs, policy.maxReadingAgeMs)) return false;
     if (!(Number(host.openSeats) > 0)) return false;
     if (!(Number(host.contextCap) >= profile.effectiveEstTokens)) return false;
-    if (needsHighSpeed && !meetsHighPriorityTokPerSec(host, policy)) return false;
+    if (needsHighSpeed && !meetsHighPriorityTokPerSec(host, policy, nowMs)) return false;
     return true;
   });
 
@@ -97,7 +110,7 @@ function selectEligibleLocalHosts(
   return eligible.sort((a, b) => {
     const seatDiff = b.openSeats - a.openSeats;
     if (seatDiff !== 0) return seatDiff;
-    const tpsDiff = Number(b.tokPerSec ?? 0) - Number(a.tokPerSec ?? 0);
+    const tpsDiff = comparableTokPerSec(b.tokPerSec) - comparableTokPerSec(a.tokPerSec);
     if (tpsDiff !== 0) return tpsDiff;
     return (a.contextCap - profile.effectiveEstTokens) - (b.contextCap - profile.effectiveEstTokens);
   });
