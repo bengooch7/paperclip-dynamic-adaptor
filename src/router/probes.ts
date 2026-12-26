@@ -78,6 +78,57 @@ function stripTrailingV1(endpoint: string): string {
   return endpoint.replace(/\/+$/, "").replace(/\/v1$/i, "");
 }
 
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function readFiniteNumber(value: unknown): number | null {
+  if (value === undefined || value === null || value === "") return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function nestedTokPerSecRecords(value: unknown): Record<string, unknown>[] {
+  const direct = asRecord(value);
+  if (direct) return [direct];
+  if (!Array.isArray(value)) return [];
+  return value.map(asRecord).filter((row): row is Record<string, unknown> => row !== null);
+}
+
+/**
+ * llama.cpp `/slots` has reported generation speed in several shapes across
+ * server builds: top-level `predicted_per_second`, `tok_per_sec`, nested
+ * `timings.predicted_per_second`, and occasionally the same field under
+ * `next_token`. Idle slots typically omit all of these.
+ */
+function readSlotTokPerSec(slot: Record<string, unknown>): number | null {
+  const candidates: unknown[] = [
+    slot.predicted_per_second,
+    slot.tok_per_sec,
+    slot.n_predict_per_second,
+  ];
+  for (const nested of [
+    ...nestedTokPerSecRecords(slot.timings),
+    ...nestedTokPerSecRecords(slot.next_token),
+  ]) {
+    candidates.push(nested.predicted_per_second, nested.tok_per_sec, nested.n_predict_per_second);
+  }
+
+  let maxPositive: number | null = null;
+  let zeroSeen = false;
+  for (const candidate of candidates) {
+    const n = readFiniteNumber(candidate);
+    if (n === null) continue;
+    if (n > 0) maxPositive = maxPositive === null ? n : Math.max(maxPositive, n);
+    else if (n === 0) zeroSeen = true;
+  }
+  if (maxPositive !== null) return maxPositive;
+  if (zeroSeen) return 0;
+  return null;
+}
+
 function parseSlotsPayload(
   payload: unknown,
   fallbackContextCap: number,
@@ -98,8 +149,8 @@ function parseSlotsPayload(
     if (slot.is_processing === true) busy += 1;
     const nCtx = Number(slot.n_ctx);
     if (Number.isFinite(nCtx) && nCtx > 0) contextCap = Math.min(contextCap, Math.floor(nCtx));
-    const tps = Number(slot.predicted_per_second ?? slot.tok_per_sec);
-    if (Number.isFinite(tps) && tps > 0) {
+    const tps = readSlotTokPerSec(slot);
+    if (tps !== null) {
       maxTps = maxTps === null ? tps : Math.max(maxTps, tps);
     }
   }
@@ -170,7 +221,7 @@ export async function probeLocalHost(
     const parsed = parseSlotsPayload(slotsPayload, fallbackContextCap);
     if (!parsed) return unavailable;
 
-    const tokPerSec = parsed.tokPerSec ?? target.tokPerSec ?? null;
+    const tokPerSec = parsed.tokPerSec !== null ? parsed.tokPerSec : (target.tokPerSec ?? null);
     const tokPerSecReadAt = parsed.tokPerSec !== null
       ? readAt
       : (target.tokPerSecReadAt ?? (tokPerSec !== null ? readAt : null));

@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { appendDecisionLog } from "./decision-log.js";
+import { route } from "./engine.js";
 import {
   collectSnapshot,
   probeLocalHost,
@@ -10,6 +11,7 @@ import {
   readRouterPolicy,
   readSubscriptionPoolSnapshot,
 } from "./probes.js";
+import type { RouterPolicy } from "./types.js";
 
 const NOW = new Date("2026-12-22T20:00:00.000Z");
 
@@ -48,6 +50,135 @@ describe("probeLocalHost", () => {
       expect(seenAuth).toEqual(["Bearer local-test-token", "Bearer local-test-token"]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves tokPerSec null for idle slots and falls back to a configured baseline", async () => {
+    const idleFetch = async (url: string) => {
+      if (url.endsWith("/v1/models")) {
+        return { ok: true, status: 200, json: async () => ({ data: [{ id: "local-15b" }] }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [
+          { id: 0, n_ctx: 65536, is_processing: false, speculative: false },
+          { id: 1, n_ctx: 65536, is_processing: false, speculative: false },
+        ],
+      };
+    };
+
+    const idle = await probeLocalHost(
+      { id: "caroline", endpoint: "http://127.0.0.1:8080/v1", model: "local-15b" },
+      { fetchImpl: idleFetch, now: NOW },
+    );
+    expect(idle.healthy).toBe(true);
+    expect(idle.openSeats).toBe(2);
+    expect(idle.tokPerSec).toBeNull();
+    expect(idle.tokPerSecReadAt).toBeNull();
+
+    const withBaseline = await probeLocalHost(
+      { id: "caroline", endpoint: "http://127.0.0.1:8080/v1", model: "local-15b", tokPerSec: 42 },
+      { fetchImpl: idleFetch, now: NOW },
+    );
+    expect(withBaseline.healthy).toBe(true);
+    expect(withBaseline.tokPerSec).toBe(42);
+    expect(withBaseline.tokPerSecReadAt).toBe(NOW.toISOString());
+  });
+
+  it("reads tok/s from nested timings and next_token slot shapes", async () => {
+    const fetchImpl = async (url: string) => {
+      if (url.endsWith("/v1/models")) {
+        return { ok: true, status: 200, json: async () => ({ data: [{ id: "local-15b" }] }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          slots: [
+            {
+              id: 0,
+              n_ctx: 65536,
+              is_processing: true,
+              timings: { predicted_per_second: 33.5 },
+            },
+            {
+              id: 1,
+              n_ctx: 65536,
+              is_processing: true,
+              next_token: [{ predicted_per_second: 41.25, n_decoded: 12 }],
+            },
+          ],
+        }),
+      };
+    };
+
+    const reading = await probeLocalHost(
+      { id: "atlas", endpoint: "http://127.0.0.1:8080/v1", model: "local-15b" },
+      { fetchImpl, now: NOW },
+    );
+    expect(reading.healthy).toBe(true);
+    expect(reading.openSeats).toBe(0);
+    expect(reading.tokPerSec).toBe(41.25);
+    expect(reading.tokPerSecReadAt).toBe(NOW.toISOString());
+  });
+
+  function highPriorityPolicy(): RouterPolicy {
+    return {
+      providers: [{ id: "local", kind: "local" }],
+      variables: [],
+      fallbackPrecedence: ["local"],
+      maxReadingAgeMs: 900_000,
+      maxTokPerSecAgeMs: 300_000,
+      minHighPriorityTokPerSec: 20,
+      localTrajectoryFactor: 1.5,
+      localTurnOverheadTokens: 500,
+      sensitiveLocalBoost: 80,
+      useExtraCredits: true,
+      ignorePace: false,
+      ignoreReserve: false,
+      defaultBotSharePercent: 30,
+      defaultSafetyBufferPercent: 10,
+      defaultExtraCreditsMultiplier: 1,
+      maxTurnBudget: 60,
+      maxRetries: 2,
+      cooldownMs: 60_000,
+      effortRules: [{ size: "light", effort: "low" }],
+    };
+  }
+
+  it("preserves an explicit slot tok/s of 0 and does not replace it with a configured baseline", async () => {
+    const fetchImpl = async (url: string) => {
+      if (url.endsWith("/v1/models")) {
+        return { ok: true, status: 200, json: async () => ({ data: [{ id: "local-15b" }] }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [
+          { id: 0, n_ctx: 65536, is_processing: true, predicted_per_second: 0 },
+          { id: 1, n_ctx: 65536, is_processing: false },
+        ],
+      };
+    };
+
+    const reading = await probeLocalHost(
+      { id: "pbody", endpoint: "http://127.0.0.1:8080/v1", model: "local-15b", tokPerSec: 40 },
+      { fetchImpl, now: NOW },
+    );
+    expect(reading.healthy).toBe(true);
+    expect(reading.openSeats).toBe(1);
+    expect(reading.tokPerSec).toBe(0);
+    expect(reading.tokPerSecReadAt).toBe(NOW.toISOString());
+
+    for (const priority of ["high", "critical"] as const) {
+      const decision = route(
+        { id: `zero-${priority}`, mode: "local-only", size: "light", priority, retryCount: 0 },
+        { localHosts: [reading], subscriptions: [], credits: [] },
+        highPriorityPolicy(),
+        NOW,
+      );
+      expect(decision.kind).toBe("wait");
     }
   });
 

@@ -323,13 +323,177 @@ describe("dynamic router engine", () => {
         },
       ],
     });
-    const d = route(
-      { id: "j-7", mode: "local-only", size: "light", priority: "high", retryCount: 0 },
-      snap,
-      basePolicy({ minHighPriorityTokPerSec: 30 }),
+    for (const priority of ["high", "critical"] as const) {
+      const d = route(
+        { id: `j-7-${priority}`, mode: "local-only", size: "light", priority, retryCount: 0 },
+        snap,
+        basePolicy({ minHighPriorityTokPerSec: 30 }),
+        NOW,
+      );
+      expect(d.kind).toBe("wait");
+    }
+  });
+
+  function hostReading(
+    overrides: Partial<Snapshot["localHosts"][number]> = {},
+  ): Snapshot["localHosts"][number] {
+    return {
+      id: "host-idle",
+      endpoint: "http://127.0.0.1:8080/v1",
+      model: "local-15b",
+      readAt: FRESH,
+      healthy: true,
+      openSeats: 2,
+      totalSeats: 2,
+      contextCap: 65536,
+      tokPerSec: null,
+      tokPerSecReadAt: null,
+      ...overrides,
+    };
+  }
+
+  function routeLocal(
+    priority: "low" | "medium" | "high" | "critical",
+    host: Snapshot["localHosts"][number],
+    policyOverrides: Partial<RouterPolicy> = {},
+  ) {
+    return route(
+      { id: `j-${priority}`, mode: "local-only", size: "light", priority, retryCount: 0 },
+      baseSnapshot({ localHosts: [host] }),
+      basePolicy({ minHighPriorityTokPerSec: 20, ...policyOverrides }),
       NOW,
     );
-    expect(d.kind).toBe("wait");
+  }
+
+  it("keeps a healthy idle host with no tok/s reading eligible for high and critical cards", () => {
+    for (const priority of ["high", "critical"] as const) {
+      const decision = routeLocal(priority, hostReading());
+      expect(decision.kind).toBe("run");
+      if (decision.kind === "run") {
+        expect(decision.providerId).toBe("local");
+        expect(decision.selectedHost?.id).toBe("host-idle");
+      }
+    }
+  });
+
+  it("rejects a fresh measured tok/s below the high-priority floor but still allows medium and low", () => {
+    const slow = hostReading({ id: "host-slow", tokPerSec: 15, tokPerSecReadAt: FRESH });
+    for (const priority of ["high", "critical"] as const) {
+      const decision = routeLocal(priority, slow);
+      expect(decision.kind).toBe("wait");
+      if (decision.kind !== "run") {
+        expect(decision.evaluations.find((e) => e.id === "local")?.maskReason).toBe("no-eligible-local-host");
+      }
+    }
+    for (const priority of ["medium", "low"] as const) {
+      const decision = routeLocal(priority, slow);
+      expect(decision.kind).toBe("run");
+      if (decision.kind === "run") expect(decision.selectedHost?.id).toBe("host-slow");
+    }
+  });
+
+  it("keeps a host with fresh measured tok/s at or above the floor eligible for high and critical", () => {
+    const fast = hostReading({ id: "host-fast", tokPerSec: 20, tokPerSecReadAt: FRESH });
+    for (const priority of ["high", "critical"] as const) {
+      const decision = routeLocal(priority, fast);
+      expect(decision.kind).toBe("run");
+      if (decision.kind === "run") expect(decision.selectedHost?.id).toBe("host-fast");
+    }
+  });
+
+  it("falls back to configured tokPerSec when idle slots report no live reading", () => {
+    const slowBaseline = hostReading({ id: "host-baseline-slow", tokPerSec: 15, tokPerSecReadAt: null });
+    const fastBaseline = hostReading({ id: "host-baseline-fast", tokPerSec: 20, tokPerSecReadAt: null });
+
+    for (const priority of ["high", "critical"] as const) {
+      expect(routeLocal(priority, slowBaseline).kind).toBe("wait");
+      const accepted = routeLocal(priority, fastBaseline);
+      expect(accepted.kind).toBe("run");
+      if (accepted.kind === "run") expect(accepted.selectedHost?.id).toBe("host-baseline-fast");
+    }
+  });
+
+  it("rejects a stale live tok/s reading for high and critical cards", () => {
+    const staleFast = hostReading({
+      id: "host-fast-stale",
+      tokPerSec: 90,
+      tokPerSecReadAt: STALE,
+    });
+    for (const priority of ["high", "critical"] as const) {
+      const decision = routeLocal(priority, staleFast, { minHighPriorityTokPerSec: 30 });
+      expect(decision.kind).toBe("wait");
+      if (decision.kind !== "run") {
+        expect(decision.evaluations.find((e) => e.id === "local")?.maskReason).toBe("no-eligible-local-host");
+      }
+    }
+  });
+
+  it("rejects explicit zero tok/s for high and critical cards", () => {
+    const zeroHost = hostReading({ id: "host-zero", tokPerSec: 0, tokPerSecReadAt: FRESH });
+    for (const priority of ["high", "critical"] as const) {
+      const decision = routeLocal(priority, zeroHost);
+      expect(decision.kind).toBe("wait");
+      if (decision.kind !== "run") {
+        expect(decision.evaluations.find((e) => e.id === "local")?.maskReason).toBe("no-eligible-local-host");
+      }
+    }
+  });
+
+  it("rejects non-finite tok/s and never lets NaN outrank a valid or idle host", () => {
+    const nanHost = hostReading({ id: "host-nan", tokPerSec: Number.NaN, tokPerSecReadAt: FRESH, openSeats: 2 });
+    const stringHost = hostReading({
+      id: "host-nan-string",
+      tokPerSec: "fast" as unknown as number,
+      tokPerSecReadAt: FRESH,
+      openSeats: 2,
+    });
+    const fastHost = hostReading({ id: "host-fast", tokPerSec: 50, tokPerSecReadAt: FRESH, openSeats: 2 });
+    const idleHost = hostReading({ id: "host-idle", tokPerSec: null, tokPerSecReadAt: null, openSeats: 2 });
+
+    for (const priority of ["high", "critical"] as const) {
+      expect(routeLocal(priority, nanHost).kind).toBe("wait");
+      expect(routeLocal(priority, stringHost).kind).toBe("wait");
+    }
+
+    const mixed = route(
+      { id: "j-nan-rank", mode: "local-only", size: "light", priority: "high", retryCount: 0 },
+      baseSnapshot({ localHosts: [nanHost, stringHost, idleHost, fastHost] }),
+      basePolicy({ minHighPriorityTokPerSec: 20 }),
+      NOW,
+    );
+    expect(mixed.kind).toBe("run");
+    if (mixed.kind === "run") {
+      expect(mixed.selectedHost?.id).toBe("host-fast");
+      expect(mixed.selectedHost?.id).not.toBe("host-nan");
+    }
+
+    const mediumMixed = route(
+      { id: "j-nan-rank-medium", mode: "local-only", size: "light", priority: "medium", retryCount: 0 },
+      baseSnapshot({ localHosts: [nanHost, stringHost, idleHost, fastHost] }),
+      basePolicy({ minHighPriorityTokPerSec: 20 }),
+      NOW,
+    );
+    expect(mediumMixed.kind).toBe("run");
+    if (mediumMixed.kind === "run") {
+      expect(mediumMixed.selectedHost?.id).toBe("host-fast");
+    }
+  });
+
+  it("still rejects unhealthy, stale, drained, seatless, or undersized local hosts", () => {
+    const cases: Array<Partial<Snapshot["localHosts"][number]>> = [
+      { healthy: false },
+      { readAt: STALE },
+      { healthy: false, openSeats: 0 }, // drain is applied onto readings as unhealthy + 0 seats
+      { openSeats: 0 },
+      { contextCap: 1000 },
+    ];
+    for (const overrides of cases) {
+      const decision = routeLocal("high", hostReading(overrides));
+      expect(decision.kind).toBe("wait");
+      if (decision.kind !== "run") {
+        expect(decision.evaluations.find((e) => e.id === "local")?.maskReason).toBe("no-eligible-local-host");
+      }
+    }
   });
 
   it("uses selectEffort rules and all-zero fallback precedence walk", () => {

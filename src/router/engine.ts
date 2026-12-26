@@ -36,6 +36,45 @@ function isFresh(iso: string | null | undefined, nowMs: number, maxAgeMs: number
   return age >= 0 && age <= Math.max(0, maxAgeMs);
 }
 
+function comparableTokPerSec(value: unknown): number {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function hasLiveTokPerSecTimestamp(iso: string | null | undefined): boolean {
+  return typeof iso === "string" && iso.trim().length > 0;
+}
+
+/**
+ * High/critical cards need a speed signal when one exists, but idle llama.cpp
+ * `/slots` payloads often omit tok/s entirely. Missing tok/s is not treated as slow.
+ *
+ * Rules:
+ * 1. Non-finite tokPerSec (NaN / ±Infinity) is invalid and rejected
+ * 2. A live reading (tokPerSecReadAt present) must be fresh and meet the floor
+ * 3. A configured baseline (tokPerSec present, tokPerSecReadAt absent) must meet the floor
+ * 4. Genuinely absent tokPerSec (null/undefined) stays eligible
+ */
+function meetsHighPriorityTokPerSec(
+  host: LocalHostReading,
+  policy: RouterPolicy,
+  nowMs: number,
+): boolean {
+  const minTps = Number(policy.minHighPriorityTokPerSec);
+  if (!(minTps > 0)) return true;
+
+  const raw = host.tokPerSec as unknown;
+  if (raw === null || raw === undefined || raw === "") return true;
+
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return false;
+
+  if (hasLiveTokPerSecTimestamp(host.tokPerSecReadAt)) {
+    if (!isFresh(host.tokPerSecReadAt, nowMs, policy.maxTokPerSecAgeMs)) return false;
+  }
+  return n >= minTps;
+}
+
 export function selectEffort(
   size: CardSize,
   workType: WorkType,
@@ -63,10 +102,7 @@ function selectEligibleLocalHosts(
     if (!isFresh(host.readAt, nowMs, policy.maxReadingAgeMs)) return false;
     if (!(Number(host.openSeats) > 0)) return false;
     if (!(Number(host.contextCap) >= profile.effectiveEstTokens)) return false;
-    if (needsHighSpeed && policy.minHighPriorityTokPerSec > 0) {
-      if (!isFresh(host.tokPerSecReadAt, nowMs, policy.maxTokPerSecAgeMs)) return false;
-      if (!(Number(host.tokPerSec) >= policy.minHighPriorityTokPerSec)) return false;
-    }
+    if (needsHighSpeed && !meetsHighPriorityTokPerSec(host, policy, nowMs)) return false;
     return true;
   });
 
@@ -74,7 +110,7 @@ function selectEligibleLocalHosts(
   return eligible.sort((a, b) => {
     const seatDiff = b.openSeats - a.openSeats;
     if (seatDiff !== 0) return seatDiff;
-    const tpsDiff = Number(b.tokPerSec ?? 0) - Number(a.tokPerSec ?? 0);
+    const tpsDiff = comparableTokPerSec(b.tokPerSec) - comparableTokPerSec(a.tokPerSec);
     if (tpsDiff !== 0) return tpsDiff;
     return (a.contextCap - profile.effectiveEstTokens) - (b.contextCap - profile.effectiveEstTokens);
   });
