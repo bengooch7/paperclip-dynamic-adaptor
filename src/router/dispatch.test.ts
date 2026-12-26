@@ -616,4 +616,58 @@ describe("resolveDynamicRoute", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("copies optional issue metadata from dispatch context onto the seat lease", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dispatch-meta-"));
+    try {
+      const files = writeFixtureFiles(dir);
+      const keyPath = path.join(dir, "local-node.key");
+      fs.writeFileSync(keyPath, "local-test-token-value-12345\n", { mode: 0o600 });
+      const healthyFetch = async (url: string) => {
+        if (url.endsWith("/v1/models")) {
+          return { ok: true, status: 200, json: async () => ({ data: [] }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ id: 0, n_ctx: 65536, is_processing: false, predicted_per_second: 80 }],
+        };
+      };
+      const outcome = await resolveDynamicRoute({
+        config: {
+          dynamicRouter: {
+            enabled: true,
+            enforce: true,
+            mode: "smart",
+            ...files,
+            localHosts: [
+              {
+                id: "node-1",
+                endpoint: "http://127.0.0.1:8080/v1",
+                model: "local-node-1",
+                command: "local-grok-wrapper",
+                endpointEnv: "GROK_MODELS_BASE_URL",
+              },
+            ],
+          },
+        },
+        context: {
+          issueId: "issue-1",
+          issueIdentifier: "GOO-3566",
+          title: "Context title",
+          projectName: "CCOE Dashboard",
+        },
+        now: NOW,
+        fetchImpl: healthyFetch,
+      });
+      expect(outcome.active && outcome.enforce && !outcome.blocked).toBe(true);
+      if (outcome.active && outcome.enforce && !outcome.blocked) {
+        expect(outcome.seatLease?.issueIdentifier).toBe("GOO-3566");
+        expect(outcome.seatLease?.issueTitle).toBe("Context title");
+        expect(outcome.seatLease?.projectName).toBe("CCOE Dashboard");
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

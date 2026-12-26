@@ -501,6 +501,10 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         agentId: agent.id,
         agentName: agent.name,
         runId,
+        authToken,
+        apiBaseUrl:
+          (typeof process.env.PAPERCLIP_API_URL === "string" && process.env.PAPERCLIP_API_URL.trim()) ||
+          undefined,
       });
       if (routeOutcome.active) {
         flowDecisionId = routeOutcome.decisionId;
@@ -1548,6 +1552,9 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         agentId: agent.id,
         agentName: agent.name,
         issueId: previousLease?.issueId,
+        issueIdentifier: previousLease?.issueIdentifier,
+        issueTitle: previousLease?.issueTitle,
+        projectName: previousLease?.projectName,
         pid: process.pid,
         stateDir: resolveInferenceStateDir(),
       });

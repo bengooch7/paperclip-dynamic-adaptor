@@ -1,5 +1,5 @@
 import { resolveJobProfile } from "./classification-store.js";
-import { computeSubscriptionPaceMultiplier, resolveBoolOverride } from "./pace.js";
+import { computeSubscriptionPaceMultiplier, exportGrokPaceSnapshot, resolveBoolOverride } from "./pace.js";
 import type {
   CardClassification,
   CardSize,
@@ -163,9 +163,12 @@ function scoreProviderFromTriplet(triplet: ChannelTriplet, provider: ProviderCon
 }
 
 /**
- * Pure deterministic multi-provider router (zero I/O, never throws).
+ * Deterministic multi-provider router (never throws).
  * Generalized from the 3-channel RGB router algorithm to N named providers
  * across "local", "subscription", and "credits" kinds.
+ * After each subscription pace evaluation, a best-effort grok-pace.json
+ * snapshot is exported for MDR's usage speedometer; write failures never
+ * affect the routing decision.
  */
 export function route(
   job: Job,
@@ -240,6 +243,12 @@ export function route(
           job.overrides,
         );
         paceList.push(pace);
+        exportGrokPaceSnapshot({
+          paceMultiplier: pace.multiplier,
+          reason: pace.reason,
+          readAt: nowDate.toISOString(),
+          poolSnapshotReadAt: subReading?.readAt ?? "",
+        });
 
         if (pace.rateLimited) {
           mask = 0;

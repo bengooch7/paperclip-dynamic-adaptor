@@ -22,6 +22,7 @@ import {
   type LocalSeatHostConfig,
   type SeatSlot,
 } from "./local-seat.js";
+import { extractIssueMetadataFromContext } from "./issue-metadata.js";
 import { readOccupancy, releaseSeatLease, type SeatLease } from "./occupancy.js";
 import { collectSnapshot, readPrivateFile, readRouterPolicy, type LocalHostTarget } from "./probes.js";
 import type { AgentRoutingOverrides, Decision, EffortLevel, RouterMode } from "./types.js";
@@ -213,6 +214,11 @@ function extractIssueId(context: unknown): string {
     const val = ctx[key];
     if (typeof val === "string" && val.trim()) return val.trim();
   }
+  const nested = ctx.issue;
+  if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+    const nestedId = (nested as { id?: unknown }).id;
+    if (typeof nestedId === "string" && nestedId.trim()) return nestedId.trim();
+  }
   return "";
 }
 
@@ -308,6 +314,8 @@ export async function resolveDynamicRoute(input: {
   runId?: string;
   now?: Date;
   fetchImpl?: FetchLike;
+  apiBaseUrl?: string;
+  authToken?: string;
 }): Promise<DynamicRouteOutcome> {
   const safeConfig =
     input.config && typeof input.config === "object" && !Array.isArray(input.config)
@@ -326,6 +334,7 @@ export async function resolveDynamicRoute(input: {
 
   const now = input.now instanceof Date ? input.now : new Date();
   const issueId = extractIssueId(safeContext);
+  const issueMetadata = extractIssueMetadataFromContext(safeContext);
   const jobId = issueId || input.agentId || "unknown-job";
   const decisionId = createFlowDecisionId();
   const runId = typeof input.runId === "string" && input.runId.trim() ? input.runId.trim() : undefined;
@@ -414,6 +423,9 @@ export async function resolveDynamicRoute(input: {
       agentId: input.agentId,
       agentName: input.agentName,
       issueId: issueId || undefined,
+      issueIdentifier: issueMetadata.issueIdentifier,
+      issueTitle: issueMetadata.issueTitle,
+      projectName: issueMetadata.projectName,
       model: decision.selectedModel,
       requiredTokens,
       now,
@@ -502,6 +514,11 @@ export async function resolveDynamicRoute(input: {
         agentId: input.agentId,
         agentName: input.agentName,
         issueId: issueId || undefined,
+        issueIdentifier: issueMetadata.issueIdentifier,
+        issueTitle: issueMetadata.issueTitle,
+        projectName: issueMetadata.projectName,
+        apiBaseUrl: input.apiBaseUrl,
+        authToken: input.authToken,
         model: decision.selectedModel,
         requiredTokens,
         now,

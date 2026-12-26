@@ -17,6 +17,11 @@ import {
   resolveInferenceStateDir,
   tryChmod,
 } from "./inference-state.js";
+import {
+  applyIssueMetadataToLease,
+  resolveSeatLeaseIssueMetadata,
+  type IssueMetadataFetch,
+} from "./issue-metadata.js";
 
 export interface SeatSlot {
   host: string;
@@ -107,6 +112,12 @@ export interface SelectLocalSeatInput {
   agentId?: string;
   agentName?: string;
   issueId?: string;
+  issueIdentifier?: string | null;
+  issueTitle?: string | null;
+  projectName?: string | null;
+  apiBaseUrl?: string;
+  authToken?: string;
+  fetchImpl?: IssueMetadataFetch;
   model?: string;
   pid?: number;
   ttlSeconds?: number;
@@ -336,6 +347,17 @@ export async function selectLocalSeat(input: SelectLocalSeatInput = {}): Promise
   const drain = readDrainState({ stateDir, now, warn: input.warn });
   const acquire = input.acquire === true;
   const logDecision = input.logDecision !== false;
+  const issueMetadata = acquire
+    ? await resolveSeatLeaseIssueMetadata({
+        issueId: input.issueId,
+        issueIdentifier: input.issueIdentifier,
+        issueTitle: input.issueTitle,
+        projectName: input.projectName,
+        apiBaseUrl: input.apiBaseUrl,
+        authToken: input.authToken,
+        fetchImpl: input.fetchImpl,
+      })
+    : {};
 
   return withOccupancyLock(stateDir, () => {
     let acquiredLease: SeatLease | null = null;
@@ -400,6 +422,7 @@ export async function selectLocalSeat(input: SelectLocalSeatInput = {}): Promise
               : DEFAULT_LEASE_TTL_SECONDS,
         };
         if (input.issueId && input.issueId.trim()) lease.issueId = input.issueId.trim();
+        applyIssueMetadataToLease(lease, issueMetadata);
         kept.push(lease);
         writeOccupancyUnlocked(stateDir, { leases: kept });
         acquiredLease = lease;

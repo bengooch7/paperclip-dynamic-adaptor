@@ -292,6 +292,9 @@ export async function acquire128kSeat(input: {
   agentId?: string;
   agentName?: string;
   issueId?: string;
+  issueIdentifier?: string | null;
+  issueTitle?: string | null;
+  projectName?: string | null;
   pid?: number;
   stateDir?: string;
   now?: Date;
@@ -320,6 +323,9 @@ export async function acquire128kSeat(input: {
     agentId: input.agentId,
     agentName: input.agentName,
     issueId: input.issueId,
+    issueIdentifier: input.issueIdentifier,
+    issueTitle: input.issueTitle,
+    projectName: input.projectName,
     pid: input.pid,
     stateDir: input.stateDir,
     now: input.now,
@@ -437,6 +443,9 @@ export async function planThrashEscalation(input: {
   agentId?: string;
   agentName?: string;
   issueId?: string;
+  issueIdentifier?: string | null;
+  issueTitle?: string | null;
+  projectName?: string | null;
   pid?: number;
   stateDir?: string;
   now?: Date;
@@ -454,6 +463,9 @@ export async function planThrashEscalation(input: {
       agentId: input.agentId,
       agentName: input.agentName,
       issueId: input.issueId,
+      issueIdentifier: input.issueIdentifier,
+      issueTitle: input.issueTitle,
+      projectName: input.projectName,
       pid: input.pid,
       stateDir: input.stateDir,
       now: input.now,
