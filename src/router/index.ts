@@ -1,6 +1,32 @@
 export { mergeSensitivity, readCardClassification, resolveJobProfile } from "./classification-store.js";
 export { appendDecisionLog } from "./decision-log.js";
 export type { DecisionLogEntry } from "./decision-log.js";
+export {
+  DEFAULT_FLOW_TRACE_MAX_ARCHIVES,
+  DEFAULT_FLOW_TRACE_MAX_BYTES,
+  FLOW_TRACE_FILE_NAME,
+  FLOW_TRACE_PATH_ENV,
+  FLOW_TRACE_SCHEMA_VERSION,
+  appendFlowTraceEvent,
+  createFlowDecisionId,
+  deriveModelFamily,
+  emitCompactionEscalationTrace,
+  emitRouteDecisionTrace,
+  emitRunOutcomeTrace,
+  emitSeatLeaseTrace,
+  flushFlowTraceWrites,
+  resolveFlowTracePath,
+  sanitizeFlowTraceEvent,
+} from "./flow-trace.js";
+export type {
+  CompactionEscalationTraceEvent,
+  FlowTraceEvent,
+  FlowTraceStep,
+  FlowTraceWriterOptions,
+  RouteDecisionTraceEvent,
+  RunOutcomeTraceEvent,
+  SeatLeaseTraceEvent,
+} from "./flow-trace.js";
 export { parseDynamicRouterConfig, resolveDynamicRoute } from "./dispatch.js";
 export type { DynamicRouteOutcome, DynamicRouterAdapterConfig } from "./dispatch.js";
 export { isHostDrained, readDrainState } from "./drain.js";
@@ -17,7 +43,7 @@ export {
   resolveSeatLadder,
   selectLocalSeat,
 } from "./local-seat.js";
-export type { LocalSeatDecision, LocalSeatHostConfig, SeatSlot } from "./local-seat.js";
+export type { LocalSeatDecision, LocalSeatEvalStep, LocalSeatHostConfig, SeatSlot } from "./local-seat.js";
 export {
   acquireSeatLease,
   readOccupancy,

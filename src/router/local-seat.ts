@@ -66,6 +66,16 @@ export interface SeatSkipSummary {
   unknownHost: string[];
 }
 
+export interface LocalSeatEvalStep {
+  gate: string;
+  target: string;
+  result: string;
+  reason: string;
+  score?: number;
+  freeSeats?: number;
+  tokPerSec?: number;
+}
+
 export interface LocalSeatDecision {
   ok: boolean;
   selectedHost: string | null;
@@ -75,6 +85,7 @@ export interface LocalSeatDecision {
   lease: SeatLease | null;
   skipped: SeatSkipSummary;
   drainWarning: string | null;
+  steps: LocalSeatEvalStep[];
 }
 
 export interface LocalSeatDecisionLogEntry {
@@ -243,37 +254,65 @@ function pickSeat(input: {
   drain: DrainReadResult;
   now: Date;
   requiredTokens?: number;
-}): { slot: SeatSlot | null; host: LocalSeatHostConfig | null; skipped: SeatSkipSummary; reason: string } {
+}): {
+  slot: SeatSlot | null;
+  host: LocalSeatHostConfig | null;
+  skipped: SeatSkipSummary;
+  reason: string;
+  steps: LocalSeatEvalStep[];
+} {
   const skipped = emptySkipSummary();
+  const steps: LocalSeatEvalStep[] = [];
   const byId = new Map(input.hosts.map((host) => [host.id, host]));
+
+  const record = (slot: SeatSlot, result: string, reason: string, host?: LocalSeatHostConfig) => {
+    const step: LocalSeatEvalStep = {
+      gate: "seat-ladder",
+      target: formatSeatSlot(slot),
+      result,
+      reason,
+    };
+    if (host && Number.isFinite(Number(host.openSeats))) step.freeSeats = Number(host.openSeats);
+    steps.push(step);
+  };
 
   for (const slot of input.ladder) {
     const host = byId.get(slot.host);
     if (!host) {
       pushUnique(skipped.unknownHost, slot.host);
+      record(slot, "skip", "unknown-host");
       continue;
     }
     if (!hostIsHealthy(host)) {
       pushUnique(skipped.unhealthy, host.id);
+      record(slot, "skip", "unhealthy", host);
       continue;
     }
     if (isHostDrained(host.id, input.drain, input.now)) {
       pushUnique(skipped.drained, host.id);
+      record(slot, "skip", "drained", host);
       continue;
     }
     if (!hostFitsContext(host, input.requiredTokens)) {
       pushUnique(skipped.contextCap, host.id);
+      record(slot, "skip", "context-cap", host);
       continue;
     }
-    if (slot.seat > hostSeatCount(host)) continue;
+    if (slot.seat > hostSeatCount(host)) {
+      record(slot, "skip", "seat-out-of-range", host);
+      continue;
+    }
     if (Number.isInteger(host.totalSeats) && Number(host.totalSeats) > 0 && slot.seat > Number(host.totalSeats)) {
+      record(slot, "skip", "seat-out-of-range", host);
       continue;
     }
     if (input.leased.has(seatKey(slot.host, slot.seat))) {
       pushUnique(skipped.occupied, formatSeatSlot(slot));
+      record(slot, "skip", "occupied", host);
       continue;
     }
-    return { slot, host, skipped, reason: "ranked-ladder" };
+    record(slot, "selected", "ranked-ladder", host);
+    return { slot, host, skipped, reason: "ranked-ladder", steps };
   }
 
   const drainedOnly =
@@ -285,6 +324,7 @@ function pickSeat(input: {
     host: null,
     skipped,
     reason: drainedOnly ? "all-drained" : "no-seat",
+    steps,
   };
 }
 
@@ -312,6 +352,7 @@ export async function selectLocalSeat(input: SelectLocalSeatInput = {}): Promise
           lease: null,
           skipped: emptySkipSummary(),
           drainWarning: drain.warning,
+          steps: [{ gate: "occupancy", target: "ledger", result: "fail", reason: "occupancy-malformed" }],
         };
         if (logDecision) {
           appendDecisionLog(stateDir, {
@@ -375,6 +416,7 @@ export async function selectLocalSeat(input: SelectLocalSeatInput = {}): Promise
         lease,
         skipped: picked.skipped,
         drainWarning: drain.warning,
+        steps: picked.steps,
       };
 
       if (logDecision) {

@@ -8,6 +8,7 @@ export interface ParsedGrokJsonl {
   errorMessage: string | null;
   stopReason: string | null;
   requestId: string | null;
+  model: string | null;
   inputTokens: number;
   outputTokens: number;
   cachedInputTokens: number;
@@ -34,7 +35,13 @@ export function parseGrokJsonl(stdout: string): ParsedGrokJsonl {
   let sessionId: string | null = null;
   let stopReason: string | null = null;
   let requestId: string | null = null;
+  let model: string | null = null;
   let errorMessage: string | null = null;
+
+  const takeModel = (value: unknown) => {
+    const next = asString(value, "").trim();
+    if (next) model = next;
+  };
   let inputTokens = 0;
   let outputTokens = 0;
   let cachedInputTokens = 0;
@@ -51,6 +58,7 @@ export function parseGrokJsonl(stdout: string): ParsedGrokJsonl {
     if (!event) continue;
 
     const type = asString(event.type, "").trim();
+    takeModel(event.model ?? event.modelId ?? event.resolvedModel);
     if (type === "thought") {
       const text = asString(event.data, "");
       if (text) thoughtParts.push(applyTurnBoundary(thoughtBoundary, text));
@@ -67,6 +75,7 @@ export function parseGrokJsonl(stdout: string): ParsedGrokJsonl {
       sessionId = asString(event.sessionId, "").trim() || sessionId;
       stopReason = asString(event.stopReason, "").trim() || stopReason;
       requestId = asString(event.requestId, "").trim() || requestId;
+      takeModel(event.model ?? event.modelId ?? event.resolvedModel);
       const usage = parseObject(event.usage);
       inputTokens = asNumber(usage.input_tokens, inputTokens);
       outputTokens = asNumber(usage.output_tokens, outputTokens);
@@ -91,6 +100,7 @@ export function parseGrokJsonl(stdout: string): ParsedGrokJsonl {
     errorMessage,
     stopReason,
     requestId,
+    model,
     inputTokens,
     outputTokens,
     cachedInputTokens,
