@@ -50,9 +50,14 @@ Emitted once per active `resolveDynamicRoute()` evaluation, including per-step g
 | `model` | string, optional | Selected/configured model at decision time |
 | `reason` | short code | First segment of the router reason (`highest-score`, `no-local-seat`, …) |
 | `priority` | string, optional | `low` \| `medium` \| `high` \| `critical` |
+| `workType` | string, optional | Classification work type (`ops`, `build`, `research`, …) |
+| `size` | string, optional | Classification size (`light`, `general`, `deep`, `extreme`) |
+| `sensitivity` | string, optional | Classification sensitivity (`no`, `unknown`, `yes`) |
 | `requiredContextTokens` | finite number, optional | Classification/profile token estimate |
 | `selectedScore` | finite number, optional | Winning provider `finalScore` |
 | `steps` | array, optional | Ordered compact gate/ladder records, max 64 |
+
+GULP Column 0 ("Inputs / Classification") reads the optional top-level `workType`, `size`, and `sensitivity` strings on `route_decision`. These fields are metadata-only and are omitted when the resolved profile value fails the short-code allowlist.
 
 ### `steps[]` (heat-map columns)
 
