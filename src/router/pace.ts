@@ -1,3 +1,15 @@
+import { randomBytes } from "node:crypto";
+import {
+  closeSync,
+  constants,
+  fsyncSync,
+  openSync,
+  renameSync,
+  unlinkSync,
+  writeSync,
+} from "node:fs";
+import path from "node:path";
+import { resolveGrokPacePath, STATE_FILE_MODE, tryChmod } from "./inference-state.js";
 import type {
   AgentRoutingOverrides,
   PaceEvaluation,
@@ -7,10 +19,125 @@ import type {
 } from "./types.js";
 
 const MS_PER_DAY = 86_400_000;
+export const GROK_PACE_SNAPSHOT_VERSION = 1;
+export const GROK_PACE_WRITE_COALESCE_MS = 5000;
+export const GROK_PACE_MULTIPLIER_MIN = 0;
+export const GROK_PACE_MULTIPLIER_MAX = 2;
+
+export interface GrokPaceSnapshot {
+  version: 1;
+  paceMultiplier: number;
+  reason: string;
+  readAt: string;
+  poolSnapshotReadAt: string;
+}
+
+interface LastGrokPaceWrite {
+  path: string;
+  paceMultiplier: number;
+  reason: string;
+  poolSnapshotReadAt: string;
+  writtenAtMs: number;
+}
+
+let lastGrokPaceWrite: LastGrokPaceWrite | null = null;
 
 function clamp(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return min;
   return Math.max(min, Math.min(max, value));
+}
+
+export function clampPaceMultiplier(value: number): number {
+  return clamp(value, GROK_PACE_MULTIPLIER_MIN, GROK_PACE_MULTIPLIER_MAX);
+}
+
+export function resetGrokPaceExportState(): void {
+  lastGrokPaceWrite = null;
+}
+
+function atomicWriteGrokPace(filePath: string, snapshot: GrokPaceSnapshot): void {
+  const dir = path.dirname(filePath);
+  const tmpPath = path.join(
+    dir,
+    `.grok-pace.json.tmp.${process.pid}.${randomBytes(8).toString("hex")}`,
+  );
+  const payload = `${JSON.stringify(snapshot, null, 2)}\n`;
+  let fd: number | undefined;
+  try {
+    fd = openSync(
+      tmpPath,
+      constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
+      STATE_FILE_MODE,
+    );
+    writeSync(fd, payload, undefined, "utf8");
+    fsyncSync(fd);
+  } catch (err) {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+      fd = undefined;
+    }
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // tmp may not exist
+    }
+    throw err;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+  tryChmod(tmpPath, STATE_FILE_MODE);
+  renameSync(tmpPath, filePath);
+}
+
+/**
+ * Best-effort, non-secret Grok pace snapshot for MDR's usage speedometer.
+ * Never throws. Never chown/chgrp. Coalesces unchanged writes within 5s.
+ */
+export function exportGrokPaceSnapshot(input: {
+  paceMultiplier: number;
+  reason: string;
+  readAt: string;
+  poolSnapshotReadAt?: string | null;
+  nowMs?: number;
+  filePath?: string;
+}): boolean {
+  try {
+    const filePath = input.filePath ?? resolveGrokPacePath();
+    const snapshot: GrokPaceSnapshot = {
+      version: GROK_PACE_SNAPSHOT_VERSION,
+      paceMultiplier: clampPaceMultiplier(input.paceMultiplier),
+      reason: typeof input.reason === "string" ? input.reason : "",
+      readAt: typeof input.readAt === "string" && input.readAt ? input.readAt : new Date().toISOString(),
+      poolSnapshotReadAt:
+        typeof input.poolSnapshotReadAt === "string" ? input.poolSnapshotReadAt : "",
+    };
+    const nowMs = Number.isFinite(Number(input.nowMs)) ? Number(input.nowMs) : Date.now();
+    if (
+      lastGrokPaceWrite &&
+      lastGrokPaceWrite.path === filePath &&
+      lastGrokPaceWrite.paceMultiplier === snapshot.paceMultiplier &&
+      lastGrokPaceWrite.reason === snapshot.reason &&
+      lastGrokPaceWrite.poolSnapshotReadAt === snapshot.poolSnapshotReadAt &&
+      nowMs - lastGrokPaceWrite.writtenAtMs <= GROK_PACE_WRITE_COALESCE_MS
+    ) {
+      return false;
+    }
+    atomicWriteGrokPace(filePath, snapshot);
+    lastGrokPaceWrite = {
+      path: filePath,
+      paceMultiplier: snapshot.paceMultiplier,
+      reason: snapshot.reason,
+      poolSnapshotReadAt: snapshot.poolSnapshotReadAt,
+      writtenAtMs: nowMs,
+    };
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function parseMs(iso: string | null | undefined): number | null {

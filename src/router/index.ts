@@ -32,9 +32,21 @@ export type { DynamicRouteOutcome, DynamicRouterAdapterConfig } from "./dispatch
 export { isHostDrained, readDrainState } from "./drain.js";
 export type { DrainReadResult, HostDrainRecord } from "./drain.js";
 export {
+  DEFAULT_GROK_PACE_PATH,
   DEFAULT_INFERENCE_STATE_DIR,
+  GROK_PACE_PATH_ENV,
+  resolveGrokPacePath,
   resolveInferenceStateDir,
 } from "./inference-state.js";
+export {
+  ISSUE_METADATA_LOOKUP_TIMEOUT_MS,
+  ISSUE_TITLE_MAX_CHARS,
+  extractIssueMetadataFromContext,
+  lookupIssueMetadata,
+  resolveSeatLeaseIssueMetadata,
+  sanitizeIssueTitle,
+} from "./issue-metadata.js";
+export type { SeatLeaseIssueMetadata } from "./issue-metadata.js";
 export {
   DEFAULT_HOST_SEAT_COUNTS,
   DEFAULT_SEAT_LADDER,
@@ -51,7 +63,15 @@ export {
 } from "./occupancy.js";
 export type { OccupancyLedger, SeatLease } from "./occupancy.js";
 export { route, selectEffort } from "./engine.js";
-export { computeSubscriptionPaceMultiplier, resolveBoolOverride } from "./pace.js";
+export {
+  GROK_PACE_WRITE_COALESCE_MS,
+  clampPaceMultiplier,
+  computeSubscriptionPaceMultiplier,
+  exportGrokPaceSnapshot,
+  resetGrokPaceExportState,
+  resolveBoolOverride,
+} from "./pace.js";
+export type { GrokPaceSnapshot } from "./pace.js";
 export {
   collectSnapshot,
   probeLocalHost,

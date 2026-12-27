@@ -23,14 +23,18 @@ import {
   type LocalSeatHostConfig,
   type SeatSlot,
 } from "./local-seat.js";
+import { extractIssueMetadataFromContext } from "./issue-metadata.js";
 import { readOccupancy, releaseSeatLease, type SeatLease } from "./occupancy.js";
+import { exportGrokPaceSnapshot } from "./pace.js";
 import { collectSnapshot, readPrivateFile, readRouterPolicy, type LocalHostTarget } from "./probes.js";
 import type {
   AgentRoutingOverrides,
   Decision,
   EffortLevel,
+  PaceEvaluation,
   ProviderEvaluation,
   RouterMode,
+  Snapshot,
 } from "./types.js";
 
 export interface DynamicRouterAdapterConfig {
@@ -213,12 +217,46 @@ export function parseDynamicRouterConfig(raw: unknown): DynamicRouterAdapterConf
   };
 }
 
+const PRIMARY_GROK_SUBSCRIPTION_ID = "x-ultra";
+
+function selectPrimaryGrokPace(pace: PaceEvaluation[] | undefined): PaceEvaluation | null {
+  const list = Array.isArray(pace) ? pace.filter((row) => row && typeof row.providerId === "string") : [];
+  if (list.length === 0) return null;
+  return list.find((row) => row.providerId === PRIMARY_GROK_SUBSCRIPTION_ID) ?? list[0] ?? null;
+}
+
+function exportPrimaryGrokPaceSnapshot(input: {
+  decision: Decision;
+  snapshot: Snapshot;
+  now: Date;
+  overrides?: AgentRoutingOverrides;
+}): void {
+  // A per-agent ignorePace override must not reset the global speedometer to 1.00.
+  if (input.overrides?.ignorePace === true) return;
+  const primary = selectPrimaryGrokPace(input.decision.pace);
+  if (!primary) return;
+  const reading = (Array.isArray(input.snapshot.subscriptions) ? input.snapshot.subscriptions : []).find(
+    (row) => row && row.id === primary.providerId,
+  );
+  exportGrokPaceSnapshot({
+    paceMultiplier: primary.multiplier,
+    reason: primary.reason,
+    readAt: input.now.toISOString(),
+    poolSnapshotReadAt: reading?.readAt ?? "",
+  });
+}
+
 function extractIssueId(context: unknown): string {
   if (!context || typeof context !== "object" || Array.isArray(context)) return "";
   const ctx = context as Record<string, unknown>;
   for (const key of ["issueId", "taskId", "issueIdentifier", "identifier"]) {
     const val = ctx[key];
     if (typeof val === "string" && val.trim()) return val.trim();
+  }
+  const nested = ctx.issue;
+  if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+    const nestedId = (nested as { id?: unknown }).id;
+    if (typeof nestedId === "string" && nestedId.trim()) return nestedId.trim();
   }
   return "";
 }
@@ -376,6 +414,8 @@ export async function resolveDynamicRoute(input: {
   runId?: string;
   now?: Date;
   fetchImpl?: FetchLike;
+  apiBaseUrl?: string;
+  authToken?: string;
 }): Promise<DynamicRouteOutcome> {
   const safeConfig =
     input.config && typeof input.config === "object" && !Array.isArray(input.config)
@@ -394,6 +434,7 @@ export async function resolveDynamicRoute(input: {
 
   const now = input.now instanceof Date ? input.now : new Date();
   const issueId = extractIssueId(safeContext);
+  const issueMetadata = extractIssueMetadataFromContext(safeContext);
   const jobId = issueId || input.agentId || "unknown-job";
   const decisionId = createFlowDecisionId();
   const runId = typeof input.runId === "string" && input.runId.trim() ? input.runId.trim() : undefined;
@@ -456,6 +497,12 @@ export async function resolveDynamicRoute(input: {
   }
 
   let decision = route(job, snapshot, policy, now, classification);
+  exportPrimaryGrokPaceSnapshot({
+    decision,
+    snapshot,
+    now,
+    overrides: parsed.overrides,
+  });
   const cooldownMs = Math.max(0, Math.floor(Number(policy.cooldownMs ?? 60_000)));
   const fallbackPrecedence = Array.isArray(policy.fallbackPrecedence) ? policy.fallbackPrecedence : [];
   const localOnly = isLocalOnlyTask({
@@ -491,6 +538,9 @@ export async function resolveDynamicRoute(input: {
       agentId: input.agentId,
       agentName: input.agentName,
       issueId: issueId || undefined,
+      issueIdentifier: issueMetadata.issueIdentifier,
+      issueTitle: issueMetadata.issueTitle,
+      projectName: issueMetadata.projectName,
       model: decision.selectedModel,
       requiredTokens,
       now,
@@ -578,6 +628,11 @@ export async function resolveDynamicRoute(input: {
         agentId: input.agentId,
         agentName: input.agentName,
         issueId: issueId || undefined,
+        issueIdentifier: issueMetadata.issueIdentifier,
+        issueTitle: issueMetadata.issueTitle,
+        projectName: issueMetadata.projectName,
+        apiBaseUrl: input.apiBaseUrl,
+        authToken: input.authToken,
         model: decision.selectedModel,
         requiredTokens,
         now,

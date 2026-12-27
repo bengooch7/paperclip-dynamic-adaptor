@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { resolveDynamicRoute } from "./dispatch.js";
+import { resetGrokPaceExportState } from "./pace.js";
 
 const NOW = new Date("2026-12-22T20:00:00.000Z");
 
@@ -81,17 +82,26 @@ function writeFixtureFiles(dir: string) {
 
 describe("resolveDynamicRoute", () => {
   let previousStateDir: string | undefined;
+  let previousPacePath: string | undefined;
   let stateDir = "";
+  let pacePath = "";
 
   beforeEach(() => {
     previousStateDir = process.env.PAPERCLIP_INFERENCE_STATE_DIR;
+    previousPacePath = process.env.GROK_PACE_PATH;
     stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "dispatch-inference-"));
+    pacePath = path.join(stateDir, "grok-pace.json");
     process.env.PAPERCLIP_INFERENCE_STATE_DIR = stateDir;
+    process.env.GROK_PACE_PATH = pacePath;
+    resetGrokPaceExportState();
   });
 
   afterEach(() => {
     if (previousStateDir === undefined) delete process.env.PAPERCLIP_INFERENCE_STATE_DIR;
     else process.env.PAPERCLIP_INFERENCE_STATE_DIR = previousStateDir;
+    if (previousPacePath === undefined) delete process.env.GROK_PACE_PATH;
+    else process.env.GROK_PACE_PATH = previousPacePath;
+    resetGrokPaceExportState();
     fs.rmSync(stateDir, { recursive: true, force: true });
   });
 
@@ -932,6 +942,209 @@ describe("resolveDynamicRoute", () => {
           expect(outcome.decision.providerKind).toBe("credits");
         }
       }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("copies optional issue metadata from dispatch context onto the seat lease", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dispatch-meta-"));
+    try {
+      const files = writeFixtureFiles(dir);
+      const keyPath = path.join(dir, "local-node.key");
+      fs.writeFileSync(keyPath, "local-test-token-value-12345\n", { mode: 0o600 });
+      const healthyFetch = async (url: string) => {
+        if (url.endsWith("/v1/models")) {
+          return { ok: true, status: 200, json: async () => ({ data: [] }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ id: 0, n_ctx: 65536, is_processing: false, predicted_per_second: 80 }],
+        };
+      };
+      const outcome = await resolveDynamicRoute({
+        config: {
+          dynamicRouter: {
+            enabled: true,
+            enforce: true,
+            mode: "smart",
+            ...files,
+            localHosts: [
+              {
+                id: "node-1",
+                endpoint: "http://127.0.0.1:8080/v1",
+                model: "local-node-1",
+                command: "local-grok-wrapper",
+                endpointEnv: "GROK_MODELS_BASE_URL",
+              },
+            ],
+          },
+        },
+        context: {
+          issueId: "issue-1",
+          issueIdentifier: "GOO-3566",
+          title: "Context title",
+          projectName: "CCOE Dashboard",
+        },
+        now: NOW,
+        fetchImpl: healthyFetch,
+      });
+      expect(outcome.active && outcome.enforce && !outcome.blocked).toBe(true);
+      if (outcome.active && outcome.enforce && !outcome.blocked) {
+        expect(outcome.seatLease?.issueIdentifier).toBe("GOO-3566");
+        expect(outcome.seatLease?.issueTitle).toBe("Context title");
+        expect(outcome.seatLease?.projectName).toBe("CCOE Dashboard");
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("writes grok-pace.json for the primary subscription and prefers x-ultra", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dispatch-pace-"));
+    try {
+      const policyPath = path.join(dir, "policy.json");
+      const subscriptionsPath = path.join(dir, "subscriptions.json");
+      fs.writeFileSync(
+        policyPath,
+        JSON.stringify({
+          providers: [
+            { id: "sub-primary", kind: "subscription", botSharePercent: 30, safetyBufferPercent: 10 },
+            { id: "x-ultra", kind: "subscription", botSharePercent: 30, safetyBufferPercent: 10 },
+          ],
+          fallbackPrecedence: ["x-ultra", "sub-primary"],
+          maxReadingAgeMs: 900_000,
+          maxTokPerSecAgeMs: 300_000,
+          minHighPriorityTokPerSec: 0,
+          localTrajectoryFactor: 1.5,
+          localTurnOverheadTokens: 500,
+          sensitiveLocalBoost: 0,
+          useExtraCredits: true,
+          ignorePace: false,
+          ignoreReserve: false,
+          defaultBotSharePercent: 30,
+          defaultSafetyBufferPercent: 10,
+          defaultExtraCreditsMultiplier: 1,
+          maxTurnBudget: 60,
+          maxRetries: 2,
+          cooldownMs: 60_000,
+          variables: [],
+          effortRules: [],
+        }),
+        { mode: 0o600 },
+      );
+      fs.writeFileSync(
+        subscriptionsPath,
+        JSON.stringify([
+          {
+            id: "sub-primary",
+            readAt: "2026-12-22T19:50:00.000Z",
+            cycleStart: "2026-12-19T20:00:00.000Z",
+            remainingPercent: 40,
+            botUsedPercent: 10,
+          },
+          {
+            id: "x-ultra",
+            readAt: "2026-12-22T19:58:00.000Z",
+            cycleStart: "2026-12-19T20:00:00.000Z",
+            remainingPercent: 80,
+            botUsedPercent: 10,
+          },
+        ]),
+        { mode: 0o600 },
+      );
+
+      const outcome = await resolveDynamicRoute({
+        config: {
+          dynamicRouter: {
+            enabled: true,
+            enforce: false,
+            mode: "smart",
+            policyPath,
+            subscriptionsPath,
+          },
+        },
+        context: { issueId: "issue-pace" },
+        now: NOW,
+      });
+      expect(outcome.active).toBe(true);
+      expect(fs.existsSync(pacePath)).toBe(true);
+      const parsed = JSON.parse(fs.readFileSync(pacePath, "utf8")) as Record<string, unknown>;
+      expect(parsed.version).toBe(1);
+      expect(parsed.poolSnapshotReadAt).toBe("2026-12-22T19:58:00.000Z");
+      expect(parsed.readAt).toBe(NOW.toISOString());
+      expect(typeof parsed.paceMultiplier).toBe("number");
+      expect(parsed.reason).not.toBe("ignore-pace");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("skips grok-pace.json writes when a per-agent ignorePace override is active", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dispatch-pace-ignore-"));
+    try {
+      const policyPath = path.join(dir, "policy.json");
+      const subscriptionsPath = path.join(dir, "subscriptions.json");
+      fs.writeFileSync(
+        policyPath,
+        JSON.stringify({
+          providers: [{ id: "x-ultra", kind: "subscription", botSharePercent: 30, safetyBufferPercent: 10 }],
+          fallbackPrecedence: ["x-ultra"],
+          maxReadingAgeMs: 900_000,
+          maxTokPerSecAgeMs: 300_000,
+          minHighPriorityTokPerSec: 0,
+          localTrajectoryFactor: 1.5,
+          localTurnOverheadTokens: 500,
+          sensitiveLocalBoost: 0,
+          useExtraCredits: true,
+          ignorePace: false,
+          ignoreReserve: false,
+          defaultBotSharePercent: 30,
+          defaultSafetyBufferPercent: 10,
+          defaultExtraCreditsMultiplier: 1,
+          maxTurnBudget: 60,
+          maxRetries: 2,
+          cooldownMs: 60_000,
+          variables: [],
+          effortRules: [],
+        }),
+        { mode: 0o600 },
+      );
+      fs.writeFileSync(
+        subscriptionsPath,
+        JSON.stringify([
+          {
+            id: "x-ultra",
+            readAt: "2026-12-22T19:58:00.000Z",
+            cycleStart: "2026-12-19T20:00:00.000Z",
+            remainingPercent: 80,
+            botUsedPercent: 10,
+          },
+        ]),
+        { mode: 0o600 },
+      );
+
+      const outcome = await resolveDynamicRoute({
+        config: {
+          dynamicRouter: {
+            enabled: true,
+            enforce: false,
+            mode: "smart",
+            policyPath,
+            subscriptionsPath,
+            overrides: { ignorePace: true },
+          },
+        },
+        context: { issueId: "issue-pace-ignore" },
+        now: NOW,
+      });
+      expect(outcome.active).toBe(true);
+      if (outcome.active) {
+        expect(outcome.decision.pace[0]?.reason).toBe("ignore-pace");
+        expect(outcome.decision.pace[0]?.multiplier).toBe(1);
+      }
+      expect(fs.existsSync(pacePath)).toBe(false);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

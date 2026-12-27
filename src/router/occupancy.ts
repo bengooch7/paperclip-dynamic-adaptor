@@ -10,6 +10,13 @@ import {
   resolveInferenceStateDir,
   tryChmod,
 } from "./inference-state.js";
+import {
+  applyIssueMetadataToLease,
+  resolveSeatLeaseIssueMetadata,
+  sanitizeIssueTitle,
+  stripAsciiControlChars,
+  type IssueMetadataFetch,
+} from "./issue-metadata.js";
 
 export interface SeatLease {
   host: string;
@@ -19,6 +26,9 @@ export interface SeatLease {
   agentName: string;
   jobId: string;
   issueId?: string;
+  issueIdentifier?: string | null;
+  issueTitle?: string | null;
+  projectName?: string | null;
   model: string;
   startedAt: string;
   ttlSeconds: number;
@@ -63,7 +73,35 @@ function asLease(raw: unknown): SeatLease | null {
     ttlSeconds,
   };
   if (typeof obj.issueId === "string" && obj.issueId.trim()) lease.issueId = obj.issueId.trim();
+  applyParsedIssueMetadata(lease, obj);
   return lease;
+}
+
+function sanitizeOptionalLabel(raw: unknown): string | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (typeof raw !== "string") return undefined;
+  const cleaned = stripAsciiControlChars(raw).trim();
+  return cleaned ? cleaned : null;
+}
+
+function applyParsedIssueMetadata(lease: SeatLease, obj: Record<string, unknown>): void {
+  if ("issueIdentifier" in obj) {
+    const value = sanitizeOptionalLabel(obj.issueIdentifier);
+    if (value !== undefined) lease.issueIdentifier = value;
+  }
+  if ("issueTitle" in obj) {
+    if (obj.issueTitle === null) lease.issueTitle = null;
+    else {
+      const title = sanitizeIssueTitle(obj.issueTitle);
+      if (title) lease.issueTitle = title;
+      else if (typeof obj.issueTitle === "string") lease.issueTitle = null;
+    }
+  }
+  if ("projectName" in obj) {
+    const value = sanitizeOptionalLabel(obj.projectName);
+    if (value !== undefined) lease.projectName = value;
+  }
 }
 
 function parseLeaseList(list: unknown[]): OccupancyLedger | null {
@@ -202,6 +240,12 @@ export interface AcquireLeaseInput {
   agentName?: string;
   jobId?: string;
   issueId?: string;
+  issueIdentifier?: string | null;
+  issueTitle?: string | null;
+  projectName?: string | null;
+  apiBaseUrl?: string;
+  authToken?: string;
+  fetchImpl?: IssueMetadataFetch;
   model?: string;
   ttlSeconds?: number;
   now?: Date;
@@ -211,6 +255,15 @@ export interface AcquireLeaseInput {
 export async function acquireSeatLease(input: AcquireLeaseInput): Promise<SeatLease> {
   const stateDir = input.stateDir ?? resolveInferenceStateDir();
   const now = input.now instanceof Date ? input.now : new Date();
+  const metadata = await resolveSeatLeaseIssueMetadata({
+    issueId: input.issueId,
+    issueIdentifier: input.issueIdentifier,
+    issueTitle: input.issueTitle,
+    projectName: input.projectName,
+    apiBaseUrl: input.apiBaseUrl,
+    authToken: input.authToken,
+    fetchImpl: input.fetchImpl,
+  });
   const lease: SeatLease = {
     host: input.host,
     seat: input.seat,
@@ -226,6 +279,7 @@ export async function acquireSeatLease(input: AcquireLeaseInput): Promise<SeatLe
         : DEFAULT_LEASE_TTL_SECONDS,
   };
   if (input.issueId && input.issueId.trim()) lease.issueId = input.issueId.trim();
+  applyIssueMetadataToLease(lease, metadata);
 
   return withOccupancyLock(stateDir, () => {
     const loaded = readOccupancyUnlocked(stateDir);
