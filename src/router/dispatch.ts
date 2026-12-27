@@ -1,4 +1,5 @@
-import { readCardClassification } from "./classification-store.js";
+import { readCardClassification, resolveJobProfile } from "./classification-store.js";
+import { isLocalOnlyTask } from "./context-escalation.js";
 import { appendDecisionLog } from "./decision-log.js";
 import { readDrainState } from "./drain.js";
 import { route } from "./engine.js";
@@ -24,7 +25,13 @@ import {
 } from "./local-seat.js";
 import { readOccupancy, releaseSeatLease, type SeatLease } from "./occupancy.js";
 import { collectSnapshot, readPrivateFile, readRouterPolicy, type LocalHostTarget } from "./probes.js";
-import type { AgentRoutingOverrides, Decision, EffortLevel, RouterMode } from "./types.js";
+import type {
+  AgentRoutingOverrides,
+  Decision,
+  EffortLevel,
+  ProviderEvaluation,
+  RouterMode,
+} from "./types.js";
 
 export interface DynamicRouterAdapterConfig {
   enabled: boolean;
@@ -256,6 +263,64 @@ function emitExpiredLeaseTraces(pruned: SeatLease[]): void {
   }
 }
 
+function pickEligibleCloudProvider(
+  evaluations: ProviderEvaluation[],
+  fallbackPrecedence: string[],
+): ProviderEvaluation | null {
+  const eligible = (Array.isArray(evaluations) ? evaluations : []).filter(
+    (row) => row && row.kind !== "local" && row.mask === 1,
+  );
+  const scored = eligible
+    .filter((row) => row.finalScore > 0)
+    .sort((a, b) => {
+      if (b.finalScore !== a.finalScore) return b.finalScore - a.finalScore;
+      const ai = fallbackPrecedence.indexOf(a.id);
+      const bi = fallbackPrecedence.indexOf(b.id);
+      return (ai === -1 ? Number.MAX_SAFE_INTEGER : ai) - (bi === -1 ? Number.MAX_SAFE_INTEGER : bi);
+    });
+  if (scored[0]) return scored[0];
+  for (const id of fallbackPrecedence) {
+    const candidate = eligible.find((row) => row.id === id);
+    if (candidate) return candidate;
+  }
+  return eligible[0] ?? null;
+}
+
+function decisionAfterLocalSeatMiss(input: {
+  decision: Extract<Decision, { kind: "run" }>;
+  seatReason: string;
+  localOnly: boolean;
+  cooldownMs: number;
+  fallbackPrecedence: string[];
+}): Decision {
+  const waitReason = input.seatReason === "all-drained" ? "local-hosts-drained" : "no-local-seat";
+  if (!input.localOnly) {
+    const cloud = pickEligibleCloudProvider(input.decision.evaluations, input.fallbackPrecedence);
+    if (cloud) {
+      return {
+        kind: "run",
+        providerId: cloud.id,
+        providerKind: cloud.kind,
+        effort: input.decision.effort,
+        turnBudget: input.decision.turnBudget,
+        usedFallback: true,
+        reason: `${waitReason};cloud-fallback=${cloud.id}`,
+        evaluations: input.decision.evaluations,
+        pace: input.decision.pace,
+        profile: input.decision.profile,
+      };
+    }
+  }
+  return {
+    kind: "wait",
+    cooldownMs: input.cooldownMs,
+    reason: waitReason,
+    evaluations: input.decision.evaluations,
+    pace: input.decision.pace,
+    profile: input.decision.profile,
+  };
+}
+
 function emitResolvedRouteTrace(input: {
   decisionId: string;
   runId?: string;
@@ -294,6 +359,9 @@ function emitResolvedRouteTrace(input: {
     model: decision.kind === "run" ? decision.selectedModel : undefined,
     reason: decision.reason.split(";")[0] || decision.reason,
     priority: decision.profile.priority,
+    workType: decision.profile.workType,
+    size: decision.profile.size,
+    sensitivity: decision.profile.sensitivity,
     requiredContextTokens: input.requiredContextTokens ?? decision.profile.effectiveEstTokens,
     selectedScore: selectedEval?.finalScore,
     steps: input.steps,
@@ -356,7 +424,25 @@ export async function resolveDynamicRoute(input: {
     contextCap: host.contextCap,
     model: host.model,
   }));
-  const requiredTokens = classification?.estTokens;
+  const retryCount = Number.isFinite(Number(safeContext.routerRetryCount))
+    ? Math.max(0, Math.floor(Number(safeContext.routerRetryCount)))
+    : 0;
+  const previousFailures = Number.isFinite(Number(safeContext.previousFailures))
+    ? Math.max(0, Math.floor(Number(safeContext.previousFailures)))
+    : 0;
+  const job = {
+    id: jobId,
+    mode: parsed.mode,
+    retryCount,
+    previousFailures,
+    overrides: parsed.overrides,
+  };
+  const profile = resolveJobProfile(job, classification, {
+    trajectoryFactor: policy.localTrajectoryFactor,
+    turnOverheadTokens: policy.localTurnOverheadTokens,
+    maxTurnBudget: policy.maxTurnBudget,
+  });
+  const requiredTokens = profile.effectiveEstTokens;
   snapshot.localHosts = applySeatAvailabilityToHosts(
     snapshot.localHosts,
     hostConfigs,
@@ -369,26 +455,17 @@ export async function resolveDynamicRoute(input: {
     snapshot.localHosts = snapshot.localHosts.map((host) => ({ ...host, openSeats: 0, healthy: false }));
   }
 
-  const retryCount = Number.isFinite(Number(safeContext.routerRetryCount))
-    ? Math.max(0, Math.floor(Number(safeContext.routerRetryCount)))
-    : 0;
-  const previousFailures = Number.isFinite(Number(safeContext.previousFailures))
-    ? Math.max(0, Math.floor(Number(safeContext.previousFailures)))
-    : 0;
-
-  let decision = route(
-    {
-      id: jobId,
-      mode: parsed.mode,
-      retryCount,
-      previousFailures,
-      overrides: parsed.overrides,
-    },
-    snapshot,
-    policy,
-    now,
-    classification,
-  );
+  let decision = route(job, snapshot, policy, now, classification);
+  const cooldownMs = Math.max(0, Math.floor(Number(policy.cooldownMs ?? 60_000)));
+  const fallbackPrecedence = Array.isArray(policy.fallbackPrecedence) ? policy.fallbackPrecedence : [];
+  const localOnly = isLocalOnlyTask({
+    config: safeConfig,
+    context: safeContext,
+    env: process.env,
+    routerMode: parsed.mode,
+    classificationsPath: parsed.classificationsPath,
+    issueId: issueId || null,
+  });
 
   const seatHosts: LocalSeatHostConfig[] = snapshot.localHosts.map((reading) => {
     const configured = parsed.localHosts?.find((host) => host.id === reading.id);
@@ -428,15 +505,14 @@ export async function resolveDynamicRoute(input: {
         selectedSeat: seatDecision.selectedSeat ?? undefined,
         reason: `${decision.reason};seat=${seatDecision.selectedHost}/${seatDecision.selectedSeat}`,
       };
-    } else if (parsed.enforce) {
-      decision = {
-        kind: "wait",
-        cooldownMs: Math.max(0, Math.floor(Number(policy.cooldownMs ?? 60_000))),
-        reason: seatDecision.reason === "all-drained" ? "local-hosts-drained" : "no-local-seat",
-        evaluations: decision.evaluations,
-        pace: decision.pace,
-        profile: decision.profile,
-      };
+    } else if (parsed.enforce || !localOnly) {
+      decision = decisionAfterLocalSeatMiss({
+        decision,
+        seatReason: seatDecision.reason,
+        localOnly,
+        cooldownMs,
+        fallbackPrecedence,
+      });
     }
   }
 
@@ -508,14 +584,6 @@ export async function resolveDynamicRoute(input: {
         stateDir,
       });
       if (!leased.ok || !leased.lease || !leased.selectedHost || !leased.selectedSeat) {
-        const waitDecision: Decision = {
-          kind: "wait",
-          cooldownMs: Math.max(0, Math.floor(Number(policy.cooldownMs ?? 60_000))),
-          reason: leased.reason === "all-drained" ? "local-hosts-drained" : "no-local-seat",
-          evaluations: decision.evaluations,
-          pace: decision.pace,
-          profile: decision.profile,
-        };
         emitSeatLeaseTrace({
           decisionId,
           runId,
@@ -525,6 +593,56 @@ export async function resolveDynamicRoute(input: {
           action: "denied",
           reason: leased.reason === "all-drained" ? "all-drained" : "no-seat",
         });
+        const missed = decisionAfterLocalSeatMiss({
+          decision,
+          seatReason: leased.reason,
+          localOnly,
+          cooldownMs,
+          fallbackPrecedence,
+        });
+        if (missed.kind === "run" && missed.providerKind !== "local") {
+          const commandOverride = parsed.providerCommands?.[missed.providerId];
+          const modelOverride = parsed.providerModels?.[missed.providerId] ?? missed.selectedModel;
+          emitResolvedRouteTrace({
+            decisionId,
+            runId,
+            jobId,
+            issueId,
+            agentId: input.agentId,
+            agentName: input.agentName,
+            enforce: true,
+            decision: missed,
+            requiredContextTokens: requiredTokens,
+            steps: [...flowSteps, ...(leased.steps ?? [])],
+            now,
+          });
+          return {
+            active: true,
+            enforce: true,
+            blocked: false,
+            decision: missed,
+            ...(commandOverride ? { commandOverride } : {}),
+            ...(modelOverride ? { modelOverride } : {}),
+            turnBudgetOverride: missed.turnBudget,
+            effortOverride: missed.effort,
+            envOverrides: {
+              PAPERCLIP_DYNAMIC_ROUTER_PROVIDER: missed.providerId,
+              PAPERCLIP_DYNAMIC_ROUTER_PROVIDER_KIND: missed.providerKind,
+            },
+            logLine: formatLogLine(true, missed),
+            decisionId,
+          };
+        }
+        const waitDecision: Decision = missed.kind === "wait"
+          ? missed
+          : {
+              kind: "wait",
+              cooldownMs,
+              reason: leased.reason === "all-drained" ? "local-hosts-drained" : "no-local-seat",
+              evaluations: decision.evaluations,
+              pace: decision.pace,
+              profile: decision.profile,
+            };
         emitResolvedRouteTrace({
           decisionId,
           runId,

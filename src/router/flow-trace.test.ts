@@ -351,6 +351,10 @@ describe("router flow trace", () => {
       const route = rows.find((row) => row.event === "route_decision");
       expect(Array.isArray(route?.steps)).toBe(true);
       expect((route?.steps as unknown[]).length).toBeGreaterThan(0);
+      expect(route?.workType).toBe("ops");
+      expect(route?.size).toBe("light");
+      expect(route?.sensitivity).toBe("no");
+      expect(route?.requiredContextTokens).toBe(24500);
     } finally {
       if (previous === undefined) delete process.env.PAPERCLIP_ROUTER_FLOW_TRACE_PATH;
       else process.env.PAPERCLIP_ROUTER_FLOW_TRACE_PATH = previous;
@@ -544,6 +548,42 @@ describe("router flow trace", () => {
       if (previousState === undefined) delete process.env.PAPERCLIP_INFERENCE_STATE_DIR;
       else process.env.PAPERCLIP_INFERENCE_STATE_DIR = previousState;
     }
+  });
+
+  it("keeps optional route_decision classification metadata and drops unsafe values", () => {
+    const kept = sanitizeFlowTraceEvent({
+      event: "route_decision",
+      decisionId: "dec-class-1",
+      mode: "enforce",
+      outcome: "routed",
+      reason: "highest-score",
+      workType: "ops",
+      size: "light",
+      sensitivity: "no",
+      prompt: "SECRET PROMPT TEXT",
+    });
+    expect(kept).toMatchObject({
+      event: "route_decision",
+      workType: "ops",
+      size: "light",
+      sensitivity: "no",
+    });
+    expect(JSON.stringify(kept)).not.toMatch(/SECRET PROMPT/);
+
+    const dropped = sanitizeFlowTraceEvent({
+      event: "route_decision",
+      decisionId: "dec-class-2",
+      mode: "shadow",
+      outcome: "wait",
+      reason: "no-local-seat",
+      workType: "ops with spaces",
+      size: "light;drop table",
+      sensitivity: "yes please",
+    });
+    expect(dropped).toMatchObject({ event: "route_decision", decisionId: "dec-class-2" });
+    expect(dropped && "workType" in dropped ? dropped.workType : undefined).toBeUndefined();
+    expect(dropped && "size" in dropped ? dropped.size : undefined).toBeUndefined();
+    expect(dropped && "sensitivity" in dropped ? dropped.sensitivity : undefined).toBeUndefined();
   });
 
   it("creates a decision id", () => {

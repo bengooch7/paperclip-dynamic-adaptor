@@ -616,4 +616,324 @@ describe("resolveDynamicRoute", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("selects local seats with trajectory-adjusted effectiveEstTokens, not raw estTokens", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dispatch-effective-tokens-"));
+    try {
+      const files = writeFixtureFiles(dir);
+      const fetchByHost = async (url: string) => {
+        if (url.endsWith("/v1/models")) {
+          return { ok: true, status: 200, json: async () => ({ data: [] }) };
+        }
+        const nCtx = url.includes("8095") ? 131072 : 20000;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ id: 0, n_ctx: nCtx, is_processing: false, predicted_per_second: 80 }],
+        };
+      };
+
+      const outcome = await resolveDynamicRoute({
+        config: {
+          dynamicRouter: {
+            enabled: true,
+            enforce: true,
+            mode: "smart",
+            ...files,
+            seatLadder: ["bluepill/1", "forge/1"],
+            localHosts: [
+              {
+                id: "bluepill",
+                endpoint: "http://127.0.0.1:8101/v1",
+                model: "bluepill-model",
+                seats: 1,
+                contextCap: 20000,
+                command: "bluepill-wrapper",
+              },
+              {
+                id: "forge",
+                endpoint: "http://127.0.0.1:8095/v1",
+                model: "forge-model",
+                seats: 1,
+                contextCap: 131072,
+                command: "forge-wrapper",
+              },
+            ],
+          },
+        },
+        context: { issueId: "issue-1" },
+        now: NOW,
+        fetchImpl: fetchByHost,
+      });
+
+      expect(outcome.active && outcome.enforce && !outcome.blocked).toBe(true);
+      if (outcome.active && outcome.enforce && !outcome.blocked) {
+        expect(outcome.decision.kind).toBe("run");
+        if (outcome.decision.kind === "run") {
+          expect(outcome.decision.profile.baseEstTokens).toBe(8000);
+          expect(outcome.decision.profile.effectiveEstTokens).toBe(24500);
+          expect(outcome.decision.selectedHost?.id).toBe("forge");
+          expect(outcome.seatLease?.host).toBe("forge");
+        }
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to the next eligible cloud provider when local seats are unavailable", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dispatch-cloud-fallback-"));
+    try {
+      const files = writeFixtureFiles(dir);
+      const creditsPath = path.join(dir, "credits.json");
+      fs.writeFileSync(
+        creditsPath,
+        JSON.stringify([{ id: "credits", readAt: NOW.toISOString(), balance: 50 }]),
+        { mode: 0o600 },
+      );
+      fs.writeFileSync(
+        files.classificationsPath,
+        JSON.stringify({
+          version: 1,
+          by_id: {
+            "issue-cloud": {
+              id: "issue-cloud",
+              identifier: "ITEM-CLOUD",
+              contentHash: "c".repeat(64),
+              size: "light",
+              estTokens: 8000,
+              workType: "ops",
+              securityInfra: false,
+              priority: "medium",
+              sensitivity: "no",
+              piiCategories: [],
+              turnBudget: 25,
+              source: "local-llm",
+              classifiedAt: NOW.toISOString(),
+            },
+          },
+        }),
+        { mode: 0o600 },
+      );
+      const healthyFetch = async (url: string) => {
+        if (url.endsWith("/v1/models")) {
+          return { ok: true, status: 200, json: async () => ({ data: [] }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ id: 0, n_ctx: 65536, is_processing: false, predicted_per_second: 80 }],
+        };
+      };
+
+      const outcome = await resolveDynamicRoute({
+        config: {
+          dynamicRouter: {
+            enabled: true,
+            enforce: true,
+            mode: "smart",
+            ...files,
+            creditsPath,
+            seatLadder: ["missing-host/1"],
+            localHosts: [
+              {
+                id: "forge",
+                endpoint: "http://127.0.0.1:8095/v1",
+                model: "forge-model",
+                seats: 1,
+                command: "forge-wrapper",
+              },
+            ],
+            providerModels: { credits: "cloud-model-1" },
+            providerCommands: { credits: "cloud-grok" },
+          },
+        },
+        context: { issueId: "issue-cloud" },
+        now: NOW,
+        fetchImpl: healthyFetch,
+      });
+
+      expect(outcome.active && outcome.enforce && !outcome.blocked).toBe(true);
+      if (outcome.active && outcome.enforce && !outcome.blocked) {
+        expect(outcome.decision.kind).toBe("run");
+        if (outcome.decision.kind === "run") {
+          expect(outcome.decision.providerId).toBe("credits");
+          expect(outcome.decision.providerKind).toBe("credits");
+          expect(outcome.decision.usedFallback).toBe(true);
+          expect(outcome.decision.reason).toContain("cloud-fallback=credits");
+        }
+        expect(outcome.commandOverride).toBe("cloud-grok");
+        expect(outcome.modelOverride).toBe("cloud-model-1");
+        expect(outcome.seatLease).toBeUndefined();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps local-only and sensitive cards waiting when no local seat is available", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dispatch-local-only-wait-"));
+    try {
+      const files = writeFixtureFiles(dir);
+      const creditsPath = path.join(dir, "credits.json");
+      fs.writeFileSync(
+        creditsPath,
+        JSON.stringify([{ id: "credits", readAt: NOW.toISOString(), balance: 50 }]),
+        { mode: 0o600 },
+      );
+      const healthyFetch = async (url: string) => {
+        if (url.endsWith("/v1/models")) {
+          return { ok: true, status: 200, json: async () => ({ data: [] }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ id: 0, n_ctx: 65536, is_processing: false, predicted_per_second: 80 }],
+        };
+      };
+      const localHosts = [
+        {
+          id: "forge",
+          endpoint: "http://127.0.0.1:8095/v1",
+          model: "forge-model",
+          seats: 1,
+          command: "forge-wrapper",
+        },
+      ];
+
+      const localOnly = await resolveDynamicRoute({
+        config: {
+          dynamicRouter: {
+            enabled: true,
+            enforce: true,
+            mode: "local-only",
+            ...files,
+            creditsPath,
+            seatLadder: ["missing-host/1"],
+            localHosts,
+          },
+        },
+        context: { issueId: "issue-1" },
+        now: NOW,
+        fetchImpl: healthyFetch,
+      });
+      expect(localOnly.active && localOnly.enforce && localOnly.blocked).toBe(true);
+      if (localOnly.active && localOnly.enforce && localOnly.blocked) {
+        expect(localOnly.decision.kind).toBe("wait");
+        expect(localOnly.errorCode).toBe("dynamic_router_wait");
+        expect(localOnly.decision.reason).toBe("no-local-seat");
+      }
+
+      const sensitive = await resolveDynamicRoute({
+        config: {
+          dynamicRouter: {
+            enabled: true,
+            enforce: true,
+            mode: "smart",
+            ...files,
+            creditsPath,
+            seatLadder: ["missing-host/1"],
+            localHosts,
+          },
+        },
+        context: { issueId: "issue-1" },
+        now: NOW,
+        fetchImpl: healthyFetch,
+      });
+      expect(sensitive.active && sensitive.enforce && sensitive.blocked).toBe(true);
+      if (sensitive.active && sensitive.enforce && sensitive.blocked) {
+        expect(sensitive.decision.kind).toBe("wait");
+        expect(sensitive.errorCode).toBe("dynamic_router_wait");
+        expect(sensitive.decision.profile.sensitivity).toBe("yes");
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to cloud when every local host is drained and the card may leave the network", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dispatch-drained-fallback-"));
+    try {
+      const files = writeFixtureFiles(dir);
+      const creditsPath = path.join(dir, "credits.json");
+      fs.writeFileSync(
+        creditsPath,
+        JSON.stringify([{ id: "credits", readAt: NOW.toISOString(), balance: 50 }]),
+        { mode: 0o600 },
+      );
+      fs.writeFileSync(
+        files.classificationsPath,
+        JSON.stringify({
+          version: 1,
+          by_id: {
+            "issue-cloud": {
+              id: "issue-cloud",
+              identifier: "ITEM-CLOUD",
+              contentHash: "c".repeat(64),
+              size: "light",
+              estTokens: 8000,
+              workType: "ops",
+              securityInfra: false,
+              priority: "medium",
+              sensitivity: "no",
+              piiCategories: [],
+              turnBudget: 25,
+              source: "local-llm",
+              classifiedAt: NOW.toISOString(),
+            },
+          },
+        }),
+        { mode: 0o600 },
+      );
+      fs.mkdirSync(path.join(stateDir, "drain"), { recursive: true });
+      fs.writeFileSync(
+        path.join(stateDir, "drain", "hosts.json"),
+        JSON.stringify({ hosts: { forge: { drained: true, resumeAt: null, reason: "maint" } } }),
+      );
+      const healthyFetch = async (url: string) => {
+        if (url.endsWith("/v1/models")) {
+          return { ok: true, status: 200, json: async () => ({ data: [] }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ id: 0, n_ctx: 65536, is_processing: false, predicted_per_second: 80 }],
+        };
+      };
+
+      const outcome = await resolveDynamicRoute({
+        config: {
+          dynamicRouter: {
+            enabled: true,
+            enforce: true,
+            mode: "smart",
+            ...files,
+            creditsPath,
+            localHosts: [
+              {
+                id: "forge",
+                endpoint: "http://127.0.0.1:8095/v1",
+                model: "forge-model",
+                seats: 1,
+                command: "forge-wrapper",
+              },
+            ],
+          },
+        },
+        context: { issueId: "issue-cloud" },
+        now: NOW,
+        fetchImpl: healthyFetch,
+      });
+
+      expect(outcome.active && outcome.enforce && !outcome.blocked).toBe(true);
+      if (outcome.active && outcome.enforce && !outcome.blocked) {
+        expect(outcome.decision.kind).toBe("run");
+        if (outcome.decision.kind === "run") {
+          expect(outcome.decision.providerKind).toBe("credits");
+        }
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
