@@ -779,7 +779,7 @@ export async function blockIssueAfterRetryCap(input: {
       : hasPendingStage
         ? `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Card has an active pending execution stage (status=${status}); skipping PATCH blocked to avoid stage conflict; lead intervention required.`
         : noBlockerCard
-          ? `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Card latched against automatic wakes without setting status=blocked (no real blocker card); lead intervention required.`
+          ? `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Card latched against automatic wakes without setting status=blocked (no real blocker card); release via POST /api/issues/${issueId}/retry from a board session or lead intervention.`
           : blocked
             ? `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Card set to blocked (unblockDescriptor attached) so it is not re-woken; lead review required.`
             : `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Attempted to set card to blocked but Paperclip returned HTTP ${patchStatus ?? "unknown"}${patchError ? ` (detail: ${patchError})` : ""}; lead intervention required immediately.`;

@@ -49,7 +49,9 @@ function isAuthorizedTaskRetryWake(context: Record<string, unknown>): boolean {
   const triggeredBy = typeof context.triggeredBy === "string"
     ? context.triggeredBy.trim().toLowerCase()
     : "";
+  const retryReason = typeof context.retryReason === "string" ? context.retryReason.trim() : "";
   if (triggeredBy === "agent") return false;
+  if (retryReason.length > 0) return false;
   return wakeReason === "task_retry" && readTaskRetryRequestId(context) !== null;
 }
 import type { AdapterExecutionContext, AdapterExecutionResult } from "@paperclipai/adapter-utils";
@@ -537,15 +539,17 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         ? context.wakeReason.trim()
         : null;
       if (isAuthorizedTaskRetryWake(context)) {
-        clearIssueLatch({
+        const clearRes = clearIssueLatch({
           statePath: guardrailsConfig.retryStatePath,
           issueId: earlyGuardrailIssueId,
           taskRetryRequestId: readTaskRetryRequestId(context),
         });
-        await onLog(
-          "stdout",
-          `[guardrails] breaker-latch-cleared issueId=${earlyGuardrailIssueId} wakeReason=${wakeReasonRaw ?? "task_retry"}\n`,
-        );
+        if (clearRes.cleared) {
+          await onLog(
+            "stdout",
+            `[guardrails] breaker-latch-cleared issueId=${earlyGuardrailIssueId} wakeReason=${wakeReasonRaw ?? "task_retry"}\n`,
+          );
+        }
       } else {
         await onLog(
           "stderr",

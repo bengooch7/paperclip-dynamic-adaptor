@@ -2133,6 +2133,7 @@ describe("grok_local execute", () => {
         { issueId: "issue-git-1", wakeReason: "max_turns_continuation_retry", forceFreshSession: true },
         { issueId: "issue-git-1", wakeReason: "issue_unblock_requested", forceFreshSession: true, taskRetryRequestId: "inherited-id" },
         { issueId: "issue-git-1", wakeReason: "task_retry", forceFreshSession: true },
+        { issueId: "issue-git-1", wakeReason: "task_retry", taskRetryRequestId: "inherited-retry", retryReason: "automatic_retry" },
         { issueId: "issue-git-1", wakeReason: "task_retry", taskRetryRequestId: "spoof-1", triggeredBy: "agent" },
       ]) {
         const autoCtx = await makeAgentCtx("run-auto-stay-latched", "agent-a");
