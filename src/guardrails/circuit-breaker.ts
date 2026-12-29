@@ -28,6 +28,15 @@ export const MAX_TURNS_ERROR_CODE = "max_turns_exhausted";
 export const MAX_TURNS_STDERR_LINE = "Error: max turns reached";
 export const DEFAULT_MAX_AUTOMATIC_RETRIES = 2;
 export const DEFAULT_MAX_CARD_AUTOMATIC_RETRIES = 4;
+export const BREAKER_LATCHED_STOP_REASON = "breaker_latched";
+export const BLOCKED_NOOP_STOP_REASON = "blocked_noop";
+export const TRACKED_BREAKER_ERROR_CODES = new Set<string>([
+  EMPTY_SUCCESS_ERROR_CODE,
+  MAX_TURNS_ERROR_CODE,
+  "context_thrash",
+  "loop_detected",
+  "local_only_context_overflow",
+]);
 export const DEFAULT_RETRY_STATE_PATH = path.join(
   os.homedir(),
   ".paperclip",
@@ -77,6 +86,36 @@ export interface IssueLatchEntry {
   count: number;
   reason?: string;
   trippedAt: string;
+}
+
+export interface ServerIssueRunRecord {
+  runId?: string;
+  id?: string;
+  agentId?: string | null;
+  status?: string | null;
+  errorCode?: string | null;
+  createdAt?: string | null;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+  invocationSource?: string | null;
+  taskRetryRequestId?: string | null;
+  resultJson?: {
+    stopReason?: string | null;
+    breakerLatched?: boolean;
+    [key: string]: unknown;
+  } | null;
+  retriedBy?: {
+    kind?: string | null;
+    [key: string]: unknown;
+  } | null;
+}
+
+export interface ServerBreakerState {
+  latched: boolean;
+  latchErrorCode: string | null;
+  latchCount: number;
+  cardCount: number;
+  agentCounts: Record<string, number>;
 }
 
 export interface BlockIssueResult {
@@ -514,6 +553,132 @@ export function clearIssueLatch(input: {
   }
   if (changed) writeRetryState(filePath, state);
   return { cleared: changed };
+}
+
+/** Fetch immutable issue run history from Paperclip server (`GET /api/issues/:id/runs`). */
+export async function fetchIssueRunsSnapshot(input: {
+  apiBaseUrl: string;
+  authToken: string;
+  issueId: string;
+  fetchImpl?: FetchLike;
+}): Promise<ServerIssueRunRecord[] | null> {
+  const { apiBaseUrl, authToken, issueId } = input;
+  const fetchImpl = input.fetchImpl ?? (globalThis.fetch as FetchLike | undefined);
+  if (!apiBaseUrl || !authToken || !issueId || typeof fetchImpl !== "function") return null;
+  const base = apiBaseUrl.replace(/\/+$/, "");
+  try {
+    const res = await fetchImpl(`${base}/api/issues/${encodeURIComponent(issueId)}/runs`, {
+      headers: { Authorization: `Bearer ${authToken}` },
+      signal: AbortSignal.timeout(PAPERCLIP_FETCH_TIMEOUT_MS),
+    });
+    if (!res?.ok || typeof res.json !== "function") return null;
+    const raw = (await res.json()) as unknown;
+    return Array.isArray(raw) ? (raw as ServerIssueRunRecord[]) : null;
+  } catch {
+    return null;
+  }
+}
+
+function runSortTimestamp(run: ServerIssueRunRecord): number {
+  const raw = run.finishedAt || run.startedAt || run.createdAt || "";
+  const ms = Date.parse(String(raw));
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function isTerminalRunStatus(status: unknown): boolean {
+  const s = String(status || "").toLowerCase();
+  return s === "succeeded" || s === "failed" || s === "cancelled" || s === "timed_out";
+}
+
+/**
+ * Derive authoritative breaker counts and latch status from Paperclip server run history.
+ * Because `heartbeat_runs` rows and `retriedBy.kind === "person"` originate in Postgres,
+ * a child running under the `agent` OS UID cannot delete, tamper with, or forge them.
+ */
+export function evaluateIssueBreakerFromRuns(input: {
+  runs: ServerIssueRunRecord[];
+  maxAutomaticRetries?: number;
+  maxCardAutomaticRetries?: number;
+  excludeRunId?: string | null;
+}): ServerBreakerState {
+  const maxRetries =
+    typeof input.maxAutomaticRetries === "number" && input.maxAutomaticRetries >= 1
+      ? Math.floor(input.maxAutomaticRetries)
+      : DEFAULT_MAX_AUTOMATIC_RETRIES;
+  const maxCardRetries =
+    typeof input.maxCardAutomaticRetries === "number" && input.maxCardAutomaticRetries >= 1
+      ? Math.floor(input.maxCardAutomaticRetries)
+      : Math.max(DEFAULT_MAX_CARD_AUTOMATIC_RETRIES, maxRetries * 2);
+
+  const terminalRuns = (Array.isArray(input.runs) ? input.runs : [])
+    .filter((run) => {
+      if (!run || typeof run !== "object") return false;
+      const rid = run.runId ?? run.id ?? null;
+      if (input.excludeRunId && rid === input.excludeRunId) return false;
+      return isTerminalRunStatus(run.status);
+    })
+    .slice()
+    .sort((a, b) => {
+      const diff = runSortTimestamp(a) - runSortTimestamp(b);
+      if (diff !== 0) return diff;
+      return String(a.runId ?? a.id ?? "").localeCompare(String(b.runId ?? b.id ?? ""));
+    });
+
+  const agentCounts: Record<string, number> = {};
+  let cardCount = 0;
+  let latched = false;
+  let latchErrorCode: string | null = null;
+  let latchCount = 0;
+
+  for (const run of terminalRuns) {
+    if (run.retriedBy?.kind === "person") {
+      for (const k of Object.keys(agentCounts)) delete agentCounts[k];
+      cardCount = 0;
+      latched = false;
+      latchErrorCode = null;
+      latchCount = 0;
+    }
+
+    const agentKey =
+      typeof run.agentId === "string" && run.agentId.trim().length > 0 ? run.agentId.trim() : "unknown";
+    const errCode = typeof run.errorCode === "string" ? run.errorCode.trim() : "";
+    const status = String(run.status || "").toLowerCase();
+    const stopReason = typeof run.resultJson?.stopReason === "string" ? run.resultJson.stopReason : "";
+
+    if (errCode && TRACKED_BREAKER_ERROR_CODES.has(errCode)) {
+      const nextAgent = (agentCounts[agentKey] ?? 0) + 1;
+      agentCounts[agentKey] = nextAgent;
+      cardCount += 1;
+      if (nextAgent >= maxRetries || cardCount >= maxCardRetries) {
+        latched = true;
+        latchErrorCode = errCode;
+        latchCount = cardCount >= maxCardRetries ? cardCount : nextAgent;
+      }
+      continue;
+    }
+
+    if (
+      status === "succeeded" &&
+      !errCode &&
+      stopReason !== BREAKER_LATCHED_STOP_REASON &&
+      stopReason !== BLOCKED_NOOP_STOP_REASON &&
+      run.resultJson?.breakerLatched !== true
+    ) {
+      const cleared = agentCounts[agentKey] ?? 0;
+      if (cleared > 0) {
+        delete agentCounts[agentKey];
+        cardCount = Math.max(0, cardCount - cleared);
+      }
+    }
+  }
+
+  return {
+    latched,
+    latchErrorCode,
+    latchCount,
+    cardCount,
+    agentCounts,
+  };
 }
 
 function isAgentScopedCounterKey(entryKey: string, issuePrefix: string): boolean {

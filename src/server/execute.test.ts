@@ -2168,6 +2168,101 @@ describe("grok_local execute", () => {
       expect(resetRun.errorCode).toBe("empty_success");
     });
 
+    it("enforces latch from server /api/issues/:id/runs even if local state files are deleted, chmodded, or forged", async () => {
+      const root = await makeTempRoot();
+      const retryDir = path.join(root, "retries-server-auth");
+      const serverRuns: Array<Record<string, unknown>> = [
+        { runId: "srv-r1", agentId: "agent-1", status: "failed", errorCode: "context_thrash", createdAt: "2026-12-28T02:00:00Z" },
+        { runId: "srv-r2", agentId: "agent-1", status: "failed", errorCode: "max_turns_exhausted", createdAt: "2026-12-28T02:05:00Z" },
+      ];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => {
+          if (String(url).endsWith("/runs")) {
+            return { ok: true, status: 200, json: async () => serverRuns };
+          }
+          if (String(url).endsWith("/comments") || String(url).endsWith("/documents") || String(url).endsWith("/interactions")) {
+            return { ok: true, status: 200, json: async () => [] };
+          }
+          return { ok: true, status: 200, json: async () => ({ status: "in_progress", executionState: null }) };
+        }),
+      );
+      runProcessMock.mockImplementation(async () => makeSuccessfulRunResult());
+
+      const makeServerCtx = async (runId: string, issueId: string, extraContext?: Record<string, unknown>) => {
+        const ctx = await makeCtx(runId, root);
+        ctx.context = { issueId, wakeReason: "issue_commented", ...(extraContext ?? {}) };
+        ctx.config = {
+          cwd: root,
+          guardrails: {
+            enabled: true,
+            emptySuccessEnabled: true,
+            maxAutomaticRetries: 2,
+            retryStatePath: retryDir,
+            apiBaseUrl: "http://127.0.0.1:3100",
+          },
+        };
+        return ctx;
+      };
+
+      // Even with NO local latch file on disk (or deleted/chmod 644), server /runs enforces the latch before spawn.
+      const rLatched = await execute(await makeServerCtx("run-srv-skip-1", "issue-srv-1"));
+      expect(rLatched.exitCode).toBe(0);
+      expect(rLatched.resultJson).toMatchObject({
+        stopReason: "breaker_latched",
+        breakerLatched: true,
+        skippedBeforeSpawn: true,
+        latchSource: "server_runs",
+      });
+      expect(runProcessMock).not.toHaveBeenCalled();
+
+      // A forged local latch file for another card ("issue-clean") CANNOT suppress wakes when server /runs is empty.
+      await fs.mkdir(retryDir, { recursive: true, mode: 0o700 });
+      await fs.writeFile(
+        path.join(retryDir, "issue-forged.json"),
+        JSON.stringify({ "latch::issue-forged": { latched: true, errorCode: "loop_detected", count: 9, trippedAt: "2026-12-28T00:00:00Z" } }),
+        { mode: 0o600 },
+      );
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => {
+          if (String(url).endsWith("/runs")) {
+            return { ok: true, status: 200, json: async () => [] };
+          }
+          if (String(url).endsWith("/comments") || String(url).endsWith("/documents") || String(url).endsWith("/interactions")) {
+            return { ok: true, status: 200, json: async () => [] };
+          }
+          return { ok: true, status: 200, json: async () => ({ status: "in_progress", executionState: null }) };
+        }),
+      );
+      await execute(await makeServerCtx("run-srv-forged", "issue-forged"));
+      expect(runProcessMock).toHaveBeenCalledTimes(1);
+
+      // Once a server person Retry run is recorded in /runs, later automatic wakes stay unlatched even without local files.
+      serverRuns.push({
+        runId: "srv-r3",
+        agentId: "agent-1",
+        status: "succeeded",
+        resultJson: { stopReason: "EndTurn" },
+        retriedBy: { kind: "person" },
+        createdAt: "2026-12-28T02:10:00Z",
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => {
+          if (String(url).endsWith("/runs")) {
+            return { ok: true, status: 200, json: async () => serverRuns };
+          }
+          if (String(url).endsWith("/comments") || String(url).endsWith("/documents") || String(url).endsWith("/interactions")) {
+            return { ok: true, status: 200, json: async () => [] };
+          }
+          return { ok: true, status: 200, json: async () => ({ status: "in_progress", executionState: null }) };
+        }),
+      );
+      await execute(await makeServerCtx("run-srv-unlatched", "issue-srv-1"));
+      expect(runProcessMock).toHaveBeenCalledTimes(2);
+    });
+
     it("tracks streamCardProgress even when compactionMonitor is disabled", async () => {
       const root = await makeTempRoot();
       vi.stubGlobal(
@@ -2781,6 +2876,17 @@ describe("grok_local execute", () => {
       const files = await writeEscalationFixtures(root, "Local-Only");
       const retryDir = path.join(root, "retries-local-only");
       stubHosts();
+      const baseFetch = globalThis.fetch;
+      const recordedRuns: Array<Record<string, unknown>> = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string, init?: RequestInit) => {
+          if (String(url).endsWith("/runs")) {
+            return { ok: true, status: 200, json: async () => recordedRuns };
+          }
+          return await baseFetch(url, init);
+        }),
+      );
       runProcessMock.mockImplementation(async (_runId, _target, _command, _args, options) => {
         const opts = options as { onLog?: (stream: string, chunk: string) => Promise<void> };
         await opts.onLog?.("stdout", compactChunk("2026-12-28T03:00:00.000Z"));
@@ -2804,11 +2910,13 @@ describe("grok_local execute", () => {
       };
       const r1 = await execute(await makeLocalOnlyCtx("run-lo-1"));
       expect(r1.errorCode).toBe("local_only_context_overflow");
+      recordedRuns.push({ runId: "run-lo-1", agentId: "agent-1", status: "failed", errorCode: r1.errorCode, createdAt: "2026-12-28T03:00:00Z" });
       const r2 = await execute(await makeLocalOnlyCtx("run-lo-2"));
       expect(r2.errorCode).toBe("local_only_context_overflow");
+      recordedRuns.push({ runId: "run-lo-2", agentId: "agent-1", status: "failed", errorCode: r2.errorCode, createdAt: "2026-12-28T03:01:00Z" });
       const r3 = await execute(await makeLocalOnlyCtx("run-lo-3"));
       expect(r3.exitCode).toBe(0);
-      expect(r3.resultJson).toMatchObject({ breakerLatched: true, skippedBeforeSpawn: true });
+      expect(r3.resultJson).toMatchObject({ breakerLatched: true, skippedBeforeSpawn: true, latchSource: "server_runs" });
       expect(runProcessMock).toHaveBeenCalledTimes(2);
     });
   });

@@ -9,6 +9,7 @@ import {
   blockIssueAfterRetryCap,
   clearIssueLatch,
   detectEmptySuccess,
+  evaluateIssueBreakerFromRuns,
   isIssueLatched,
   latchIssueCircuitBreaker,
   markContextOverflow,
@@ -400,6 +401,30 @@ describe("circuit-breaker", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("derives authoritative breaker counts and latch from server runs, ignoring breaker_latched/blocked_noop/automatic retries and resetting only on person retriedBy", () => {
+    const runs = [
+      { runId: "r1", agentId: "enoch", status: "failed", errorCode: "context_thrash", createdAt: "2026-12-28T01:00:00Z" },
+      { runId: "r2", agentId: "enoch", status: "failed", errorCode: "max_turns_exhausted", createdAt: "2026-12-28T01:05:00Z" },
+      { runId: "r3", agentId: "enoch", status: "succeeded", resultJson: { stopReason: "breaker_latched" }, createdAt: "2026-12-28T01:06:00Z" },
+      { runId: "r4", agentId: "enoch", status: "succeeded", resultJson: { stopReason: "blocked_noop" }, createdAt: "2026-12-28T01:07:00Z" },
+      // Automatic recovery retry does NOT unlatch
+      { runId: "r5", agentId: "enoch", status: "failed", errorCode: "empty_success", retriedBy: { kind: "automatic" }, createdAt: "2026-12-28T01:08:00Z" },
+    ];
+    const s1 = evaluateIssueBreakerFromRuns({ runs, maxAutomaticRetries: 2, maxCardAutomaticRetries: 4 });
+    expect(s1.latched).toBe(true);
+    expect(s1.cardCount).toBe(3);
+
+    // Person retry resets all prior failures and unlatches when it succeeds cleanly
+    const afterPersonRetry = [
+      ...runs,
+      { runId: "r6", agentId: "enoch", status: "succeeded", resultJson: { stopReason: "EndTurn" }, retriedBy: { kind: "person" }, createdAt: "2026-12-28T01:10:00Z" },
+    ];
+    const s2 = evaluateIssueBreakerFromRuns({ runs: afterPersonRetry, maxAutomaticRetries: 2, maxCardAutomaticRetries: 4 });
+    expect(s2.latched).toBe(false);
+    expect(s2.cardCount).toBe(0);
+    expect(s2.agentCounts).toEqual({});
   });
 
   it("defaults retryStatePath when enabled and omitted, while honoring explicit disable", () => {

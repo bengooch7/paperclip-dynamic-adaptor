@@ -1,14 +1,19 @@
 import {
+  BLOCKED_NOOP_STOP_REASON,
+  BREAKER_LATCHED_STOP_REASON,
   DEFAULT_MAX_AUTOMATIC_RETRIES,
   DEFAULT_MAX_CARD_AUTOMATIC_RETRIES,
   DEFAULT_RETRY_STATE_PATH,
   EMPTY_SUCCESS_ERROR_CODE,
   MAX_TURNS_ERROR_CODE,
   MAX_TURNS_STDERR_LINE,
+  TRACKED_BREAKER_ERROR_CODES,
   blockIssueAfterRetryCap,
   clearIssueLatch,
   detectEmptySuccess,
+  evaluateIssueBreakerFromRuns,
   fetchIssueProgressSnapshot,
+  fetchIssueRunsSnapshot,
   hasCardProgress,
   hasMaxTurnsReachedEvent,
   isContextOverflowError,
@@ -20,7 +25,15 @@ import {
   recordFailureAndCheckRetryCap,
   resetRetryCounters,
 } from "./circuit-breaker.js";
-import type { BlockIssueResult, FetchLike, IssueLatchEntry, IssueProgressSnapshot, RetryCapResult } from "./circuit-breaker.js";
+import type {
+  BlockIssueResult,
+  FetchLike,
+  IssueLatchEntry,
+  IssueProgressSnapshot,
+  RetryCapResult,
+  ServerBreakerState,
+  ServerIssueRunRecord,
+} from "./circuit-breaker.js";
 import {
   CONTEXT_THRASH_ERROR_CODE,
   DEFAULT_COMPACTION_MONITOR_CONFIG,
@@ -124,6 +137,8 @@ export function parseGuardrailsConfig(raw: unknown): GuardrailsAdapterConfig | n
 }
 
 export {
+  BLOCKED_NOOP_STOP_REASON,
+  BREAKER_LATCHED_STOP_REASON,
   CONTEXT_THRASH_ERROR_CODE,
   DEFAULT_COMPACTION_MONITOR_CONFIG,
   DEFAULT_MAX_AUTOMATIC_RETRIES,
@@ -138,6 +153,7 @@ export {
   LOOP_DETECTED_ERROR_CODE,
   MAX_TURNS_ERROR_CODE,
   MAX_TURNS_STDERR_LINE,
+  TRACKED_BREAKER_ERROR_CODES,
   blockIssueAfterRetryCap,
   capToolOutput,
   clearIssueLatch,
@@ -146,7 +162,9 @@ export {
   createCompactionMonitor,
   createStuckDetector,
   detectEmptySuccess,
+  evaluateIssueBreakerFromRuns,
   fetchIssueProgressSnapshot,
+  fetchIssueRunsSnapshot,
   formatCappedOutput,
   hasCardProgress,
   hasMaxTurnsReachedEvent,
@@ -185,6 +203,8 @@ export type {
   IssueLatchEntry,
   IssueProgressSnapshot,
   RetryCapResult,
+  ServerBreakerState,
+  ServerIssueRunRecord,
   SpillFileResult,
   StuckDetector,
   StuckDetectorConfig,
