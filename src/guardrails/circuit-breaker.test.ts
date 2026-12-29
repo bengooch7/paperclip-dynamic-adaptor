@@ -403,25 +403,85 @@ describe("circuit-breaker", () => {
     }
   });
 
-  it("derives authoritative breaker counts and latch from server runs, ignoring breaker_latched/blocked_noop/automatic retries and resetting only on person retriedBy", () => {
+  it("derives authoritative breaker counts and latch from server runs, handles normalized server stopReason, ignores foreign/pre-epoch runs, and releases via Retry or human UI activity", () => {
     const runs = [
-      { runId: "r1", agentId: "enoch", status: "failed", errorCode: "context_thrash", createdAt: "2026-12-28T01:00:00Z" },
-      { runId: "r2", agentId: "enoch", status: "failed", errorCode: "max_turns_exhausted", createdAt: "2026-12-28T01:05:00Z" },
-      { runId: "r3", agentId: "enoch", status: "succeeded", resultJson: { stopReason: "breaker_latched" }, createdAt: "2026-12-28T01:06:00Z" },
-      { runId: "r4", agentId: "enoch", status: "succeeded", resultJson: { stopReason: "blocked_noop" }, createdAt: "2026-12-28T01:07:00Z" },
-      // Automatic recovery retry does NOT unlatch
-      { runId: "r5", agentId: "enoch", status: "failed", errorCode: "empty_success", retriedBy: { kind: "automatic" }, createdAt: "2026-12-28T01:08:00Z" },
+      // Pre-deploy historical failures (< DEFAULT_BREAKER_EPOCH_AT) must not retroactively latch
+      { runId: "old-1", contextIssueId: "issue-srv", agentId: "enoch", status: "failed", errorCode: "max_turns_exhausted", createdAt: "2026-12-20T01:00:00Z" },
+      { runId: "old-2", contextIssueId: "issue-srv", agentId: "enoch", status: "failed", errorCode: "max_turns_exhausted", createdAt: "2026-12-28T01:00:00Z" },
     ];
-    const s1 = evaluateIssueBreakerFromRuns({ runs, maxAutomaticRetries: 2, maxCardAutomaticRetries: 4 });
+    expect(evaluateIssueBreakerFromRuns({ runs, issueId: "issue-srv" })).toEqual({
+      latched: false,
+      latchErrorCode: null,
+      latchCount: 0,
+      cardCount: 0,
+      agentCounts: {},
+    });
+
+    const liveRuns = [
+      ...runs,
+      // Foreign runs (other card or missing contextIssueId) must be ignored even if on this card's timeline
+      { runId: "foreign-1", contextIssueId: "issue-other", agentId: "enoch", status: "failed", errorCode: "loop_detected", createdAt: "2026-12-29T06:01:00Z" },
+      { runId: "foreign-2", contextIssueId: "issue-other", agentId: "enoch", status: "failed", errorCode: "loop_detected", createdAt: "2026-12-29T06:02:00Z" },
+      { runId: "r1", contextIssueId: "issue-srv", agentId: "enoch", status: "failed", errorCode: "context_thrash", createdAt: "2026-12-29T06:03:00Z" },
+      // Server normalized blocked_noop/breaker_latched carries stopReason="completed" and finalResponseRecorded=false -> must NOT reset counters
+      { runId: "r-noop", contextIssueId: "issue-srv", agentId: "enoch", status: "succeeded", resultJson: { stopReason: "completed", finalResponseRecorded: false }, createdAt: "2026-12-29T06:04:00Z" },
+      // Foreign person Retry on another issue must NOT clear this card
+      { runId: "foreign-retry", contextIssueId: "issue-other", agentId: "enoch", status: "succeeded", retriedBy: { kind: "person" }, createdAt: "2026-12-29T06:04:30Z" },
+      { runId: "r2", contextIssueId: "issue-srv", agentId: "enoch", status: "failed", errorCode: "max_turns_exhausted", createdAt: "2026-12-29T06:05:00Z" },
+      // Server normalized skipped wake (stopReason="completed", finalResponseRecorded=false) keeps latch intact
+      { runId: "r3", contextIssueId: "issue-srv", agentId: "enoch", status: "succeeded", resultJson: { stopReason: "completed", finalResponseRecorded: false }, createdAt: "2026-12-29T06:06:00Z" },
+      // Automatic recovery retry does NOT unlatch
+      { runId: "r5", contextIssueId: "issue-srv", agentId: "enoch", status: "failed", errorCode: "empty_success", retriedBy: { kind: "automatic" }, createdAt: "2026-12-29T06:08:00Z" },
+    ];
+    const s1 = evaluateIssueBreakerFromRuns({ runs: liveRuns, issueId: "issue-srv", maxAutomaticRetries: 2, maxCardAutomaticRetries: 4 });
     expect(s1.latched).toBe(true);
     expect(s1.cardCount).toBe(3);
 
+    // An agent comment in /activity never unlatches, nor does a pre-latch human comment.
+    const sAgentActivity = evaluateIssueBreakerFromRuns({
+      runs: liveRuns,
+      issueId: "issue-srv",
+      activity: [
+        { id: "act-pre", actorType: "user", action: "issue.comment_added", createdAt: "2026-12-29T06:00:00Z" },
+        { id: "act-agent", actorType: "agent", action: "issue.comment_added", createdAt: "2026-12-29T06:09:00Z" },
+      ],
+    });
+    expect(sAgentActivity.latched).toBe(true);
+
+    // Any human UI comment (`actorType: "user"`) or UI status/assignee update strictly after latch clears it cleanly.
+    const sHumanComment = evaluateIssueBreakerFromRuns({
+      runs: liveRuns,
+      issueId: "issue-srv",
+      activity: [{ id: "act-human", actorType: "user", action: "issue.comment_added", createdAt: "2026-12-29T06:09:00Z" }],
+    });
+    expect(sHumanComment.latched).toBe(false);
+    expect(sHumanComment.cardCount).toBe(0);
+    expect(sHumanComment.agentCounts).toEqual({});
+
+    const sHumanReassign = evaluateIssueBreakerFromRuns({
+      runs: liveRuns,
+      issueId: "issue-srv",
+      activity: [{ id: "act-assign", actorType: "user", action: "issue.updated", details: { changes: { assigneeAgentId: { from: "enoch", to: "mimir" } } }, createdAt: "2026-12-29T06:09:30Z" }],
+    });
+    expect(sHumanReassign.latched).toBe(false);
+
+    // Productive server run (stopReason="completed", finalResponseRecorded=true) clears that agent's counter.
+    const afterProductiveRun = evaluateIssueBreakerFromRuns({
+      runs: [
+        { runId: "p1", contextIssueId: "issue-srv", agentId: "enoch", status: "failed", errorCode: "empty_success", createdAt: "2026-12-29T06:01:00Z" },
+        { runId: "p2", contextIssueId: "issue-srv", agentId: "enoch", status: "succeeded", resultJson: { stopReason: "completed", finalResponseRecorded: true }, createdAt: "2026-12-29T06:02:00Z" },
+      ],
+      issueId: "issue-srv",
+    });
+    expect(afterProductiveRun.cardCount).toBe(0);
+    expect(afterProductiveRun.agentCounts).toEqual({});
+
     // Person retry resets all prior failures and unlatches when it succeeds cleanly
     const afterPersonRetry = [
-      ...runs,
-      { runId: "r6", agentId: "enoch", status: "succeeded", resultJson: { stopReason: "EndTurn" }, retriedBy: { kind: "person" }, createdAt: "2026-12-28T01:10:00Z" },
+      ...liveRuns,
+      { runId: "r6", contextIssueId: "issue-srv", agentId: "enoch", status: "succeeded", resultJson: { stopReason: "completed", finalResponseRecorded: true }, retriedBy: { kind: "person" }, createdAt: "2026-12-29T06:10:00Z" },
     ];
-    const s2 = evaluateIssueBreakerFromRuns({ runs: afterPersonRetry, maxAutomaticRetries: 2, maxCardAutomaticRetries: 4 });
+    const s2 = evaluateIssueBreakerFromRuns({ runs: afterPersonRetry, issueId: "issue-srv", maxAutomaticRetries: 2, maxCardAutomaticRetries: 4 });
     expect(s2.latched).toBe(false);
     expect(s2.cardCount).toBe(0);
     expect(s2.agentCounts).toEqual({});

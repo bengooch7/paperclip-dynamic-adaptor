@@ -1,6 +1,8 @@
 import {
   BLOCKED_NOOP_STOP_REASON,
+  BREAKER_HISTORY_UNAVAILABLE_ERROR_CODE,
   BREAKER_LATCHED_STOP_REASON,
+  DEFAULT_BREAKER_EPOCH_AT,
   DEFAULT_MAX_AUTOMATIC_RETRIES,
   DEFAULT_MAX_CARD_AUTOMATIC_RETRIES,
   DEFAULT_RETRY_STATE_PATH,
@@ -12,6 +14,7 @@ import {
   clearIssueLatch,
   detectEmptySuccess,
   evaluateIssueBreakerFromRuns,
+  fetchIssueActivitySnapshot,
   fetchIssueProgressSnapshot,
   fetchIssueRunsSnapshot,
   hasCardProgress,
@@ -32,6 +35,7 @@ import type {
   IssueProgressSnapshot,
   RetryCapResult,
   ServerBreakerState,
+  ServerIssueActivityRecord,
   ServerIssueRunRecord,
 } from "./circuit-breaker.js";
 import {
@@ -89,6 +93,7 @@ export interface GuardrailsAdapterConfig {
   emptySuccessEnabled: boolean;
   maxAutomaticRetries: number;
   maxCardAutomaticRetries: number;
+  breakerEpochAt: string | null;
   retryStatePath?: string;
   blockOnRetryCap: boolean;
   apiBaseUrl?: string;
@@ -123,6 +128,16 @@ export function parseGuardrailsConfig(raw: unknown): GuardrailsAdapterConfig | n
       ? Math.floor(obj.maxCardAutomaticRetries)
       : Math.max(DEFAULT_MAX_CARD_AUTOMATIC_RETRIES, maxAutomaticRetries * 2);
 
+  const breakerEpochAt =
+    obj.breakerEpochAt === null
+      ? null
+      : typeof obj.breakerEpochAt === "string" && obj.breakerEpochAt.trim().length > 0
+        ? obj.breakerEpochAt.trim()
+        : typeof process.env.PAPERCLIP_BREAKER_EPOCH_AT === "string" &&
+            process.env.PAPERCLIP_BREAKER_EPOCH_AT.trim().length > 0
+          ? process.env.PAPERCLIP_BREAKER_EPOCH_AT.trim()
+          : DEFAULT_BREAKER_EPOCH_AT;
+
   return {
     enabled: true,
     stuckDetector: resolveStuckDetectorConfig(obj.stuckDetector),
@@ -130,6 +145,7 @@ export function parseGuardrailsConfig(raw: unknown): GuardrailsAdapterConfig | n
     emptySuccessEnabled: obj.emptySuccessEnabled !== false,
     maxAutomaticRetries,
     maxCardAutomaticRetries,
+    breakerEpochAt,
     ...(retryStatePath ? { retryStatePath } : {}),
     blockOnRetryCap: obj.blockOnRetryCap !== false,
     ...(apiBaseUrl ? { apiBaseUrl } : {}),
@@ -138,8 +154,10 @@ export function parseGuardrailsConfig(raw: unknown): GuardrailsAdapterConfig | n
 
 export {
   BLOCKED_NOOP_STOP_REASON,
+  BREAKER_HISTORY_UNAVAILABLE_ERROR_CODE,
   BREAKER_LATCHED_STOP_REASON,
   CONTEXT_THRASH_ERROR_CODE,
+  DEFAULT_BREAKER_EPOCH_AT,
   DEFAULT_COMPACTION_MONITOR_CONFIG,
   DEFAULT_MAX_AUTOMATIC_RETRIES,
   DEFAULT_MAX_CARD_AUTOMATIC_RETRIES,
@@ -163,6 +181,7 @@ export {
   createStuckDetector,
   detectEmptySuccess,
   evaluateIssueBreakerFromRuns,
+  fetchIssueActivitySnapshot,
   fetchIssueProgressSnapshot,
   fetchIssueRunsSnapshot,
   formatCappedOutput,
@@ -204,6 +223,7 @@ export type {
   IssueProgressSnapshot,
   RetryCapResult,
   ServerBreakerState,
+  ServerIssueActivityRecord,
   ServerIssueRunRecord,
   SpillFileResult,
   StuckDetector,

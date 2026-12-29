@@ -98,6 +98,7 @@ import {
 import { DEFAULT_GROK_LOCAL_MODEL } from "../index.js";
 import {
   BLOCKED_NOOP_STOP_REASON,
+  BREAKER_HISTORY_UNAVAILABLE_ERROR_CODE,
   BREAKER_LATCHED_STOP_REASON,
   CONTEXT_THRASH_ERROR_CODE,
   EMPTY_SUCCESS_ERROR_CODE,
@@ -111,6 +112,7 @@ import {
   createStuckDetector,
   detectEmptySuccess,
   evaluateIssueBreakerFromRuns,
+  fetchIssueActivitySnapshot,
   fetchIssueProgressSnapshot,
   fetchIssueRunsSnapshot,
   hasCardProgress,
@@ -539,13 +541,14 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
     asString(parseObject(config.env).PAPERCLIP_API_URL, "").trim() ||
     (typeof process.env.PAPERCLIP_API_URL === "string" ? process.env.PAPERCLIP_API_URL.trim() : "") ||
     "";
+  const hasEarlyServerCredentials = Boolean(earlyGuardrailApiBaseUrl && authToken);
 
-  if (guardrailsConfig && earlyGuardrailIssueId) {
+  if (guardrailsConfig && guardrailsConfig.blockOnRetryCap && earlyGuardrailIssueId) {
     const wakeReasonRaw = typeof context.wakeReason === "string" && context.wakeReason.trim().length > 0
       ? context.wakeReason.trim()
       : null;
     if (isAuthorizedTaskRetryWake(context)) {
-      if (guardrailsConfig.retryStatePath) {
+      if (!hasEarlyServerCredentials && guardrailsConfig.retryStatePath) {
         const clearRes = clearIssueLatch({
           statePath: guardrailsConfig.retryStatePath,
           issueId: earlyGuardrailIssueId,
@@ -561,21 +564,82 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
     } else {
       let latchedErrorCode: string | null = null;
       let latchSource: "server_runs" | "local_state" | null = null;
-      const serverRuns =
-        earlyGuardrailApiBaseUrl && authToken
-          ? await fetchIssueRunsSnapshot({
-              apiBaseUrl: earlyGuardrailApiBaseUrl,
-              authToken,
-              issueId: earlyGuardrailIssueId,
-            }).catch(() => null)
-          : null;
-      if (serverRuns !== null) {
-        const serverState = evaluateIssueBreakerFromRuns({
+
+      if (hasEarlyServerCredentials) {
+        const serverRuns = await fetchIssueRunsSnapshot({
+          apiBaseUrl: earlyGuardrailApiBaseUrl,
+          authToken: authToken ?? "",
+          issueId: earlyGuardrailIssueId,
+        });
+        if (serverRuns === null) {
+          await onLog(
+            "stderr",
+            `[guardrails] breaker-history-unavailable source=server_runs issueId=${earlyGuardrailIssueId} wakeReason=${wakeReasonRaw ?? "automatic"}; failing closed without spawning grok\n`,
+          );
+          return {
+            exitCode: 1,
+            signal: null,
+            timedOut: false,
+            errorCode: BREAKER_HISTORY_UNAVAILABLE_ERROR_CODE,
+            errorMessage: `Circuit breaker failed closed for issue ${earlyGuardrailIssueId}: unable to read Paperclip server run history.`,
+            summary: `Circuit breaker failed closed for issue ${earlyGuardrailIssueId}: Paperclip run history unavailable.`,
+            resultJson: {
+              stopReason: BREAKER_HISTORY_UNAVAILABLE_ERROR_CODE,
+              finalResponseRecorded: false,
+              breakerHistoryUnavailable: true,
+              latchSource: "server_runs",
+              wakeReason: wakeReasonRaw,
+            },
+          };
+        }
+
+        let serverState = evaluateIssueBreakerFromRuns({
           runs: serverRuns,
+          issueId: earlyGuardrailIssueId,
           maxAutomaticRetries: guardrailsConfig.maxAutomaticRetries,
           maxCardAutomaticRetries: guardrailsConfig.maxCardAutomaticRetries,
+          breakerEpochAt: guardrailsConfig.breakerEpochAt,
           excludeRunId: runId,
         });
+
+        if (serverState.latched) {
+          const serverActivity = await fetchIssueActivitySnapshot({
+            apiBaseUrl: earlyGuardrailApiBaseUrl,
+            authToken: authToken ?? "",
+            issueId: earlyGuardrailIssueId,
+          });
+          if (serverActivity === null) {
+            await onLog(
+              "stderr",
+              `[guardrails] breaker-history-unavailable source=server_activity issueId=${earlyGuardrailIssueId} wakeReason=${wakeReasonRaw ?? "automatic"}; failing closed without spawning grok\n`,
+            );
+            return {
+              exitCode: 1,
+              signal: null,
+              timedOut: false,
+              errorCode: BREAKER_HISTORY_UNAVAILABLE_ERROR_CODE,
+              errorMessage: `Circuit breaker failed closed for issue ${earlyGuardrailIssueId}: unable to read Paperclip issue activity.`,
+              summary: `Circuit breaker failed closed for issue ${earlyGuardrailIssueId}: Paperclip issue activity unavailable.`,
+              resultJson: {
+                stopReason: BREAKER_HISTORY_UNAVAILABLE_ERROR_CODE,
+                finalResponseRecorded: false,
+                breakerHistoryUnavailable: true,
+                latchSource: "server_activity",
+                wakeReason: wakeReasonRaw,
+              },
+            };
+          }
+          serverState = evaluateIssueBreakerFromRuns({
+            runs: serverRuns,
+            activity: serverActivity,
+            issueId: earlyGuardrailIssueId,
+            maxAutomaticRetries: guardrailsConfig.maxAutomaticRetries,
+            maxCardAutomaticRetries: guardrailsConfig.maxCardAutomaticRetries,
+            breakerEpochAt: guardrailsConfig.breakerEpochAt,
+            excludeRunId: runId,
+          });
+        }
+
         if (serverState.latched) {
           latchedErrorCode = serverState.latchErrorCode ?? "unknown";
           latchSource = "server_runs";
@@ -1476,49 +1540,85 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       },
     ): Promise<void> => {
       if (!guardrailsConfig || !guardrailIssueId) return;
+      const hasServerCredentials = Boolean(guardrailApiBaseUrl && authToken);
+      const isAuthorizedRetryRun = isAuthorizedTaskRetryWake(context);
       const trackedFailure = Boolean(
         finalResult.errorCode && TRACKED_BREAKER_ERROR_CODES.has(finalResult.errorCode),
       );
       if (trackedFailure && finalResult.errorCode) {
-        const localRetryInfo = guardrailsConfig.retryStatePath
-          ? recordFailureAndCheckRetryCap({
-              statePath: guardrailsConfig.retryStatePath,
-              issueId: guardrailIssueId,
-              agentId: agent.id ?? null,
-              errorCode: finalResult.errorCode,
-              maxAutomaticRetries: guardrailsConfig.maxAutomaticRetries,
-              maxCardAutomaticRetries: guardrailsConfig.maxCardAutomaticRetries,
-            })
-          : { count: 0, tripped: false, cardCount: 0, cardTripped: false };
+        let count = 0;
+        let cardCount = 0;
+        let tripped = false;
+        let cardTripped = false;
 
-        let count = localRetryInfo.count;
-        let cardCount = localRetryInfo.cardCount ?? localRetryInfo.count;
-        let tripped = localRetryInfo.tripped;
-        let cardTripped = localRetryInfo.cardTripped ?? false;
-
-        const serverRuns =
-          guardrailApiBaseUrl && authToken
-            ? await fetchIssueRunsSnapshot({
-                apiBaseUrl: guardrailApiBaseUrl,
-                authToken,
-                issueId: guardrailIssueId,
-              }).catch(() => null)
-            : null;
-        if (serverRuns !== null) {
-          const prior = evaluateIssueBreakerFromRuns({
-            runs: serverRuns,
-            maxAutomaticRetries: guardrailsConfig.maxAutomaticRetries,
-            maxCardAutomaticRetries: guardrailsConfig.maxCardAutomaticRetries,
-            excludeRunId: runId,
-          });
+        if (hasServerCredentials) {
           const agentKey =
             typeof agent.id === "string" && agent.id.trim().length > 0 ? agent.id.trim() : "unknown";
-          const serverAgentCount = (prior.agentCounts[agentKey] ?? 0) + 1;
-          const serverCardCount = prior.cardCount + 1;
-          count = serverAgentCount;
-          cardCount = serverCardCount;
-          cardTripped = serverCardCount >= guardrailsConfig.maxCardAutomaticRetries;
-          tripped = serverAgentCount >= guardrailsConfig.maxAutomaticRetries || cardTripped;
+          if (isAuthorizedRetryRun) {
+            count = 1;
+            cardCount = 1;
+            cardTripped = cardCount >= guardrailsConfig.maxCardAutomaticRetries;
+            tripped = count >= guardrailsConfig.maxAutomaticRetries || cardTripped;
+          } else {
+            const serverRuns = await fetchIssueRunsSnapshot({
+              apiBaseUrl: guardrailApiBaseUrl,
+              authToken: authToken ?? "",
+              issueId: guardrailIssueId,
+            }).catch(() => null);
+            if (serverRuns !== null) {
+              let prior = evaluateIssueBreakerFromRuns({
+                runs: serverRuns,
+                issueId: guardrailIssueId,
+                maxAutomaticRetries: guardrailsConfig.maxAutomaticRetries,
+                maxCardAutomaticRetries: guardrailsConfig.maxCardAutomaticRetries,
+                breakerEpochAt: guardrailsConfig.breakerEpochAt,
+                excludeRunId: runId,
+              });
+              if (prior.latched || prior.cardCount > 0) {
+                const serverActivity = await fetchIssueActivitySnapshot({
+                  apiBaseUrl: guardrailApiBaseUrl,
+                  authToken: authToken ?? "",
+                  issueId: guardrailIssueId,
+                }).catch(() => null);
+                if (serverActivity !== null) {
+                  prior = evaluateIssueBreakerFromRuns({
+                    runs: serverRuns,
+                    activity: serverActivity,
+                    issueId: guardrailIssueId,
+                    maxAutomaticRetries: guardrailsConfig.maxAutomaticRetries,
+                    maxCardAutomaticRetries: guardrailsConfig.maxCardAutomaticRetries,
+                    breakerEpochAt: guardrailsConfig.breakerEpochAt,
+                    excludeRunId: runId,
+                  });
+                }
+              }
+              const serverAgentCount = (prior.agentCounts[agentKey] ?? 0) + 1;
+              const serverCardCount = prior.cardCount + 1;
+              count = serverAgentCount;
+              cardCount = serverCardCount;
+              cardTripped = serverCardCount >= guardrailsConfig.maxCardAutomaticRetries;
+              tripped = serverAgentCount >= guardrailsConfig.maxAutomaticRetries || cardTripped;
+            }
+          }
+        } else if (guardrailsConfig.retryStatePath) {
+          if (isAuthorizedRetryRun) {
+            resetRetryCounters({
+              statePath: guardrailsConfig.retryStatePath,
+              issueId: guardrailIssueId,
+            });
+          }
+          const localRetryInfo = recordFailureAndCheckRetryCap({
+            statePath: guardrailsConfig.retryStatePath,
+            issueId: guardrailIssueId,
+            agentId: agent.id ?? null,
+            errorCode: finalResult.errorCode,
+            maxAutomaticRetries: guardrailsConfig.maxAutomaticRetries,
+            maxCardAutomaticRetries: guardrailsConfig.maxCardAutomaticRetries,
+          });
+          count = localRetryInfo.count;
+          cardCount = localRetryInfo.cardCount ?? localRetryInfo.count;
+          tripped = localRetryInfo.tripped;
+          cardTripped = localRetryInfo.cardTripped ?? false;
         }
 
         if (tripped && guardrailsConfig.blockOnRetryCap) {
@@ -1533,7 +1633,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
             runId,
             currentStatus: beforeSnapshot?.status ?? null,
             executionStateStatus: beforeSnapshot?.executionStateStatus ?? null,
-            statePath: guardrailsConfig.retryStatePath,
+            ...(hasServerCredentials ? {} : { statePath: guardrailsConfig.retryStatePath }),
           }).catch(() => ({
             blocked: false,
             patchStatus: null,
@@ -1548,7 +1648,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         return;
       }
 
-      if (finalResult.exitCode === 0 && !finalResult.errorCode) {
+      if (!hasServerCredentials && finalResult.exitCode === 0 && !finalResult.errorCode) {
         const cardProgress =
           hasCardProgress(beforeSnapshot, options?.afterSnapshot) === true ||
           options?.landedCommit === true;
@@ -1652,7 +1752,9 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         } else {
           const beforeStatus = String(beforeSnapshot?.status ?? "").toLowerCase();
           const madeProgress =
-            hasCardProgress(beforeSnapshot, afterSnapshot) === true || landedCommit === true;
+            hasCardProgress(beforeSnapshot, afterSnapshot) === true ||
+            landedCommit === true ||
+            streamCardProgress === true;
           if ((beforeStatus === "blocked" || beforeStatus === "waiting") && !madeProgress) {
             finalResult = {
               ...finalResult,
@@ -1660,6 +1762,14 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
                 ...(finalResult.resultJson ?? {}),
                 stopReason: BLOCKED_NOOP_STOP_REASON,
                 finalResponseRecorded: false,
+              },
+            };
+          } else if (madeProgress && finalResult.resultJson?.finalResponseRecorded !== true) {
+            finalResult = {
+              ...finalResult,
+              resultJson: {
+                ...(finalResult.resultJson ?? {}),
+                finalResponseRecorded: true,
               },
             };
           }
