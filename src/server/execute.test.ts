@@ -3171,5 +3171,96 @@ describe("grok_local execute", () => {
       expect(r3.resultJson).toMatchObject({ breakerLatched: true, skippedBeforeSpawn: true, latchSource: "server_runs" });
       expect(runProcessMock).toHaveBeenCalledTimes(2);
     });
+
+    it("enforces x-ultra fallback reporting (BLOCKED/FAIL only, names model, never counts as approval)", async () => {
+      const root = await makeTempRoot();
+      const files = await writeEscalationFixtures(root, "smart");
+      await fs.writeFile(
+        files.policyPath,
+        JSON.stringify({
+          providers: [
+            { id: "local", kind: "local" },
+            { id: "x-ultra", kind: "subscription", botSharePercent: 30, safetyBufferPercent: 10 },
+          ],
+          fallbackPrecedence: ["local", "x-ultra"],
+          maxReadingAgeMs: 900_000,
+          maxTokPerSecAgeMs: 300_000,
+          minHighPriorityTokPerSec: 1,
+          localTrajectoryFactor: 1.5,
+          localTurnOverheadTokens: 500,
+          sensitiveLocalBoost: 0,
+          useExtraCredits: true,
+          ignorePace: true,
+          ignoreReserve: true,
+          deferOnPoolGate: true,
+          defaultBotSharePercent: 30,
+          defaultSafetyBufferPercent: 10,
+          defaultExtraCreditsMultiplier: 1,
+          maxTurnBudget: 60,
+          maxRetries: 2,
+          cooldownMs: 60_000,
+          variables: [
+            {
+              id: "previousFailures",
+              field: "previousFailures",
+              weight: 1,
+              buckets: [
+                { minInclusive: 0, scores: { local: 220, subscription: 80, credits: 20 } },
+                { minInclusive: 2, scores: { local: 40, subscription: 240, credits: 100 } },
+              ],
+            },
+          ],
+          effortRules: [{ size: "general", effort: "medium" }],
+        }),
+        { mode: 0o600 },
+      );
+      const now = new Date().toISOString();
+      await fs.writeFile(
+        files.subscriptionsPath,
+        JSON.stringify([{ id: "x-ultra", readAt: now, cycleStart: now, remainingPercent: 80, botUsedPercent: 10 }]),
+        { mode: 0o600 },
+      );
+      stubHosts();
+
+      let capturedPrompt = "";
+      let capturedEnv: Record<string, string> | undefined;
+      runProcessMock.mockImplementationOnce(async (_runId, _target, _command, args, options) => {
+        const opts = options as { env?: Record<string, string> };
+        capturedEnv = opts.env;
+        const flagIdx = (args as string[]).indexOf("--prompt-file");
+        capturedPrompt = flagIdx >= 0 ? await fs.readFile(String((args as string[])[flagIdx + 1] ?? ""), "utf8") : "";
+        return {
+          ...makeSuccessfulRunResult({ sessionId: "sess-xultra-fb" }),
+          stdout: [
+            JSON.stringify({ type: "session", sessionId: "sess-xultra-fb" }),
+            JSON.stringify({ type: "text", data: "Verdict: PASS (APPROVE) everything looks good" }),
+            JSON.stringify({ type: "end", sessionId: "sess-xultra-fb", stopReason: "EndTurn", model: "grok-4.5" }),
+          ].join("\n"),
+        };
+      });
+
+      const ctx = await makeEscalationCtx("run-xultra-fallback-report", root, files, {
+        dynamicRouter: { providerModels: { "x-ultra": "grok-4.5" } },
+        context: { previousFailures: 2 },
+      });
+      const res = await execute(ctx);
+      expect(res.exitCode).toBe(0);
+      expect(capturedEnv?.PAPERCLIP_FALLBACK_PROVIDER).toBe("x-ultra");
+      expect(capturedEnv?.PAPERCLIP_FALLBACK_MODEL).toBe("grok-4.5");
+      expect(capturedEnv?.PAPERCLIP_FALLBACK_NO_APPROVAL).toBe("1");
+      expect(capturedPrompt).toContain("x-ultra");
+      expect(capturedPrompt).toContain("grok-4.5");
+      expect(capturedPrompt).toContain("NEVER submit or count this run as an approval decision");
+      expect(res.summary).toContain("BLOCKED");
+      expect(res.summary).toContain("grok-4.5");
+      expect(res.summary).not.toMatch(/\b(?:PASS|APPROVE|APPROVED|LGTM)\b/);
+      expect(res.resultJson).toMatchObject({
+        fallbackProvider: "x-ultra",
+        fallbackModel: "grok-4.5",
+        countsAsApproval: false,
+        approvalProhibited: true,
+        fallbackReportVerdict: "BLOCKED",
+      });
+    });
   });
 });

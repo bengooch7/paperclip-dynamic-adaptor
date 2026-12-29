@@ -180,6 +180,7 @@ export interface RouterPolicy {
   useExtraCredits: boolean;
   ignorePace: boolean;
   ignoreReserve: boolean;
+  deferOnPoolGate?: boolean;
   defaultBotSharePercent: number;
   defaultSafetyBufferPercent: number;
   defaultExtraCreditsMultiplier: number;

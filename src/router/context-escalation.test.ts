@@ -142,7 +142,7 @@ describe("context escalation planner", () => {
     }
   });
 
-  it("picks the second-highest cloud provider as runner-up", () => {
+  it("picks the second-highest cloud provider as runner-up and respects masked evaluations", () => {
     const runner = selectCloudRunnerUp([
       evalRow("local", "local", 200),
       evalRow("sub-a", "subscription", 180),
@@ -150,6 +150,13 @@ describe("context escalation planner", () => {
       evalRow("sub-c", "subscription", 90),
     ]);
     expect(runner?.providerId).toBe("credits-b");
+
+    // When evaluations explicitly mask all cloud providers (e.g. pool gate + sensitivity), never bypass via raw providers.
+    const allMasked = selectCloudRunnerUp(
+      [evalRow("local", "local", 200, 1), evalRow("x-ultra", "subscription", 0, 0), evalRow("openrouter", "credits", 0, 0)],
+      { providers: [{ id: "x-ultra", kind: "subscription" }, { id: "openrouter", kind: "credits" }] },
+    );
+    expect(allMasked).toBeNull();
   });
 
   it("acquires Forge first, then Caroline when Forge is drained or full", async () => {

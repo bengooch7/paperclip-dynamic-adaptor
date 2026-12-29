@@ -29,6 +29,7 @@
   "useExtraCredits": true,
   "ignorePace": false,
   "ignoreReserve": false,
+  "deferOnPoolGate": true,
   "defaultBotSharePercent": 25,
   "defaultSafetyBufferPercent": 10,
   "defaultExtraCreditsMultiplier": 1.0,

@@ -162,6 +162,13 @@ function scoreProviderFromTriplet(triplet: ChannelTriplet, provider: ProviderCon
   return clamp(Number(triplet[provider.kind]), 0, 255);
 }
 
+const POOL_GATE_BLOCK_REASONS = new Set([
+  "reserve-locked",
+  "exhausted",
+  "rate-limited",
+  "extra-credits-disabled",
+]);
+
 /**
  * Pure deterministic multi-provider router (zero I/O, never throws).
  * Generalized from the 3-channel RGB router algorithm to N named providers
@@ -312,6 +319,34 @@ export function route(
       return precedenceIndex(a.id, precedence) - precedenceIndex(b.id, precedence);
     });
 
+  // Pool-gate defer: if a subscription pool gate blocked the intended/preferred subscription
+  // route (e.g. repeated failures shifted score toward x-ultra, or policy.deferOnPoolGate is
+  // enabled and subscription outscores any remaining candidate), defer the wake instead of
+  // spilling/escalating to a weaker provider or holding.
+  const poolGateBlockedSubs = evaluations.filter(
+    (e) => e.kind === "subscription" && e.mask === 0 && POOL_GATE_BLOCK_REASONS.has(e.maskReason),
+  );
+  const topBlockedSub = [...poolGateBlockedSubs].sort((a, b) => b.weightedAverage - a.weightedAverage)[0] ?? null;
+  const deferCooldownMs = Math.max(0, Math.floor(Number(policy.cooldownMs ?? 60_000)));
+  if (topBlockedSub && profile.mode !== "local-only") {
+    const bestPositive = positive[0] ?? null;
+    const subPreferredOverWinner =
+      !bestPositive || topBlockedSub.weightedAverage > bestPositive.weightedAverage;
+    if (
+      (policy.deferOnPoolGate === true && subPreferredOverWinner) ||
+      (profile.previousFailures >= 1 && policy.deferOnPoolGate !== false && subPreferredOverWinner)
+    ) {
+      return {
+        kind: "wait",
+        cooldownMs: deferCooldownMs,
+        reason: `pool-gate-deferred:${topBlockedSub.maskReason}`,
+        evaluations,
+        pace: paceList,
+        profile,
+      };
+    }
+  }
+
   if (positive.length > 0) {
     const winner = positive[0];
     const selectedHost = winner.kind === "local" ? eligibleLocalHosts[0] : undefined;
@@ -351,11 +386,22 @@ export function route(
     };
   }
 
+  if (topBlockedSub && profile.mode !== "local-only" && policy.deferOnPoolGate === true) {
+    return {
+      kind: "wait",
+      cooldownMs: deferCooldownMs,
+      reason: `pool-gate-deferred:${topBlockedSub.maskReason}`,
+      evaluations,
+      pace: paceList,
+      profile,
+    };
+  }
+
   const maxRetries = Math.max(0, Math.floor(Number(policy.maxRetries ?? 2)));
   if (profile.retryCount < maxRetries) {
     return {
       kind: "wait",
-      cooldownMs: Math.max(0, Math.floor(Number(policy.cooldownMs ?? 60_000))),
+      cooldownMs: deferCooldownMs,
       reason: "no-eligible-provider",
       evaluations,
       pace: paceList,

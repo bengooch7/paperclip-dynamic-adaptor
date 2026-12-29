@@ -524,4 +524,57 @@ describe("dynamic router engine", () => {
     const d = route({ id: "j-9", mode: "smart", size: "light", sensitivity: "no" }, partialSnapshot, partialPolicy, NOW);
     expect(d.kind).toBe("wait");
   });
+
+  it("shifts repeated failures toward subscription and defers with wait instead of escalating when pool gate blocks", () => {
+    const policy = basePolicy({
+      providers: [
+        { id: "local", kind: "local" },
+        { id: "x-ultra", kind: "subscription", botSharePercent: 30, safetyBufferPercent: 10 },
+        { id: "openrouter", kind: "credits" },
+      ],
+      fallbackPrecedence: ["local", "x-ultra", "openrouter"],
+      deferOnPoolGate: true,
+    });
+    const healthySnap = baseSnapshot({
+      subscriptions: [{ id: "x-ultra", readAt: FRESH, cycleStart: CYCLE_START, remainingPercent: 80, botUsedPercent: 10 }],
+      credits: [{ id: "openrouter", readAt: FRESH, balance: 25 }],
+    });
+
+    // At 0 previousFailures, ops prefers local.
+    const firstAttempt = route(
+      { id: "j-fail-0", mode: "smart", size: "light", workType: "ops", sensitivity: "no", previousFailures: 0 },
+      healthySnap,
+      policy,
+      NOW,
+    );
+    expect(firstAttempt.kind).toBe("run");
+    if (firstAttempt.kind === "run") expect(firstAttempt.providerId).toBe("local");
+
+    // Repeated failures (previousFailures >= 2) shift toward x-ultra.
+    const shifted = route(
+      { id: "j-fail-2", mode: "smart", size: "light", workType: "ops", sensitivity: "no", previousFailures: 2 },
+      healthySnap,
+      policy,
+      NOW,
+    );
+    expect(shifted.kind).toBe("run");
+    if (shifted.kind === "run") expect(shifted.providerId).toBe("x-ultra");
+
+    // When x-ultra pool gate blocks (reserve-locked) on repeated failures, defer with wait instead of falling back to local/credits or holding.
+    const lockedSnap = baseSnapshot({
+      subscriptions: [{ id: "x-ultra", readAt: FRESH, cycleStart: CYCLE_START, remainingPercent: 15, botUsedPercent: 10 }],
+      credits: [{ id: "openrouter", readAt: FRESH, balance: 25 }],
+    });
+    const deferred = route(
+      { id: "j-fail-locked", mode: "smart", size: "light", workType: "ops", sensitivity: "no", previousFailures: 2, retryCount: 2 },
+      lockedSnap,
+      policy,
+      NOW,
+    );
+    expect(deferred.kind).toBe("wait");
+    if (deferred.kind === "wait") {
+      expect(deferred.reason).toContain("pool-gate-deferred:");
+      expect(deferred.cooldownMs).toBe(60_000);
+    }
+  });
 });
