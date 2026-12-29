@@ -39,6 +39,8 @@ async function didLandCommitSince(cwd: string, beforeHeadSha: string | null): Pr
   }
 }
 
+export const DEFAULT_HIGH_CONTEXT_CLEAR_TOKENS = 48_000;
+
 function readTaskRetryRequestId(context: Record<string, unknown>): string | null {
   const raw = context.taskRetryRequestId;
   return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : null;
@@ -1373,6 +1375,8 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
 
       let stuckTrip: StuckTripInfo | null = null;
       let compactionTrip: CompactionTripInfo | null = null;
+      let compactionCount = 0;
+      let lastUsageTokens: number | null = null;
       let streamCardProgress = false;
       if (guardrailsConfig) {
         if (!sawStdoutLogChunks && proc.stdout) {
@@ -1393,6 +1397,8 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         stuckTrip = stuckDetector?.getState().tripped ?? null;
         const compactionState = compactionMonitor?.getState();
         compactionTrip = compactionState?.tripped ?? null;
+        compactionCount = compactionState?.compactionCount ?? 0;
+        lastUsageTokens = compactionState?.lastUsageTokens ?? null;
         streamCardProgress = Boolean(
           cardProgressTracker?.hasProgress() || compactionState?.streamCardProgress,
         );
@@ -1404,7 +1410,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       return {
         proc,
         parsed,
-        guardrails: { stuckTrip, compactionTrip, streamCardProgress },
+        guardrails: { stuckTrip, compactionTrip, compactionCount, lastUsageTokens, streamCardProgress },
         escalation: {
           tripped: Boolean(escalationState?.tripped),
           sessionId: escalationState?.sessionId ?? parsed.sessionId,
@@ -1776,6 +1782,25 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         }
       }
 
+      const observedContextTokens =
+        attempt.guardrails.lastUsageTokens ??
+        (attempt.parsed.inputTokens + attempt.parsed.cachedInputTokens);
+      const sawCompaction =
+        attempt.guardrails.compactionCount > 0 || attempt.escalation.compactionCount > 0;
+      const clearBloatedSession =
+        finalResult.errorCode === CONTEXT_THRASH_ERROR_CODE ||
+        (finalResult.errorCode === MAX_TURNS_ERROR_CODE &&
+          (sawCompaction || observedContextTokens >= DEFAULT_HIGH_CONTEXT_CLEAR_TOKENS));
+      if (clearBloatedSession) {
+        finalResult = {
+          ...finalResult,
+          sessionId: null,
+          sessionParams: null,
+          sessionDisplayId: null,
+          clearSession: true,
+        };
+      }
+
       await recordGuardrailCountersAndBlock(finalResult, { afterSnapshot, landedCommit });
 
       return finalResult;
@@ -1899,7 +1924,6 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         stateDir: resolveInferenceStateDir(),
       });
       const handoff = attempt.escalation.handoffSummary;
-      const resumeId = attempt.escalation.sessionId ?? attempt.parsed.sessionId ?? sessionId;
 
       if (plan.kind === "retry-128k") {
         const target = parsedDynamicRouter?.localHosts?.find((host) => host.id === plan.host);
@@ -1955,13 +1979,13 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         });
         await onLog(
           "stdout",
-          `[compaction-escalation] thrash on ${previousHost ?? "unknown"}; retrying on ${plan.host}/${plan.seat}\n`,
+          `[compaction-escalation] thrash on ${previousHost ?? "unknown"}; retrying on ${plan.host}/${plan.seat} with a fresh session\n`,
         );
-        const retried = await runEscalatedAttempt(resumeId, handoff);
+        const retried = await runEscalatedAttempt(null, handoff);
         if (shouldEscalate(retried) || overflowed(retried) || retried.escalation.tripped) {
           return await escalateAfterThrash(retried, depth);
         }
-        return await finalizeWithGuardrails(retried, toResult(retried));
+        return await finalizeWithGuardrails(retried, toResult(retried, true, true));
       }
 
       if (plan.kind === "retry-cloud") {
@@ -1996,10 +2020,10 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         });
         await onLog(
           "stdout",
-          `[compaction-escalation] beyond-128k; retrying on cloud runner-up ${plan.providerId}\n`,
+          `[compaction-escalation] beyond-128k; retrying on cloud runner-up ${plan.providerId} with a fresh session\n`,
         );
-        const retried = await runEscalatedAttempt(resumeId, handoff);
-        return await finalizeWithGuardrails(retried, toResult(retried));
+        const retried = await runEscalatedAttempt(null, handoff);
+        return await finalizeWithGuardrails(retried, toResult(retried, true, true));
       }
 
       if (plan.kind === "local-only-overflow") {
@@ -2022,6 +2046,10 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
           errorMessage: "local-only context overflow beyond 128k; route card back to Isabelle for decomposition",
           provider: "local",
           biller: "local",
+          sessionId: null,
+          sessionParams: null,
+          sessionDisplayId: null,
+          clearSession: true,
           resultJson: {
             localOnly: true,
             contextOverflowBeyond128k: true,

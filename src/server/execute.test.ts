@@ -2708,8 +2708,8 @@ describe("grok_local execute", () => {
           await opts.onLog?.("stdout", compactChunk("2026-12-25T03:05:00.000Z"));
           return { exitCode: 1, signal: "SIGTERM", timedOut: false, stdout: "", stderr: "terminated" };
         }
-        expect((args as string[]).includes("--resume")).toBe(true);
-        expect((args as string[])[(args as string[]).indexOf("--resume") + 1]).toBe("sess-thrash");
+        // Card C: escalated attempts start fresh with handoff instead of --resume
+        expect((args as string[]).includes("--resume")).toBe(false);
         return makeSuccessfulRunResult({ sessionId: "sess-128k" });
       });
 
@@ -2741,7 +2741,7 @@ describe("grok_local execute", () => {
       expect(seenHosts[1]).toBe("caroline");
     });
 
-    it("falls back to a fresh session with a compact handoff when --resume fails", async () => {
+    it("starts escalated attempts with a fresh session and compact handoff instead of --resume", async () => {
       const root = await makeTempRoot();
       const files = await writeEscalationFixtures(root);
       stubHosts();
@@ -2758,18 +2758,105 @@ describe("grok_local execute", () => {
           await opts.onLog?.("stdout", compactChunk("2026-12-25T03:04:00.000Z"));
           return { exitCode: 1, signal: "SIGTERM", timedOut: false, stdout: "", stderr: "" };
         }
-        if (calls === 2) {
-          expect((args as string[]).includes("--resume")).toBe(true);
-          return { exitCode: 1, signal: null, timedOut: false, stdout: "", stderr: "cross-endpoint resume failed" };
-        }
         expect((args as string[]).includes("--resume")).toBe(false);
         return makeSuccessfulRunResult({ sessionId: "sess-fresh" });
       });
-      const res = await execute(await makeEscalationCtx("run-resume-fallback", root, files));
+      const ctx = await makeEscalationCtx("run-escalate-fresh", root, files);
+      ctx.runtime.sessionParams = { sessionId: "sess-bloated", cwd: root };
+      const res = await execute(ctx);
       expect(res.exitCode).toBe(0);
-      expect(calls).toBe(3);
-      expect(prompts[2]).toContain("Compact handoff summary");
-      expect(prompts[2]).toContain("compaction-thrash");
+      expect(calls).toBe(2);
+      expect(res.sessionId).toBe("sess-fresh");
+      expect(prompts[1]).toContain("Compact handoff summary");
+      expect(prompts[1]).toContain("compaction-thrash");
+    });
+
+    it("clears the task session after context_thrash, local_only_context_overflow, and high-context max_turns_exhausted, while keeping low-context max_turns sessions", async () => {
+      const root = await makeTempRoot();
+      const files = await writeEscalationFixtures(root, "Local-Only");
+      stubHosts();
+
+      // 1) local_only_context_overflow clears session
+      runProcessMock.mockImplementationOnce(async (_runId, _target, _command, _args, options) => {
+        const opts = options as { onLog?: (stream: string, chunk: string) => Promise<void> };
+        await opts.onLog?.("stdout", compactChunk("2026-12-25T03:00:00.000Z"));
+        await opts.onLog?.("stdout", compactChunk("2026-12-25T03:01:00.000Z"));
+        return { exitCode: 1, signal: "SIGTERM", timedOut: false, stdout: "", stderr: "" };
+      });
+      const overflowCtx = await makeEscalationCtx("run-clear-overflow", root, files, { seatLadder: ["forge/1"] });
+      overflowCtx.runtime.sessionParams = { sessionId: "sess-old-overflow", cwd: root };
+      const rOverflow = await execute(overflowCtx);
+      expect(rOverflow.errorCode).toBe("local_only_context_overflow");
+      expect(rOverflow.clearSession).toBe(true);
+      expect(rOverflow.sessionId).toBeNull();
+      expect(rOverflow.sessionParams).toBeNull();
+
+      // 2) context_thrash clears session
+      runProcessMock.mockImplementationOnce(async () => ({
+        pid: null,
+        startedAt: new Date().toISOString(),
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        stdout: [
+          JSON.stringify({ type: "session", sessionId: "sess-thrash-clear" }),
+          JSON.stringify({ type: "auto_compact_started", percentage: 92 }),
+          JSON.stringify({ type: "auto_compact_started", percentage: 93 }),
+          JSON.stringify({ type: "end", sessionId: "sess-thrash-clear", stopReason: "cancelled" }),
+        ].join("\n"),
+        stderr: "",
+      }));
+      const thrashCtx = await makeCtx("run-clear-thrash", root);
+      thrashCtx.config = { cwd: root, guardrails: { enabled: true, emptySuccessEnabled: false } };
+      thrashCtx.runtime.sessionParams = { sessionId: "sess-thrash-clear", cwd: root };
+      const rThrash = await execute(thrashCtx);
+      expect(rThrash.errorCode).toBe("context_thrash");
+      expect(rThrash.clearSession).toBe(true);
+      expect(rThrash.sessionParams).toBeNull();
+
+      // 3) High-context max_turns_exhausted (>= 48k usage tokens) clears session
+      runProcessMock.mockImplementationOnce(async () => ({
+        pid: null,
+        startedAt: new Date().toISOString(),
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        stdout: [
+          JSON.stringify({ type: "usage", usage: { input_tokens: 49_000, cache_read_input_tokens: 3_000 } }),
+          JSON.stringify({ type: "max_turns_reached" }),
+          JSON.stringify({ type: "end", sessionId: "sess-mt-high", stopReason: "cancelled" }),
+        ].join("\n"),
+        stderr: "Error: max turns reached\n",
+      }));
+      const highMtCtx = await makeCtx("run-clear-mt-high", root);
+      highMtCtx.config = { cwd: root, guardrails: { enabled: true, emptySuccessEnabled: false } };
+      highMtCtx.runtime.sessionParams = { sessionId: "sess-mt-high", cwd: root };
+      const rHighMt = await execute(highMtCtx);
+      expect(rHighMt.errorCode).toBe("max_turns_exhausted");
+      expect(rHighMt.clearSession).toBe(true);
+      expect(rHighMt.sessionParams).toBeNull();
+
+      // 4) Low-context max_turns_exhausted (< 48k, 0 compactions) preserves session
+      runProcessMock.mockImplementationOnce(async () => ({
+        pid: null,
+        startedAt: new Date().toISOString(),
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        stdout: [
+          JSON.stringify({ type: "usage", usage: { input_tokens: 12_000, cache_read_input_tokens: 0 } }),
+          JSON.stringify({ type: "max_turns_reached" }),
+          JSON.stringify({ type: "end", sessionId: "sess-mt-low", stopReason: "cancelled" }),
+        ].join("\n"),
+        stderr: "Error: max turns reached\n",
+      }));
+      const lowMtCtx = await makeCtx("run-keep-mt-low", root);
+      lowMtCtx.config = { cwd: root, guardrails: { enabled: true, emptySuccessEnabled: false } };
+      lowMtCtx.runtime.sessionParams = { sessionId: "sess-mt-low", cwd: root };
+      const rLowMt = await execute(lowMtCtx);
+      expect(rLowMt.errorCode).toBe("max_turns_exhausted");
+      expect(rLowMt.clearSession).toBe(false);
+      expect(rLowMt.sessionId).toBe("sess-mt-low");
     });
 
     it("escalates to the cloud runner-up when classificationsPath is omitted and issueId is present", async () => {
