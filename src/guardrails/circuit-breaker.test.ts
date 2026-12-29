@@ -7,7 +7,11 @@ import {
   EMPTY_SUCCESS_ERROR_CODE,
   MAX_TURNS_ERROR_CODE,
   blockIssueAfterRetryCap,
+  clearIssueLatch,
   detectEmptySuccess,
+  evaluateIssueBreakerFromRuns,
+  isIssueLatched,
+  latchIssueCircuitBreaker,
   markContextOverflow,
   markMaxTurnsExhausted,
   recordFailureAndCheckRetryCap,
@@ -42,6 +46,25 @@ describe("circuit-breaker", () => {
       streamCardProgress: false,
     });
     expect(progressed).toBeNull();
+
+    const blockedOnCard = detectEmptySuccess({
+      result: { exitCode: 0 },
+      issueId: "issue-1",
+      beforeSnapshot: { ...snap, status: "blocked" },
+      afterSnapshot: { ...snap, status: "blocked" },
+      streamCardProgress: false,
+    });
+    expect(blockedOnCard).toBeNull();
+
+    const committed = detectEmptySuccess({
+      result: { exitCode: 0 },
+      issueId: "issue-1",
+      beforeSnapshot: snap,
+      afterSnapshot: snap,
+      streamCardProgress: false,
+      landedCommit: true,
+    });
+    expect(committed).toBeNull();
   });
 
   it("tags real Grok CLI 1.0.41 turn-cap exits with max_turns_exhausted and leaves other failures untouched", () => {
@@ -171,85 +194,297 @@ describe("circuit-breaker", () => {
     }
   });
 
-  it("blocks with unblockDescriptor and posts [lead-alert], preserving in_review and pending stages", async () => {
+  it("blocks with unblockDescriptor only when a real blocker exists, and latches locally without blocking otherwise", async () => {
     const calls: Array<{ url: string; method?: string; body?: string }> = [];
     const fetchOk = vi.fn(async (url: string, init?: { method?: string; body?: string }) => {
       calls.push({ url, method: init?.method, body: init?.body });
       return { ok: true, status: 200, json: async () => ({}) };
     });
 
-    const blocked = await blockIssueAfterRetryCap({
-      apiBaseUrl: "http://127.0.0.1:3100",
-      authToken: "test-token",
-      issueId: "issue-1",
-      agentId: "agent-1",
-      agentName: "Worker",
-      errorCode: "loop_detected",
-      count: 2,
-      currentStatus: "in_progress",
-      fetchImpl: fetchOk,
-    });
-    expect(blocked.blocked).toBe(true);
-    expect(blocked.commentPosted).toBe(true);
-    const patchCall = calls.find((c) => c.method === "PATCH");
-    expect(JSON.parse(patchCall?.body ?? "{}")).toMatchObject({
-      status: "blocked",
-      unblockDescriptor: { owner: { agentId: "agent-1" } },
-    });
-    const commentCall = calls.find((c) => c.method === "POST" && c.url.endsWith("/comments"));
-    expect(commentCall?.body).toContain("[lead-alert]");
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cb-block-latch-"));
+    try {
+      const noBlocker = await blockIssueAfterRetryCap({
+        apiBaseUrl: "http://127.0.0.1:3100",
+        authToken: "test-token",
+        issueId: "issue-no-blocker",
+        agentId: "agent-1",
+        agentName: "Worker",
+        errorCode: "loop_detected",
+        count: 2,
+        currentStatus: "in_progress",
+        statePath: dir,
+        fetchImpl: fetchOk,
+      });
+      expect(noBlocker.blocked).toBe(false);
+      expect(noBlocker.noBlockerCard).toBe(true);
+      expect(noBlocker.latched).toBe(true);
+      expect(noBlocker.commentPosted).toBe(true);
+      expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+      expect(isIssueLatched({ statePath: dir, issueId: "issue-no-blocker" })?.latched).toBe(true);
 
-    // Preserve in_review (skip PATCH)
-    calls.length = 0;
-    const inReview = await blockIssueAfterRetryCap({
-      apiBaseUrl: "http://127.0.0.1:3100",
-      authToken: "test-token",
-      issueId: "issue-2",
-      agentId: "agent-1",
-      errorCode: "loop_detected",
-      count: 2,
-      currentStatus: "in_review",
-      fetchImpl: fetchOk,
-    });
-    expect(inReview.preservedInReview).toBe(true);
-    expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+      calls.length = 0;
+      const blocked = await blockIssueAfterRetryCap({
+        apiBaseUrl: "http://127.0.0.1:3100",
+        authToken: "test-token",
+        issueId: "issue-1",
+        agentId: "agent-1",
+        agentName: "Worker",
+        errorCode: "loop_detected",
+        count: 2,
+        currentStatus: "in_progress",
+        hasRealBlocker: true,
+        statePath: dir,
+        fetchImpl: fetchOk,
+      });
+      expect(blocked.blocked).toBe(true);
+      expect(blocked.commentPosted).toBe(true);
+      const patchCall = calls.find((c) => c.method === "PATCH");
+      expect(JSON.parse(patchCall?.body ?? "{}")).toMatchObject({
+        status: "blocked",
+        unblockDescriptor: { owner: { agentId: "agent-1" } },
+      });
+      const commentCall = calls.find((c) => c.method === "POST" && c.url.endsWith("/comments"));
+      expect(commentCall?.body).toContain("[lead-alert]");
 
-    // Preserve pending stage (skip PATCH)
-    calls.length = 0;
-    const pendingStage = await blockIssueAfterRetryCap({
-      apiBaseUrl: "http://127.0.0.1:3100",
-      authToken: "test-token",
-      issueId: "issue-3",
-      agentId: "agent-1",
-      errorCode: "loop_detected",
-      count: 2,
-      currentStatus: "in_progress",
-      executionStateStatus: "pending",
-      fetchImpl: fetchOk,
-    });
-    expect(pendingStage.preservedPendingStage).toBe(true);
-    expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+      calls.length = 0;
+      const inReview = await blockIssueAfterRetryCap({
+        apiBaseUrl: "http://127.0.0.1:3100",
+        authToken: "test-token",
+        issueId: "issue-2",
+        agentId: "agent-1",
+        errorCode: "loop_detected",
+        count: 2,
+        currentStatus: "in_review",
+        hasRealBlocker: true,
+        fetchImpl: fetchOk,
+      });
+      expect(inReview.preservedInReview).toBe(true);
+      expect(calls.some((c) => c.method === "PATCH")).toBe(false);
 
-    // Report HTTP 422 honestly
-    const fetch422 = vi.fn(async (_url: string, init?: { method?: string }) => {
-      if (init?.method === "PATCH") {
-        return { ok: false, status: 422, json: async () => ({ error: "invalid descriptor" }) };
-      }
-      return { ok: true, status: 201, json: async () => ({}) };
+      calls.length = 0;
+      const pendingStage = await blockIssueAfterRetryCap({
+        apiBaseUrl: "http://127.0.0.1:3100",
+        authToken: "test-token",
+        issueId: "issue-3",
+        agentId: "agent-1",
+        errorCode: "loop_detected",
+        count: 2,
+        currentStatus: "in_progress",
+        executionStateStatus: "pending",
+        hasRealBlocker: true,
+        fetchImpl: fetchOk,
+      });
+      expect(pendingStage.preservedPendingStage).toBe(true);
+      expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+
+      const fetch422 = vi.fn(async (_url: string, init?: { method?: string }) => {
+        if (init?.method === "PATCH") {
+          return { ok: false, status: 422, json: async () => ({ error: "invalid descriptor" }) };
+        }
+        return { ok: true, status: 201, json: async () => ({}) };
+      });
+      const failed = await blockIssueAfterRetryCap({
+        apiBaseUrl: "http://127.0.0.1:3100",
+        authToken: "test-token",
+        issueId: "issue-4",
+        agentId: "agent-1",
+        errorCode: "loop_detected",
+        count: 2,
+        currentStatus: "in_progress",
+        hasRealBlocker: true,
+        fetchImpl: fetch422,
+      });
+      expect(failed.blocked).toBe(false);
+      expect(failed.patchStatus).toBe(422);
+      expect(failed.patchError).toContain("invalid descriptor");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("tracks counts per (issue, agent) across error codes, enforces a card ceiling, and requires board session release for latches", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cb-agent-ceiling-"));
+    try {
+      const a1 = recordFailureAndCheckRetryCap({
+        statePath: dir,
+        issueId: "issue-x",
+        agentId: "agent-enoch",
+        errorCode: "context_thrash",
+        maxAutomaticRetries: 2,
+        maxCardAutomaticRetries: 4,
+      });
+      expect(a1).toMatchObject({ count: 1, agentCount: 1, cardCount: 1, tripped: false, cardTripped: false });
+
+      const a2 = recordFailureAndCheckRetryCap({
+        statePath: dir,
+        issueId: "issue-x",
+        agentId: "agent-enoch",
+        errorCode: "max_turns_exhausted",
+        maxAutomaticRetries: 2,
+        maxCardAutomaticRetries: 4,
+      });
+      expect(a2).toMatchObject({ count: 2, agentCount: 2, cardCount: 2, tripped: true, cardTripped: false });
+
+      resetRetryCounters({ statePath: dir, issueId: "issue-x", agentId: "agent-mimir" });
+      const b1 = recordFailureAndCheckRetryCap({
+        statePath: dir,
+        issueId: "issue-x",
+        agentId: "agent-mimir",
+        errorCode: "max_turns_exhausted",
+        maxAutomaticRetries: 3,
+        maxCardAutomaticRetries: 4,
+      });
+      expect(b1.cardCount).toBe(3);
+      expect(b1.cardTripped).toBe(false);
+
+      const c1 = recordFailureAndCheckRetryCap({
+        statePath: dir,
+        issueId: "issue-x",
+        agentId: "agent-ron",
+        errorCode: "empty_success",
+        maxAutomaticRetries: 3,
+        maxCardAutomaticRetries: 4,
+      });
+      expect(c1.cardCount).toBe(4);
+      expect(c1.cardTripped).toBe(true);
+      expect(c1.tripped).toBe(true);
+
+      latchIssueCircuitBreaker({ statePath: dir, issueId: "issue-x", agentId: "agent-ron", errorCode: "empty_success", count: 4 });
+      expect(clearIssueLatch({ statePath: dir, issueId: "issue-x" })).toEqual({
+        cleared: false,
+        rejected: true,
+      });
+      expect(clearIssueLatch({ statePath: dir, issueId: "issue-x", actorType: "agent", actorSource: "agent_key" })).toEqual({
+        cleared: false,
+        rejected: true,
+      });
+      expect(clearIssueLatch({ statePath: dir, issueId: "issue-x", actorType: "board", actorSource: "board_key" })).toEqual({
+        cleared: false,
+        rejected: true,
+      });
+      expect(isIssueLatched({ statePath: dir, issueId: "issue-x" })?.latched).toBe(true);
+
+      expect(clearIssueLatch({ statePath: dir, issueId: "issue-x", taskRetryRequestId: "retry-req-1" })).toEqual({
+        cleared: true,
+      });
+      expect(isIssueLatched({ statePath: dir, issueId: "issue-x" })).toBeNull();
+
+      // Legacy 2-part issueId::errorCode keys are pruned and excluded from cardCount.
+      const legacyIssue = "issue-legacy";
+      fs.writeFileSync(
+        path.join(dir, `${legacyIssue}.json`),
+        JSON.stringify({ [`${legacyIssue}::max_turns_exhausted`]: { count: 4, updatedAt: new Date().toISOString() } }),
+        { mode: 0o600 },
+      );
+      const afterLegacy = recordFailureAndCheckRetryCap({
+        statePath: dir,
+        issueId: legacyIssue,
+        agentId: "agent-new",
+        errorCode: "max_turns_exhausted",
+        maxAutomaticRetries: 2,
+        maxCardAutomaticRetries: 4,
+      });
+      expect(afterLegacy).toMatchObject({ count: 1, agentCount: 1, cardCount: 1, tripped: false, cardTripped: false });
+      const writtenLegacy = JSON.parse(fs.readFileSync(path.join(dir, `${legacyIssue}.json`), "utf8")) as Record<string, unknown>;
+      expect(`${legacyIssue}::max_turns_exhausted` in writtenLegacy).toBe(false);
+
+      // Failed writeRetryState reports latched: false rather than misreporting success.
+      const badStatePath = path.join(dir, "not-a-dir");
+      fs.writeFileSync(badStatePath, "blocking-file", { mode: 0o600 });
+      expect(latchIssueCircuitBreaker({
+        statePath: badStatePath,
+        issueId: "issue-write-fail",
+        agentId: "agent-1",
+        errorCode: "loop_detected",
+        count: 2,
+      })).toBeNull();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("derives authoritative breaker counts and latch from server runs, handles normalized server stopReason, ignores foreign/pre-epoch runs, and releases via Retry or human UI activity", () => {
+    const runs = [
+      // Pre-deploy historical failures (< DEFAULT_BREAKER_EPOCH_AT) must not retroactively latch
+      { runId: "old-1", contextIssueId: "issue-srv", agentId: "enoch", status: "failed", errorCode: "max_turns_exhausted", createdAt: "2026-12-20T01:00:00Z" },
+      { runId: "old-2", contextIssueId: "issue-srv", agentId: "enoch", status: "failed", errorCode: "max_turns_exhausted", createdAt: "2026-12-28T01:00:00Z" },
+    ];
+    expect(evaluateIssueBreakerFromRuns({ runs, issueId: "issue-srv" })).toEqual({
+      latched: false,
+      latchErrorCode: null,
+      latchCount: 0,
+      cardCount: 0,
+      agentCounts: {},
     });
-    const failed = await blockIssueAfterRetryCap({
-      apiBaseUrl: "http://127.0.0.1:3100",
-      authToken: "test-token",
-      issueId: "issue-4",
-      agentId: "agent-1",
-      errorCode: "loop_detected",
-      count: 2,
-      currentStatus: "in_progress",
-      fetchImpl: fetch422,
+
+    const liveRuns = [
+      ...runs,
+      // Foreign runs (other card or missing contextIssueId) must be ignored even if on this card's timeline
+      { runId: "foreign-1", contextIssueId: "issue-other", agentId: "enoch", status: "failed", errorCode: "loop_detected", createdAt: "2026-12-29T06:01:00Z" },
+      { runId: "foreign-2", contextIssueId: "issue-other", agentId: "enoch", status: "failed", errorCode: "loop_detected", createdAt: "2026-12-29T06:02:00Z" },
+      { runId: "r1", contextIssueId: "issue-srv", agentId: "enoch", status: "failed", errorCode: "context_thrash", createdAt: "2026-12-29T06:03:00Z" },
+      // Server normalized blocked_noop/breaker_latched carries stopReason="completed" and finalResponseRecorded=false -> must NOT reset counters
+      { runId: "r-noop", contextIssueId: "issue-srv", agentId: "enoch", status: "succeeded", resultJson: { stopReason: "completed", finalResponseRecorded: false }, createdAt: "2026-12-29T06:04:00Z" },
+      // Foreign person Retry on another issue must NOT clear this card
+      { runId: "foreign-retry", contextIssueId: "issue-other", agentId: "enoch", status: "succeeded", retriedBy: { kind: "person" }, createdAt: "2026-12-29T06:04:30Z" },
+      { runId: "r2", contextIssueId: "issue-srv", agentId: "enoch", status: "failed", errorCode: "max_turns_exhausted", createdAt: "2026-12-29T06:05:00Z" },
+      // Server normalized skipped wake (stopReason="completed", finalResponseRecorded=false) keeps latch intact
+      { runId: "r3", contextIssueId: "issue-srv", agentId: "enoch", status: "succeeded", resultJson: { stopReason: "completed", finalResponseRecorded: false }, createdAt: "2026-12-29T06:06:00Z" },
+      // Automatic recovery retry does NOT unlatch
+      { runId: "r5", contextIssueId: "issue-srv", agentId: "enoch", status: "failed", errorCode: "empty_success", retriedBy: { kind: "automatic" }, createdAt: "2026-12-29T06:08:00Z" },
+    ];
+    const s1 = evaluateIssueBreakerFromRuns({ runs: liveRuns, issueId: "issue-srv", maxAutomaticRetries: 2, maxCardAutomaticRetries: 4 });
+    expect(s1.latched).toBe(true);
+    expect(s1.cardCount).toBe(3);
+
+    // An agent comment in /activity never unlatches, nor does a pre-latch human comment.
+    const sAgentActivity = evaluateIssueBreakerFromRuns({
+      runs: liveRuns,
+      issueId: "issue-srv",
+      activity: [
+        { id: "act-pre", actorType: "user", action: "issue.comment_added", createdAt: "2026-12-29T06:00:00Z" },
+        { id: "act-agent", actorType: "agent", action: "issue.comment_added", createdAt: "2026-12-29T06:09:00Z" },
+      ],
     });
-    expect(failed.blocked).toBe(false);
-    expect(failed.patchStatus).toBe(422);
-    expect(failed.patchError).toContain("invalid descriptor");
+    expect(sAgentActivity.latched).toBe(true);
+
+    // Any human UI comment (`actorType: "user"`) or UI status/assignee update strictly after latch clears it cleanly.
+    const sHumanComment = evaluateIssueBreakerFromRuns({
+      runs: liveRuns,
+      issueId: "issue-srv",
+      activity: [{ id: "act-human", actorType: "user", action: "issue.comment_added", createdAt: "2026-12-29T06:09:00Z" }],
+    });
+    expect(sHumanComment.latched).toBe(false);
+    expect(sHumanComment.cardCount).toBe(0);
+    expect(sHumanComment.agentCounts).toEqual({});
+
+    const sHumanReassign = evaluateIssueBreakerFromRuns({
+      runs: liveRuns,
+      issueId: "issue-srv",
+      activity: [{ id: "act-assign", actorType: "user", action: "issue.updated", details: { changes: { assigneeAgentId: { from: "enoch", to: "mimir" } } }, createdAt: "2026-12-29T06:09:30Z" }],
+    });
+    expect(sHumanReassign.latched).toBe(false);
+
+    // Productive server run (stopReason="completed", finalResponseRecorded=true) clears that agent's counter.
+    const afterProductiveRun = evaluateIssueBreakerFromRuns({
+      runs: [
+        { runId: "p1", contextIssueId: "issue-srv", agentId: "enoch", status: "failed", errorCode: "empty_success", createdAt: "2026-12-29T06:01:00Z" },
+        { runId: "p2", contextIssueId: "issue-srv", agentId: "enoch", status: "succeeded", resultJson: { stopReason: "completed", finalResponseRecorded: true }, createdAt: "2026-12-29T06:02:00Z" },
+      ],
+      issueId: "issue-srv",
+    });
+    expect(afterProductiveRun.cardCount).toBe(0);
+    expect(afterProductiveRun.agentCounts).toEqual({});
+
+    // Person retry resets all prior failures and unlatches when it succeeds cleanly
+    const afterPersonRetry = [
+      ...liveRuns,
+      { runId: "r6", contextIssueId: "issue-srv", agentId: "enoch", status: "succeeded", resultJson: { stopReason: "completed", finalResponseRecorded: true }, retriedBy: { kind: "person" }, createdAt: "2026-12-29T06:10:00Z" },
+    ];
+    const s2 = evaluateIssueBreakerFromRuns({ runs: afterPersonRetry, issueId: "issue-srv", maxAutomaticRetries: 2, maxCardAutomaticRetries: 4 });
+    expect(s2.latched).toBe(false);
+    expect(s2.cardCount).toBe(0);
+    expect(s2.agentCounts).toEqual({});
   });
 
   it("defaults retryStatePath when enabled and omitted, while honoring explicit disable", () => {

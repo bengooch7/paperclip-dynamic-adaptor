@@ -1922,10 +1922,18 @@ describe("grok_local execute", () => {
       const root = await makeTempRoot();
       const retryDir = path.join(root, "retries");
       const calls: Array<{ url: string; method?: string; body?: string }> = [];
+      const serverRuns: Array<Record<string, unknown>> = [];
+      let tick = 0;
       vi.stubGlobal(
         "fetch",
         vi.fn(async (url: string, init?: { method?: string; body?: string }) => {
           calls.push({ url: String(url), method: init?.method, body: init?.body });
+          if (String(url).endsWith("/runs")) {
+            return { ok: true, status: 200, json: async () => serverRuns };
+          }
+          if (String(url).includes("/activity")) {
+            return { ok: true, status: 200, json: async () => [] };
+          }
           if (String(url).endsWith("/comments") && !init?.method) {
             return { ok: true, status: 200, json: async () => [] };
           }
@@ -1960,28 +1968,56 @@ describe("grok_local execute", () => {
       expect(r1.exitCode).toBe(1);
       expect(r1.errorCode).toBe("empty_success");
       expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+      serverRuns.push({
+        runId: "run-cb-1",
+        contextIssueId: "issue-cb-1",
+        agentId: "agent-1",
+        status: "failed",
+        errorCode: r1.errorCode,
+        createdAt: `2026-12-29T06:0${++tick}:00Z`,
+      });
 
       const r2 = await execute(await makeRunCtx("run-cb-2"));
       expect(r2.exitCode).toBe(1);
       expect(r2.errorCode).toBe("empty_success");
-      const patchCall = calls.find((c) => c.method === "PATCH");
-      expect(patchCall).toBeDefined();
-      expect(JSON.parse(patchCall?.body ?? "{}")).toMatchObject({
-        status: "blocked",
-        unblockDescriptor: { owner: { agentId: "agent-1" } },
-      });
+      // No real blocker card on issue-cb-1: never PATCH status=blocked, post [lead-alert], and enforce via server /runs.
+      expect(calls.some((c) => c.method === "PATCH")).toBe(false);
       const commentCall = calls.find((c) => c.method === "POST" && c.url.endsWith("/comments"));
       expect(commentCall?.body).toContain("[lead-alert]");
+      serverRuns.push({
+        runId: "run-cb-2",
+        contextIssueId: "issue-cb-1",
+        agentId: "agent-1",
+        status: "failed",
+        errorCode: r2.errorCode,
+        createdAt: `2026-12-29T06:0${++tick}:00Z`,
+      });
+
+      // Subsequent automatic wake on the latched card exits 0 before spawning grok.
+      const beforeSpawns = runProcessMock.mock.calls.length;
+      const r3 = await execute(await makeRunCtx("run-cb-3"));
+      expect(r3.exitCode).toBe(0);
+      expect(r3.errorCode).toBeNull();
+      expect(r3.resultJson).toMatchObject({ breakerLatched: true, skippedBeforeSpawn: true, latchSource: "server_runs" });
+      expect(runProcessMock.mock.calls.length).toBe(beforeSpawns);
     });
 
     it("tags real Grok 1.0.41 max_turns_reached exits and counts them toward retry-cap blocking", async () => {
       const root = await makeTempRoot();
       const retryDir = path.join(root, "retries-mt");
       const calls: Array<{ url: string; method?: string; body?: string }> = [];
+      const serverRuns: Array<Record<string, unknown>> = [];
+      let tick = 0;
       vi.stubGlobal(
         "fetch",
         vi.fn(async (url: string, init?: { method?: string; body?: string }) => {
           calls.push({ url: String(url), method: init?.method, body: init?.body });
+          if (String(url).endsWith("/runs")) {
+            return { ok: true, status: 200, json: async () => serverRuns };
+          }
+          if (String(url).includes("/activity")) {
+            return { ok: true, status: 200, json: async () => [] };
+          }
           if (String(url).endsWith("/comments") && !init?.method) {
             return { ok: true, status: 200, json: async () => [] };
           }
@@ -2025,23 +2061,375 @@ describe("grok_local execute", () => {
       expect(r1.errorCode).toBe("max_turns_exhausted");
       expect(calls.some((c) => c.url.includes("/api/issues/issue-real-id"))).toBe(true);
       expect(calls.some((c) => c.url.includes("/api/issues/task-other-id"))).toBe(false);
+      serverRuns.push({
+        runId: "run-mt-1",
+        contextIssueId: "issue-real-id",
+        agentId: "agent-1",
+        status: "failed",
+        errorCode: r1.errorCode,
+        createdAt: `2026-12-29T06:0${++tick}:00Z`,
+      });
 
       const r2 = await execute(await makeRunCtx("run-mt-2"));
       expect(r2.exitCode).toBe(1);
       expect(r2.errorCode).toBe("max_turns_exhausted");
-      const patchCall = calls.find((c) => c.method === "PATCH");
-      expect(patchCall?.url).toContain("/api/issues/issue-real-id");
-      expect(JSON.parse(patchCall?.body ?? "{}")).toMatchObject({
-        status: "blocked",
-        unblockDescriptor: { owner: { agentId: "agent-1" } },
+      expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+      const commentCall = calls.find((c) => c.method === "POST" && c.url.endsWith("/comments"));
+      expect(commentCall?.body).toContain("[lead-alert]");
+      serverRuns.push({
+        runId: "run-mt-2",
+        contextIssueId: "issue-real-id",
+        agentId: "agent-1",
+        status: "failed",
+        errorCode: r2.errorCode,
+        createdAt: `2026-12-29T06:0${++tick}:00Z`,
       });
+
+      // Latched wake exits 0 without spawning even if wakeReason=issue_commented arrives without human /activity release.
+      const autoCtx = await makeRunCtx("run-mt-3");
+      autoCtx.context = { ...autoCtx.context, wakeReason: "issue_commented" };
+      const r3 = await execute(autoCtx);
+      expect(r3.exitCode).toBe(0);
+      expect(r3.resultJson).toMatchObject({ breakerLatched: true, skippedBeforeSpawn: true, latchSource: "server_runs" });
+      expect(runProcessMock).toHaveBeenCalledTimes(2);
+    });
+
+    it("clears retry counters on landed commit (git rev-parse HEAD change), ignores non-progress wakes on blocked cards, and isolates other agents' successes", async () => {
+      const { execFileSync } = await import("node:child_process");
+      const root = await makeTempRoot();
+      const repoDir = path.join(root, "git-repo");
+      await fs.mkdir(repoDir, { recursive: true });
+      execFileSync("git", ["init"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.name", "Test User"], { cwd: repoDir });
+      await fs.writeFile(path.join(repoDir, "README.md"), "base\n", "utf8");
+      execFileSync("git", ["add", "README.md"], { cwd: repoDir });
+      execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir });
+
+      const retryDir = path.join(root, "retries-git");
+      let issueStatus = "in_progress";
+      const gitServerRuns: Array<Record<string, unknown>> = [];
+      let gitTick = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string, init?: { method?: string }) => {
+          if (String(url).endsWith("/runs")) {
+            return { ok: true, status: 200, json: async () => gitServerRuns };
+          }
+          if (String(url).includes("/activity")) {
+            return { ok: true, status: 200, json: async () => [] };
+          }
+          if (String(url).endsWith("/comments") && !init?.method) {
+            return { ok: true, status: 200, json: async () => [] };
+          }
+          if (String(url).endsWith("/documents") || String(url).endsWith("/interactions")) {
+            return { ok: true, status: 200, json: async () => [] };
+          }
+          return { ok: true, status: 200, json: async () => ({ status: issueStatus, executionState: null }) };
+        }),
+      );
+
+      const makeAgentCtx = async (runId: string, agentId: string) => {
+        const ctx = await makeCtx(runId, repoDir);
+        ctx.agent = { ...ctx.agent, id: agentId, name: agentId };
+        ctx.context = { issueId: "issue-git-1", wakeReason: "issue_commented" };
+        ctx.config = {
+          cwd: repoDir,
+          guardrails: {
+            enabled: true,
+            emptySuccessEnabled: true,
+            maxAutomaticRetries: 2,
+            maxCardAutomaticRetries: 4,
+            retryStatePath: retryDir,
+            apiBaseUrl: "http://127.0.0.1:3100",
+          },
+        };
+        return ctx;
+      };
+
+      // Agent A fails once with max_turns_exhausted.
+      runProcessMock.mockImplementationOnce(async () => ({
+        pid: null,
+        startedAt: new Date().toISOString(),
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        stdout: `${JSON.stringify({ type: "max_turns_reached" })}\n`,
+        stderr: "Error: max turns reached\n",
+      }));
+      const f1 = await execute(await makeAgentCtx("run-a1", "agent-a"));
+      expect(f1.errorCode).toBe("max_turns_exhausted");
+      gitServerRuns.push({
+        runId: "run-a1",
+        contextIssueId: "issue-git-1",
+        agentId: "agent-a",
+        status: "failed",
+        errorCode: f1.errorCode,
+        createdAt: `2026-12-29T06:0${++gitTick}:00Z`,
+      });
+
+      // Agent B makes a card-progress commit -> clears Agent B only, Agent A's 1 failure stays recorded.
+      runProcessMock.mockImplementationOnce(async () => {
+        await fs.writeFile(path.join(repoDir, "work.txt"), "agent-b\n", "utf8");
+        execFileSync("git", ["add", "work.txt"], { cwd: repoDir });
+        execFileSync("git", ["commit", "-m", "agent b"], { cwd: repoDir });
+        return makeSuccessfulRunResult();
+      });
+      const bOk = await execute(await makeAgentCtx("run-b1", "agent-b"));
+      expect(bOk.exitCode).toBe(0);
+      expect(bOk.errorCode).toBeUndefined();
+      expect(bOk.resultJson).toMatchObject({ finalResponseRecorded: true });
+      gitServerRuns.push({
+        runId: "run-b1",
+        contextIssueId: "issue-git-1",
+        agentId: "agent-b",
+        status: "succeeded",
+        resultJson: { stopReason: "completed", finalResponseRecorded: true },
+        createdAt: `2026-12-29T06:0${++gitTick}:00Z`,
+      });
+
+      // Agent A second failure hits its per-agent cap=2 and latches; Agent A did not reset.
+      runProcessMock.mockImplementationOnce(async () => ({
+        pid: null,
+        startedAt: new Date().toISOString(),
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        stdout: `${JSON.stringify({ type: "max_turns_reached" })}\n`,
+        stderr: "Error: max turns reached\n",
+      }));
+      const f2 = await execute(await makeAgentCtx("run-a2", "agent-a"));
+      expect(f2.errorCode).toBe("max_turns_exhausted");
+      gitServerRuns.push({
+        runId: "run-a2",
+        contextIssueId: "issue-git-1",
+        agentId: "agent-a",
+        status: "failed",
+        errorCode: f2.errorCode,
+        createdAt: `2026-12-29T06:0${++gitTick}:00Z`,
+      });
+
+      // System wakes carrying forceFreshSession (or inherited taskRetryRequestId without task_retry) stay latched.
+      for (const badWake of [
+        { issueId: "issue-git-1", wakeReason: "max_turns_continuation_retry", forceFreshSession: true },
+        { issueId: "issue-git-1", wakeReason: "issue_unblock_requested", forceFreshSession: true, taskRetryRequestId: "inherited-id" },
+        { issueId: "issue-git-1", wakeReason: "task_retry", forceFreshSession: true },
+        { issueId: "issue-git-1", wakeReason: "task_retry", taskRetryRequestId: "inherited-retry", retryReason: "automatic_retry" },
+        { issueId: "issue-git-1", wakeReason: "task_retry", taskRetryRequestId: "spoof-1", triggeredBy: "agent" },
+      ]) {
+        const autoCtx = await makeAgentCtx("run-auto-stay-latched", "agent-a");
+        autoCtx.context = badWake;
+        const skipped = await execute(autoCtx);
+        expect(skipped.exitCode).toBe(0);
+        expect(skipped.resultJson).toMatchObject({ breakerLatched: true, skippedBeforeSpawn: true });
+      }
+
+      // A git reset backwards does NOT count as a landed commit -> empty_success triggers (still doesn't reset).
+      const beforeResetSpawns = runProcessMock.mock.calls.length;
+
+      // Board task_retry with non-empty taskRetryRequestId clears the latch.
+      issueStatus = "blocked";
+      const retryCtx = await makeAgentCtx("run-board-retry-clear", "agent-a");
+      retryCtx.context = { issueId: "issue-git-1", wakeReason: "task_retry", taskRetryRequestId: "req-retry-42", triggeredBy: "board" };
+      runProcessMock.mockImplementationOnce(async () => makeSuccessfulRunResult());
+      const noopBlocked = await execute(retryCtx);
+      // Legitimate no-op on blocked card neither triggers empty_success nor errors, and did spawn once after clearing latch.
+      expect(noopBlocked.exitCode).toBe(0);
+      expect(noopBlocked.errorCode).toBeUndefined();
+      expect(noopBlocked.resultJson).toMatchObject({ finalResponseRecorded: false });
+      expect(runProcessMock.mock.calls.length).toBe(beforeResetSpawns + 1);
+      gitServerRuns.push({
+        runId: "run-board-retry-clear",
+        contextIssueId: "issue-git-1",
+        agentId: "agent-a",
+        status: "succeeded",
+        retriedBy: { kind: "person" },
+        resultJson: { stopReason: "completed", finalResponseRecorded: false },
+        createdAt: `2026-12-29T06:0${++gitTick}:00Z`,
+      });
+
+      // Verify git reset --hard HEAD~1 does NOT count as a landed commit (triggers empty_success).
+      issueStatus = "in_progress";
+      runProcessMock.mockImplementationOnce(async () => {
+        execFileSync("git", ["reset", "--hard", "HEAD~1"], { cwd: repoDir });
+        return makeSuccessfulRunResult();
+      });
+      const resetRun = await execute(await makeAgentCtx("run-reset-backwards", "agent-a"));
+      expect(resetRun.exitCode).toBe(1);
+      expect(resetRun.errorCode).toBe("empty_success");
+    });
+
+    it("enforces server latch without local fallback, fails closed on /runs errors, releases on UI human comment/Retry, honors authorized retry epoch, and respects blockOnRetryCap=false", async () => {
+      const root = await makeTempRoot();
+      const retryDir = path.join(root, "retries-server-auth");
+      const postCalls: Array<{ url: string; method?: string; body?: string }> = [];
+      const serverRuns: Array<Record<string, unknown>> = [
+        // Pre-deploy runs (< DEFAULT_BREAKER_EPOCH_AT) + foreign runs (wrong contextIssueId) must all be ignored
+        { runId: "old-pre-1", contextIssueId: "issue-srv-1", agentId: "agent-1", status: "failed", errorCode: "context_thrash", createdAt: "2026-12-28T02:00:00Z" },
+        { runId: "old-pre-2", contextIssueId: "issue-srv-1", agentId: "agent-1", status: "failed", errorCode: "context_thrash", createdAt: "2026-12-28T02:05:00Z" },
+        { runId: "foreign-f1", contextIssueId: "issue-other", agentId: "agent-1", status: "failed", errorCode: "loop_detected", createdAt: "2026-12-29T06:00:00Z" },
+        { runId: "foreign-f2", contextIssueId: "issue-other", agentId: "agent-1", status: "failed", errorCode: "loop_detected", createdAt: "2026-12-29T06:01:00Z" },
+        { runId: "srv-r1", contextIssueId: "issue-srv-1", agentId: "agent-1", status: "failed", errorCode: "context_thrash", createdAt: "2026-12-29T06:02:00Z" },
+        { runId: "srv-r2", contextIssueId: "issue-srv-1", agentId: "agent-1", status: "failed", errorCode: "max_turns_exhausted", createdAt: "2026-12-29T06:03:00Z" },
+        // Prior skipped wake recorded server-normalized stopReason="completed" with finalResponseRecorded=false (hides UI Retry button!)
+        { runId: "srv-skip-0", contextIssueId: "issue-srv-1", agentId: "agent-1", status: "succeeded", resultJson: { stopReason: "completed", finalResponseRecorded: false }, createdAt: "2026-12-29T06:04:00Z" },
+      ];
+      let serverActivity: Array<Record<string, unknown>> = [
+        // Agent comments must NEVER release the latch
+        { id: "act-agent-1", actorType: "agent", action: "issue.comment_added", entityId: "issue-srv-1", createdAt: "2026-12-29T06:05:00Z" },
+      ];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string, init?: { method?: string; body?: string }) => {
+          postCalls.push({ url: String(url), method: init?.method, body: init?.body });
+          if (String(url).endsWith("/runs")) {
+            return { ok: true, status: 200, json: async () => serverRuns };
+          }
+          if (String(url).includes("/activity")) {
+            return { ok: true, status: 200, json: async () => serverActivity };
+          }
+          if (String(url).endsWith("/comments") && !init?.method) {
+            return { ok: true, status: 200, json: async () => [] };
+          }
+          if (String(url).endsWith("/documents") || String(url).endsWith("/interactions")) {
+            return { ok: true, status: 200, json: async () => [] };
+          }
+          return { ok: true, status: 200, json: async () => ({ status: "in_progress", executionState: null }) };
+        }),
+      );
+      runProcessMock.mockImplementation(async () => makeSuccessfulRunResult());
+
+      const makeServerCtx = async (runId: string, issueId: string, extraContext?: Record<string, unknown>, guardrailsExtra?: Record<string, unknown>) => {
+        const ctx = await makeCtx(runId, root);
+        ctx.context = { issueId, wakeReason: "issue_commented", ...(extraContext ?? {}) };
+        ctx.config = {
+          cwd: root,
+          guardrails: {
+            enabled: true,
+            emptySuccessEnabled: true,
+            maxAutomaticRetries: 2,
+            retryStatePath: retryDir,
+            apiBaseUrl: "http://127.0.0.1:3100",
+            ...(guardrailsExtra ?? {}),
+          },
+        };
+        return ctx;
+      };
+
+      // Even with NO local latch file on disk (or deleted/chmod 644), server /runs enforces the latch before spawn.
+      const rLatched = await execute(await makeServerCtx("run-srv-skip-1", "issue-srv-1"));
+      expect(rLatched.exitCode).toBe(0);
+      expect(rLatched.resultJson).toMatchObject({
+        stopReason: "breaker_latched",
+        finalResponseRecorded: false,
+        breakerLatched: true,
+        skippedBeforeSpawn: true,
+        latchSource: "server_runs",
+      });
+      expect(runProcessMock).not.toHaveBeenCalled();
+
+      // blockOnRetryCap=false bypasses pre-spawn latch gating cleanly.
+      await execute(await makeServerCtx("run-srv-optout", "issue-srv-1", {}, { blockOnRetryCap: false }));
+      expect(runProcessMock).toHaveBeenCalledTimes(1);
+
+      // A forged local latch file for another card CANNOT suppress wakes when server /runs is empty.
+      await fs.mkdir(retryDir, { recursive: true, mode: 0o700 });
+      await fs.writeFile(
+        path.join(retryDir, "issue-forged.json"),
+        JSON.stringify({ "latch::issue-forged": { latched: true, errorCode: "loop_detected", count: 9, trippedAt: "2026-12-29T06:00:00Z" } }),
+        { mode: 0o600 },
+      );
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => {
+          if (String(url).endsWith("/runs")) {
+            return { ok: true, status: 200, json: async () => [] };
+          }
+          if (String(url).includes("/activity")) {
+            return { ok: true, status: 200, json: async () => [] };
+          }
+          if (String(url).endsWith("/comments") || String(url).endsWith("/documents") || String(url).endsWith("/interactions")) {
+            return { ok: true, status: 200, json: async () => [] };
+          }
+          return { ok: true, status: 200, json: async () => ({ status: "in_progress", executionState: null }) };
+        }),
+      );
+      await execute(await makeServerCtx("run-srv-forged", "issue-forged"));
+      expect(runProcessMock).toHaveBeenCalledTimes(2);
+
+      // If /runs fails when API credentials exist, fail closed with breaker_history_unavailable and NEVER fall back to local_state!
+      await fs.writeFile(
+        path.join(retryDir, "issue-outage.json"),
+        JSON.stringify({ "latch::issue-outage": { latched: true, errorCode: "loop_detected", count: 9, trippedAt: "2026-12-29T06:00:00Z" } }),
+        { mode: 0o600 },
+      );
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => ({ ok: false, status: 503, json: async () => ({ error: "db busy" }) })),
+      );
+      const rOutage = await execute(await makeServerCtx("run-srv-outage", "issue-outage"));
+      expect(rOutage.exitCode).toBe(1);
+      expect(rOutage.errorCode).toBe("breaker_history_unavailable");
+      expect(runProcessMock).toHaveBeenCalledTimes(2);
+
+      // Human UI comment on the latched card (visible even when latest run was exit-0 skipped wake) releases the latch and runs the agent!
+      serverActivity = [
+        ...serverActivity,
+        { id: "act-user-1", actorType: "user", action: "issue.comment_added", entityId: "issue-srv-1", createdAt: "2026-12-29T06:06:00Z" },
+      ];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string, init?: { method?: string; body?: string }) => {
+          postCalls.push({ url: String(url), method: init?.method, body: init?.body });
+          if (String(url).endsWith("/runs")) {
+            return { ok: true, status: 200, json: async () => serverRuns };
+          }
+          if (String(url).includes("/activity")) {
+            return { ok: true, status: 200, json: async () => serverActivity };
+          }
+          if (String(url).endsWith("/comments") && !init?.method) {
+            return { ok: true, status: 200, json: async () => [] };
+          }
+          if (String(url).endsWith("/documents") || String(url).endsWith("/interactions")) {
+            return { ok: true, status: 200, json: async () => [] };
+          }
+          return { ok: true, status: 200, json: async () => ({ status: "in_progress", executionState: null }) };
+        }),
+      );
+      await execute(await makeServerCtx("run-srv-ui-comment-release", "issue-srv-1"));
+      expect(runProcessMock).toHaveBeenCalledTimes(3);
+
+      // Non-blocking #6: An authorized task_retry run whose first post-retry execution fails counts at 1 (no spurious [lead-alert]).
+      serverActivity = [];
+      postCalls.length = 0;
+      runProcessMock.mockImplementationOnce(async () => ({
+        pid: null,
+        startedAt: new Date().toISOString(),
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        stdout: `${JSON.stringify({ type: "max_turns_reached" })}\n`,
+        stderr: "Error: max turns reached\n",
+      }));
+      const rRetryFail = await execute(
+        await makeServerCtx("run-srv-retry-fail-1", "issue-srv-1", {
+          wakeReason: "task_retry",
+          taskRetryRequestId: "retry-req-99",
+          triggeredBy: "board",
+        }),
+      );
+      expect(rRetryFail.errorCode).toBe("max_turns_exhausted");
+      expect(postCalls.some((c) => c.method === "POST" && c.url.endsWith("/comments") && c.body?.includes("[lead-alert]"))).toBe(false);
     });
 
     it("tracks streamCardProgress even when compactionMonitor is disabled", async () => {
       const root = await makeTempRoot();
       vi.stubGlobal(
         "fetch",
-        vi.fn(async () => {
+        vi.fn(async (url: string) => {
+          if (String(url).endsWith("/runs")) {
+            return { ok: true, status: 200, json: async () => [] };
+          }
           throw new Error("snapshot offline");
         }),
       );
@@ -2643,6 +3031,58 @@ describe("grok_local execute", () => {
         if (previousTrace === undefined) delete process.env.PAPERCLIP_ROUTER_FLOW_TRACE_PATH;
         else process.env.PAPERCLIP_ROUTER_FLOW_TRACE_PATH = previousTrace;
       }
+    });
+
+    it("counts local_only_context_overflow failures toward retry cap and latches on repeat", async () => {
+      const root = await makeTempRoot();
+      const files = await writeEscalationFixtures(root, "Local-Only");
+      const retryDir = path.join(root, "retries-local-only");
+      stubHosts();
+      const baseFetch = globalThis.fetch;
+      const recordedRuns: Array<Record<string, unknown>> = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string, init?: RequestInit) => {
+          if (String(url).endsWith("/runs")) {
+            return { ok: true, status: 200, json: async () => recordedRuns };
+          }
+          if (String(url).includes("/activity")) {
+            return { ok: true, status: 200, json: async () => [] };
+          }
+          return await baseFetch(url, init);
+        }),
+      );
+      runProcessMock.mockImplementation(async (_runId, _target, _command, _args, options) => {
+        const opts = options as { onLog?: (stream: string, chunk: string) => Promise<void> };
+        await opts.onLog?.("stdout", compactChunk("2026-12-28T03:00:00.000Z"));
+        await opts.onLog?.("stdout", compactChunk("2026-12-28T03:01:00.000Z"));
+        return { exitCode: 1, signal: "SIGTERM", timedOut: false, stdout: "", stderr: "" };
+      });
+      const makeLocalOnlyCtx = async (runId: string) => {
+        const ctx = await makeEscalationCtx(runId, root, files, { seatLadder: ["forge/1"] });
+        ctx.context = { ...ctx.context, issueId: "issue-local-only-cb", wakeReason: "issue_commented" };
+        ctx.config = {
+          ...ctx.config,
+          guardrails: {
+            enabled: true,
+            emptySuccessEnabled: false,
+            maxAutomaticRetries: 2,
+            retryStatePath: retryDir,
+            apiBaseUrl: "http://127.0.0.1:3100",
+          },
+        };
+        return ctx;
+      };
+      const r1 = await execute(await makeLocalOnlyCtx("run-lo-1"));
+      expect(r1.errorCode).toBe("local_only_context_overflow");
+      recordedRuns.push({ runId: "run-lo-1", contextIssueId: "issue-local-only-cb", agentId: "agent-1", status: "failed", errorCode: r1.errorCode, createdAt: "2026-12-29T06:00:00Z" });
+      const r2 = await execute(await makeLocalOnlyCtx("run-lo-2"));
+      expect(r2.errorCode).toBe("local_only_context_overflow");
+      recordedRuns.push({ runId: "run-lo-2", contextIssueId: "issue-local-only-cb", agentId: "agent-1", status: "failed", errorCode: r2.errorCode, createdAt: "2026-12-29T06:01:00Z" });
+      const r3 = await execute(await makeLocalOnlyCtx("run-lo-3"));
+      expect(r3.exitCode).toBe(0);
+      expect(r3.resultJson).toMatchObject({ breakerLatched: true, skippedBeforeSpawn: true, latchSource: "server_runs" });
+      expect(runProcessMock).toHaveBeenCalledTimes(2);
     });
   });
 });
