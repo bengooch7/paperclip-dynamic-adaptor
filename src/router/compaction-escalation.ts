@@ -427,8 +427,51 @@ export async function abortChildProcess(
 const RESUME_ERROR_RE =
   /unknown\s+session|session(?:\s+.*)?\s+not\s+found|resume\s+.*\s+not\s+found|invalid\s+session|cannot\s+resume|failed\s+to\s+resume|resume\s+failed|cross[-\s]?endpoint|session(?:\s+.*)?\s+mismatch|no\s+such\s+session/i;
 
-export function isCrossEndpointResumeError(stdout: string, stderr: string): boolean {
-  const haystack = `${stdout}\n${stderr}`
+const EXECUTED_TURN_EVENT_TYPES = new Set([
+  "thought",
+  "text",
+  "assistant",
+  "tool_call",
+  "tool_call_update",
+  "tool_result",
+  "usage",
+  "turn_end",
+  "max_turns_reached",
+  "auto_compact_started",
+]);
+
+function hasExecutedTurns(stdout: string): boolean {
+  if (typeof stdout !== "string" || stdout.length === 0) return false;
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || !line.startsWith("{")) continue;
+    try {
+      const ev = JSON.parse(line) as { type?: unknown; stopReason?: unknown; usage?: Record<string, unknown> } | null;
+      if (!ev || typeof ev !== "object") continue;
+      if (typeof ev.type === "string" && EXECUTED_TURN_EVENT_TYPES.has(ev.type)) return true;
+      if (ev.type === "end") {
+        if (ev.stopReason === "EndTurn") return true;
+        const u = ev.usage;
+        if (u && typeof u === "object") {
+          const inTok = typeof u.input_tokens === "number" ? u.input_tokens : 0;
+          const outTok = typeof u.output_tokens === "number" ? u.output_tokens : 0;
+          if (inTok > 0 || outTok > 0) return true;
+        }
+      }
+    } catch {
+      // ignore non-JSON stdout lines
+    }
+  }
+  return false;
+}
+
+/**
+ * Scan only resume-phase stderr lines for cross-endpoint / unknown-session errors.
+ * Stdout (which can contain tool output, file reads, or Handbook text) is ignored
+ * so prose matching RESUME_ERROR_RE never triggers false resume-failure retries.
+ */
+export function isCrossEndpointResumeError(_stdout: string, stderr: string): boolean {
+  const haystack = (typeof stderr === "string" ? stderr : "")
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean)
@@ -436,6 +479,10 @@ export function isCrossEndpointResumeError(stdout: string, stderr: string): bool
   return RESUME_ERROR_RE.test(haystack);
 }
 
+/**
+ * Return true only when `--resume` exited non-zero before running any turns and
+ * stderr reported a resume/session error.
+ */
 export function resumeFailedBeforeWork(input: {
   exitCode: number | null;
   stdout: string;
@@ -444,8 +491,6 @@ export function resumeFailedBeforeWork(input: {
 }): boolean {
   if ((input.exitCode ?? 0) === 0) return false;
   if (typeof input.summary === "string" && input.summary.trim()) return false;
-  if (/"type"\s*:\s*"end"/.test(input.stdout) && /"stopReason"\s*:\s*"EndTurn"/.test(input.stdout)) {
-    return false;
-  }
-  return isCrossEndpointResumeError(input.stdout, input.stderr);
+  if (hasExecutedTurns(input.stdout)) return false;
+  return isCrossEndpointResumeError("", input.stderr);
 }

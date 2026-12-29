@@ -80,9 +80,11 @@ describe("compaction escalation monitor", () => {
     expect(summary.length).toBeGreaterThan(20);
   });
 
-  it("detects cross-endpoint resume failures that happen before work completes", () => {
+  it("detects cross-endpoint resume failures only from resume-phase stderr and zero executed turns", () => {
     expect(isCrossEndpointResumeError("", "unknown session abc")).toBe(true);
     expect(isCrossEndpointResumeError("", "cross-endpoint resume failed")).toBe(true);
+    // Prose/Handbook text in stdout tool output must NEVER trigger a false resume error.
+    expect(isCrossEndpointResumeError("Handbook: failed to resume single-session fix", "")).toBe(false);
     expect(
       resumeFailedBeforeWork({
         exitCode: 1,
@@ -91,6 +93,23 @@ describe("compaction escalation monitor", () => {
         summary: "",
       }),
     ).toBe(true);
+    // If turns already ran (tool_call / thought / usage in stdout), never misclassify as pre-work resume failure.
+    expect(
+      resumeFailedBeforeWork({
+        exitCode: 1,
+        stdout: `${JSON.stringify({ type: "session", sessionId: "s" })}\n${JSON.stringify({ type: "tool_call", toolName: "bash" })}\n`,
+        stderr: "failed to resume session",
+        summary: "",
+      }),
+    ).toBe(false);
+    expect(
+      resumeFailedBeforeWork({
+        exitCode: 1,
+        stdout: JSON.stringify({ type: "end", usage: { input_tokens: 1200, output_tokens: 50 } }),
+        stderr: "session not found",
+        summary: "",
+      }),
+    ).toBe(false);
     expect(
       resumeFailedBeforeWork({
         exitCode: 0,
