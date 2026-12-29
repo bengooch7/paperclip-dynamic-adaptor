@@ -1,5 +1,6 @@
 import { readCardClassification, resolveJobProfile } from "./classification-store.js";
 import { isLocalOnlyTask } from "./context-escalation.js";
+import { DEFAULT_RETRY_STATE_PATH, readIssueRetrySummary } from "../guardrails/circuit-breaker.js";
 import { appendDecisionLog } from "./decision-log.js";
 import { readDrainState } from "./drain.js";
 import { route } from "./engine.js";
@@ -412,6 +413,8 @@ export async function resolveDynamicRoute(input: {
   agentId?: string;
   agentName?: string;
   runId?: string;
+  previousFailures?: number;
+  routerRetryCount?: number;
   now?: Date;
   fetchImpl?: FetchLike;
   apiBaseUrl?: string;
@@ -465,12 +468,33 @@ export async function resolveDynamicRoute(input: {
     contextCap: host.contextCap,
     model: host.model,
   }));
-  const retryCount = Number.isFinite(Number(safeContext.routerRetryCount))
-    ? Math.max(0, Math.floor(Number(safeContext.routerRetryCount)))
-    : 0;
-  const previousFailures = Number.isFinite(Number(safeContext.previousFailures))
-    ? Math.max(0, Math.floor(Number(safeContext.previousFailures)))
-    : 0;
+  const parseNonNegInt = (v: unknown): number | null =>
+    v !== undefined && v !== null && String(v).trim() !== "" && Number.isFinite(Number(v))
+      ? Math.max(0, Math.floor(Number(v)))
+      : null;
+
+  const guardrailsObj =
+    safeConfig.guardrails && typeof safeConfig.guardrails === "object" && !Array.isArray(safeConfig.guardrails)
+      ? (safeConfig.guardrails as Record<string, unknown>)
+      : null;
+  const hasExplicitRetryPath = guardrailsObj?.retryStatePath !== undefined;
+  const retryStatePath = hasExplicitRetryPath
+    ? typeof guardrailsObj?.retryStatePath === "string"
+      ? guardrailsObj.retryStatePath.trim()
+      : ""
+    : DEFAULT_RETRY_STATE_PATH;
+  const retrySummary =
+    retryStatePath && issueId
+      ? readIssueRetrySummary({ statePath: retryStatePath, issueId, agentId: input.agentId })
+      : { cardFailures: 0, agentFailures: 0, latched: false };
+
+  const ctxRetryCount = parseNonNegInt(safeContext.routerRetryCount);
+  const inputRetryCount = parseNonNegInt(input.routerRetryCount);
+  const retryCount = ctxRetryCount ?? inputRetryCount ?? retrySummary.cardFailures;
+
+  const ctxPrevFailures = parseNonNegInt(safeContext.previousFailures);
+  const inputPrevFailures = parseNonNegInt(input.previousFailures);
+  const previousFailures = Math.max(ctxPrevFailures ?? 0, inputPrevFailures ?? 0, retrySummary.cardFailures);
   const job = {
     id: jobId,
     mode: parsed.mode,

@@ -242,7 +242,7 @@ export function selectCloudRunnerUp(
     });
   let chosen: { id: string; kind: ProviderKind; finalScore: number } | null =
     cloud.length >= 2 ? cloud[1] : cloud[0] ?? null;
-  if (!chosen && Array.isArray(options.providers)) {
+  if (!chosen && (!Array.isArray(evaluations) || evaluations.length === 0) && Array.isArray(options.providers)) {
     const precedence = Array.isArray(options.fallbackPrecedence) ? options.fallbackPrecedence : [];
     const fallbackCloud = options.providers
       .filter((provider) => provider && provider.enabled !== false && provider.kind !== "local")

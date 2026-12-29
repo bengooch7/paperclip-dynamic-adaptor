@@ -1149,4 +1149,139 @@ describe("resolveDynamicRoute", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("populates previousFailures and routerRetryCount from retryStatePath to shift repeated failures toward x-ultra or defer on pool gate", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dispatch-retry-feedback-"));
+    try {
+      const retryDir = path.join(dir, "retries");
+      const policyPath = path.join(dir, "router-policy.json");
+      const subscriptionsPath = path.join(dir, "subscriptions.json");
+      fs.writeFileSync(
+        policyPath,
+        JSON.stringify({
+          providers: [
+            { id: "local", kind: "local" },
+            { id: "x-ultra", kind: "subscription", botSharePercent: 30, safetyBufferPercent: 10 },
+          ],
+          fallbackPrecedence: ["local", "x-ultra"],
+          maxReadingAgeMs: 900_000,
+          maxTokPerSecAgeMs: 300_000,
+          minHighPriorityTokPerSec: 0,
+          localTrajectoryFactor: 1.5,
+          localTurnOverheadTokens: 500,
+          sensitiveLocalBoost: 0,
+          useExtraCredits: true,
+          ignorePace: false,
+          ignoreReserve: false,
+          deferOnPoolGate: true,
+          defaultBotSharePercent: 30,
+          defaultSafetyBufferPercent: 10,
+          defaultExtraCreditsMultiplier: 1,
+          maxTurnBudget: 60,
+          maxRetries: 2,
+          cooldownMs: 60_000,
+          variables: [
+            {
+              id: "previousFailures",
+              field: "previousFailures",
+              weight: 1,
+              buckets: [
+                { minInclusive: 0, scores: { local: 200, subscription: 100, credits: 50 } },
+                { minInclusive: 2, scores: { local: 40, subscription: 240, credits: 120 } },
+              ],
+            },
+          ],
+          effortRules: [],
+        }),
+        { mode: 0o600 },
+      );
+      fs.writeFileSync(
+        subscriptionsPath,
+        JSON.stringify([
+          {
+            id: "x-ultra",
+            readAt: "2026-12-22T19:58:00.000Z",
+            cycleStart: "2026-12-19T20:00:00.000Z",
+            remainingPercent: 85,
+            botUsedPercent: 10,
+          },
+        ]),
+        { mode: 0o600 },
+      );
+
+      const { recordFailureAndCheckRetryCap } = await import("../guardrails/circuit-breaker.js");
+      recordFailureAndCheckRetryCap({ statePath: retryDir, issueId: "issue-rf", agentId: "agent-1", errorCode: "max_turns_exhausted" });
+      recordFailureAndCheckRetryCap({ statePath: retryDir, issueId: "issue-rf", agentId: "agent-1", errorCode: "context_thrash" });
+
+      const healthyFetch = async () => ({
+        ok: true,
+        status: 200,
+        json: async () => [{ id: 0, n_ctx: 65536, is_processing: false, predicted_per_second: 50 }],
+      });
+
+      const outcome = await resolveDynamicRoute({
+        config: {
+          guardrails: { enabled: true, retryStatePath: retryDir },
+          dynamicRouter: {
+            enabled: true,
+            enforce: true,
+            mode: "smart",
+            policyPath,
+            subscriptionsPath,
+            localHosts: [{ id: "forge", endpoint: "http://127.0.0.1:8095/v1", model: "forge-model", seats: 1 }],
+          },
+        },
+        context: { issueId: "issue-rf" },
+        agentId: "agent-1",
+        now: NOW,
+        fetchImpl: healthyFetch,
+      });
+      expect(outcome.active && outcome.enforce && !outcome.blocked).toBe(true);
+      if (outcome.active && outcome.enforce && !outcome.blocked) {
+        expect(outcome.decision.providerId).toBe("x-ultra");
+        expect(outcome.decision.profile.previousFailures).toBe(2);
+        expect(outcome.decision.profile.retryCount).toBe(2);
+      }
+
+      // Now simulate x-ultra reserve-locked -> must defer with dynamic_router_wait instead of falling back to local or holding.
+      fs.writeFileSync(
+        subscriptionsPath,
+        JSON.stringify([
+          {
+            id: "x-ultra",
+            readAt: "2026-12-22T19:58:00.000Z",
+            cycleStart: "2026-12-19T20:00:00.000Z",
+            remainingPercent: 5,
+            botUsedPercent: 10,
+          },
+        ]),
+        { mode: 0o600 },
+      );
+      const deferred = await resolveDynamicRoute({
+        config: {
+          guardrails: { enabled: true, retryStatePath: retryDir },
+          dynamicRouter: {
+            enabled: true,
+            enforce: true,
+            mode: "smart",
+            policyPath,
+            subscriptionsPath,
+            localHosts: [{ id: "forge", endpoint: "http://127.0.0.1:8095/v1", model: "forge-model", seats: 1 }],
+          },
+        },
+        context: { issueId: "issue-rf" },
+        agentId: "agent-1",
+        now: NOW,
+        fetchImpl: healthyFetch,
+      });
+      expect(deferred.active && deferred.enforce && deferred.blocked).toBe(true);
+      if (deferred.active && deferred.enforce && deferred.blocked) {
+        expect(deferred.decision.kind).toBe("wait");
+        expect(deferred.errorCode).toBe("dynamic_router_wait");
+        expect(deferred.decision.reason).toContain("pool-gate-deferred:");
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

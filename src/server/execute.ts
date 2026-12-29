@@ -41,6 +41,36 @@ async function didLandCommitSince(cwd: string, beforeHeadSha: string | null): Pr
 
 export const DEFAULT_HIGH_CONTEXT_CLEAR_TOKENS = 48_000;
 
+const X_ULTRA_PROVIDER_ID = "x-ultra";
+const APPROVAL_WORD_RE = /\b(?:APPROVED?|PASS(?:ED)?|LGTM|SHIP\s+IT)\b/gi;
+
+function applyXUltraFallbackReporting(
+  result: AdapterExecutionResult,
+  resolvedModel: string,
+): AdapterExecutionResult {
+  const failed = Boolean(
+    result.errorCode || result.timedOut || result.signal || (result.exitCode ?? 0) !== 0,
+  );
+  const verdict = failed ? "FAIL" : "BLOCKED";
+  const modelName = (typeof result.model === "string" && result.model.trim()) || resolvedModel || "unknown";
+  const rawSummary = typeof result.summary === "string" ? result.summary.trim() : "";
+  const sanitizedBody = rawSummary.replace(APPROVAL_WORD_RE, "[approval-prohibited]");
+  const header = `[${verdict} | provider=${X_ULTRA_PROVIDER_ID} | model=${modelName} | countsAsApproval=false]`;
+  const nextSummary = sanitizedBody ? `${header} ${sanitizedBody}` : header;
+  return {
+    ...result,
+    summary: nextSummary,
+    resultJson: {
+      ...(result.resultJson ?? {}),
+      fallbackProvider: X_ULTRA_PROVIDER_ID,
+      fallbackModel: modelName,
+      countsAsApproval: false,
+      approvalProhibited: true,
+      fallbackReportVerdict: verdict,
+    },
+  };
+}
+
 function readTaskRetryRequestId(context: Record<string, unknown>): string | null {
   const raw = context.taskRetryRequestId;
   return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : null;
@@ -511,6 +541,8 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
   let flowEndpoint: string | undefined;
   let lastResolvedModel: string | null = null;
   let lastFlowResult: AdapterExecutionResult | null = null;
+  let preflightFailureCount = 0;
+  let isXUltraFallbackRun = false;
   const flowStartedAt = Date.now();
   const parsedDynamicRouter = parseDynamicRouterConfig(config.dynamicRouter);
   const flowIssueFromContext =
@@ -646,6 +678,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
           latchedErrorCode = serverState.latchErrorCode ?? "unknown";
           latchSource = "server_runs";
         }
+        preflightFailureCount = serverState.cardCount;
       } else if (guardrailsConfig.retryStatePath) {
         const activeLatch = isIssueLatched({
           statePath: guardrailsConfig.retryStatePath,
@@ -721,6 +754,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         agentId: agent.id,
         agentName: agent.name,
         runId,
+        ...(preflightFailureCount > 0 ? { previousFailures: preflightFailureCount } : {}),
         authToken,
         apiBaseUrl:
           (typeof process.env.PAPERCLIP_API_URL === "string" && process.env.PAPERCLIP_API_URL.trim()) ||
@@ -738,6 +772,11 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
             hostId: routeOutcome.decision.selectedHost?.id,
             providerId: routeOutcome.decision.providerId,
           });
+          isXUltraFallbackRun =
+            routeOutcome.decision.providerId === X_ULTRA_PROVIDER_ID &&
+            (routeOutcome.decision.usedFallback ||
+              routeOutcome.decision.profile.previousFailures > 0 ||
+              routeOutcome.decision.reason.includes("cloud-fallback"));
         }
         if (routeOutcome.enforce) {
           if (routeOutcome.blocked) {
@@ -972,6 +1011,11 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
     }
     if (dynamicRouteEnvOverrides) {
       Object.assign(env, dynamicRouteEnvOverrides);
+    }
+    if (isXUltraFallbackRun) {
+      env.PAPERCLIP_FALLBACK_PROVIDER = X_ULTRA_PROVIDER_ID;
+      env.PAPERCLIP_FALLBACK_MODEL = model;
+      env.PAPERCLIP_FALLBACK_NO_APPROVAL = "1";
     }
     // Held before the remote block below, so the remote lane can stage this
     // same host home into the sandbox without re-resolving it.
@@ -1228,7 +1272,16 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         apiAccessNote,
         attemptRenderedPrompt,
       ]);
+      const xUltraFallbackNote = isXUltraFallbackRun
+        ? [
+            `[FALLBACK EXECUTION POLICY — x-ultra (${model})]`,
+            `This run is executing on fallback provider "${X_ULTRA_PROVIDER_ID}" with model "${model}".`,
+            `- Report ONLY "BLOCKED" or "FAIL" with explicit findings and explicitly name model "${model}".`,
+            `- Do NOT output PASS, APPROVE, APPROVED, or LGTM, and NEVER submit or count this run as an approval decision.`,
+          ].join("\n")
+        : "";
       const prompt = joinPromptSections([
+        xUltraFallbackNote,
         handoffSummary ?? "",
         selectInitialCommunicationGuidance(context, { resumedSession: Boolean(resumeSessionId) }),
         attemptBasePrompt,
@@ -1672,7 +1725,9 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       attempt: Awaited<ReturnType<typeof runAttempt>>,
       baseResult: AdapterExecutionResult,
     ): Promise<AdapterExecutionResult> => {
-      if (!guardrailsConfig) return baseResult;
+      if (!guardrailsConfig) {
+        return isXUltraFallbackRun ? applyXUltraFallbackReporting(baseResult, model) : baseResult;
+      }
       let finalResult: AdapterExecutionResult = baseResult;
       const { stuckTrip, compactionTrip, streamCardProgress } = attempt.guardrails;
 
@@ -1803,7 +1858,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
 
       await recordGuardrailCountersAndBlock(finalResult, { afterSnapshot, landedCommit });
 
-      return finalResult;
+      return isXUltraFallbackRun ? applyXUltraFallbackReporting(finalResult, model) : finalResult;
     };
 
     const overflowed = (attempt: Awaited<ReturnType<typeof runAttempt>>): boolean =>
@@ -1992,6 +2047,9 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         depth.beyond128k += 1;
         routedProviderKind = plan.providerKind;
         routedProviderId = plan.providerId;
+        if (plan.providerId === X_ULTRA_PROVIDER_ID) {
+          isXUltraFallbackRun = true;
+        }
         flowEndpoint = mapTraceEndpoint({
           provider: mapTraceProvider(plan.providerId, plan.providerKind),
           providerId: plan.providerId,
@@ -2006,6 +2064,13 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         applyLocalDispatch({
           PAPERCLIP_DYNAMIC_ROUTER_PROVIDER: plan.providerId,
           PAPERCLIP_DYNAMIC_ROUTER_PROVIDER_KIND: plan.providerKind,
+          ...(plan.providerId === X_ULTRA_PROVIDER_ID
+            ? {
+                PAPERCLIP_FALLBACK_PROVIDER: X_ULTRA_PROVIDER_ID,
+                PAPERCLIP_FALLBACK_MODEL: model,
+                PAPERCLIP_FALLBACK_NO_APPROVAL: "1",
+              }
+            : {}),
         });
         logEscalationDecision({
           jobId: previousLease?.jobId,

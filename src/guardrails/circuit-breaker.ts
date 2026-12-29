@@ -90,6 +90,12 @@ export interface IssueLatchEntry {
   trippedAt: string;
 }
 
+export interface IssueRetrySummary {
+  cardFailures: number;
+  agentFailures: number;
+  latched: boolean;
+}
+
 export interface ServerIssueRunRecord {
   runId?: string;
   id?: string;
@@ -881,6 +887,43 @@ export function resetRetryCounters(input: { statePath: string; issueId: string; 
     }
   }
   if (changed) writeRetryState(filePath, state);
+}
+
+/**
+ * Safely read persisted failure counts and latch status for an issue from retryStatePath.
+ * Counts only agent-scoped `<issueId>::<agentId>::<errorCode>` entries (ignoring legacy 2-part keys).
+ */
+export function readIssueRetrySummary(input: {
+  statePath: string;
+  issueId: string;
+  agentId?: string | null;
+}): IssueRetrySummary {
+  const { statePath, issueId, agentId } = input;
+  if (!statePath || !issueId) {
+    return { cardFailures: 0, agentFailures: 0, latched: false };
+  }
+  const state = readRetryState(resolveIssueStateFile(statePath, issueId));
+  const issuePrefix = `${issueId}::`;
+  const hasAgentScope = typeof agentId === "string" && agentId.trim().length > 0;
+  const agentPrefix = hasAgentScope ? `${issueId}::${agentId!.trim()}::` : null;
+  let cardFailures = 0;
+  let agentFailures = 0;
+  for (const [key, entry] of Object.entries(state)) {
+    if (!isAgentScopedCounterKey(key, issuePrefix)) continue;
+    const count =
+      typeof entry?.count === "number" && Number.isFinite(entry.count) && entry.count > 0
+        ? Math.floor(entry.count)
+        : 0;
+    cardFailures += count;
+    if (agentPrefix && key.startsWith(agentPrefix)) {
+      agentFailures += count;
+    }
+  }
+  return {
+    cardFailures,
+    agentFailures,
+    latched: Boolean(parseIssueLatch(state, issueId)),
+  };
 }
 
 function issueHasRealBlockerCard(issue: Record<string, unknown> | null | undefined): boolean {
