@@ -1,22 +1,26 @@
 import {
   DEFAULT_MAX_AUTOMATIC_RETRIES,
+  DEFAULT_MAX_CARD_AUTOMATIC_RETRIES,
   DEFAULT_RETRY_STATE_PATH,
   EMPTY_SUCCESS_ERROR_CODE,
   MAX_TURNS_ERROR_CODE,
   MAX_TURNS_STDERR_LINE,
   blockIssueAfterRetryCap,
+  clearIssueLatch,
   detectEmptySuccess,
   fetchIssueProgressSnapshot,
   hasCardProgress,
   hasMaxTurnsReachedEvent,
   isContextOverflowError,
+  isIssueLatched,
   lastNonEmptyLine,
+  latchIssueCircuitBreaker,
   markContextOverflow,
   markMaxTurnsExhausted,
   recordFailureAndCheckRetryCap,
   resetRetryCounters,
 } from "./circuit-breaker.js";
-import type { BlockIssueResult, FetchLike, IssueProgressSnapshot, RetryCapResult } from "./circuit-breaker.js";
+import type { BlockIssueResult, FetchLike, IssueLatchEntry, IssueProgressSnapshot, RetryCapResult } from "./circuit-breaker.js";
 import {
   CONTEXT_THRASH_ERROR_CODE,
   DEFAULT_COMPACTION_MONITOR_CONFIG,
@@ -71,6 +75,7 @@ export interface GuardrailsAdapterConfig {
   compactionMonitor: CompactionMonitorConfig;
   emptySuccessEnabled: boolean;
   maxAutomaticRetries: number;
+  maxCardAutomaticRetries: number;
   retryStatePath?: string;
   blockOnRetryCap: boolean;
   apiBaseUrl?: string;
@@ -98,6 +103,12 @@ export function parseGuardrailsConfig(raw: unknown): GuardrailsAdapterConfig | n
     obj.maxAutomaticRetries >= 1
       ? Math.floor(obj.maxAutomaticRetries)
       : DEFAULT_MAX_AUTOMATIC_RETRIES;
+  const maxCardAutomaticRetries =
+    typeof obj.maxCardAutomaticRetries === "number" &&
+    Number.isFinite(obj.maxCardAutomaticRetries) &&
+    obj.maxCardAutomaticRetries >= 1
+      ? Math.floor(obj.maxCardAutomaticRetries)
+      : Math.max(DEFAULT_MAX_CARD_AUTOMATIC_RETRIES, maxAutomaticRetries * 2);
 
   return {
     enabled: true,
@@ -105,6 +116,7 @@ export function parseGuardrailsConfig(raw: unknown): GuardrailsAdapterConfig | n
     compactionMonitor: resolveCompactionMonitorConfig(obj.compactionMonitor),
     emptySuccessEnabled: obj.emptySuccessEnabled !== false,
     maxAutomaticRetries,
+    maxCardAutomaticRetries,
     ...(retryStatePath ? { retryStatePath } : {}),
     blockOnRetryCap: obj.blockOnRetryCap !== false,
     ...(apiBaseUrl ? { apiBaseUrl } : {}),
@@ -115,6 +127,7 @@ export {
   CONTEXT_THRASH_ERROR_CODE,
   DEFAULT_COMPACTION_MONITOR_CONFIG,
   DEFAULT_MAX_AUTOMATIC_RETRIES,
+  DEFAULT_MAX_CARD_AUTOMATIC_RETRIES,
   DEFAULT_RETRY_STATE_PATH,
   DEFAULT_STUCK_DETECTOR_CONFIG,
   DEFAULT_TOOL_OUTPUT_HEAD_BYTES,
@@ -127,6 +140,7 @@ export {
   MAX_TURNS_STDERR_LINE,
   blockIssueAfterRetryCap,
   capToolOutput,
+  clearIssueLatch,
   countLines,
   createCardProgressTracker,
   createCompactionMonitor,
@@ -139,7 +153,9 @@ export {
   isCardProgressToolCall,
   isContextOverflowError,
   isFailedToolResult,
+  isIssueLatched,
   lastNonEmptyLine,
+  latchIssueCircuitBreaker,
   markContextOverflow,
   markMaxTurnsExhausted,
   normalizeCounterTokens,
@@ -166,6 +182,7 @@ export type {
   CompactionMonitorState,
   CompactionTripInfo,
   FetchLike,
+  IssueLatchEntry,
   IssueProgressSnapshot,
   RetryCapResult,
   SpillFileResult,

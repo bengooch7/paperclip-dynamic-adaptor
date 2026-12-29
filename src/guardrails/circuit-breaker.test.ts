@@ -7,7 +7,10 @@ import {
   EMPTY_SUCCESS_ERROR_CODE,
   MAX_TURNS_ERROR_CODE,
   blockIssueAfterRetryCap,
+  clearIssueLatch,
   detectEmptySuccess,
+  isIssueLatched,
+  latchIssueCircuitBreaker,
   markContextOverflow,
   markMaxTurnsExhausted,
   recordFailureAndCheckRetryCap,
@@ -42,6 +45,25 @@ describe("circuit-breaker", () => {
       streamCardProgress: false,
     });
     expect(progressed).toBeNull();
+
+    const blockedOnCard = detectEmptySuccess({
+      result: { exitCode: 0 },
+      issueId: "issue-1",
+      beforeSnapshot: { ...snap, status: "blocked" },
+      afterSnapshot: { ...snap, status: "blocked" },
+      streamCardProgress: false,
+    });
+    expect(blockedOnCard).toBeNull();
+
+    const committed = detectEmptySuccess({
+      result: { exitCode: 0 },
+      issueId: "issue-1",
+      beforeSnapshot: snap,
+      afterSnapshot: snap,
+      streamCardProgress: false,
+      landedCommit: true,
+    });
+    expect(committed).toBeNull();
   });
 
   it("tags real Grok CLI 1.0.41 turn-cap exits with max_turns_exhausted and leaves other failures untouched", () => {
@@ -171,85 +193,179 @@ describe("circuit-breaker", () => {
     }
   });
 
-  it("blocks with unblockDescriptor and posts [lead-alert], preserving in_review and pending stages", async () => {
+  it("blocks with unblockDescriptor only when a real blocker exists, and latches locally without blocking otherwise", async () => {
     const calls: Array<{ url: string; method?: string; body?: string }> = [];
     const fetchOk = vi.fn(async (url: string, init?: { method?: string; body?: string }) => {
       calls.push({ url, method: init?.method, body: init?.body });
       return { ok: true, status: 200, json: async () => ({}) };
     });
 
-    const blocked = await blockIssueAfterRetryCap({
-      apiBaseUrl: "http://127.0.0.1:3100",
-      authToken: "test-token",
-      issueId: "issue-1",
-      agentId: "agent-1",
-      agentName: "Worker",
-      errorCode: "loop_detected",
-      count: 2,
-      currentStatus: "in_progress",
-      fetchImpl: fetchOk,
-    });
-    expect(blocked.blocked).toBe(true);
-    expect(blocked.commentPosted).toBe(true);
-    const patchCall = calls.find((c) => c.method === "PATCH");
-    expect(JSON.parse(patchCall?.body ?? "{}")).toMatchObject({
-      status: "blocked",
-      unblockDescriptor: { owner: { agentId: "agent-1" } },
-    });
-    const commentCall = calls.find((c) => c.method === "POST" && c.url.endsWith("/comments"));
-    expect(commentCall?.body).toContain("[lead-alert]");
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cb-block-latch-"));
+    try {
+      const noBlocker = await blockIssueAfterRetryCap({
+        apiBaseUrl: "http://127.0.0.1:3100",
+        authToken: "test-token",
+        issueId: "issue-no-blocker",
+        agentId: "agent-1",
+        agentName: "Worker",
+        errorCode: "loop_detected",
+        count: 2,
+        currentStatus: "in_progress",
+        statePath: dir,
+        fetchImpl: fetchOk,
+      });
+      expect(noBlocker.blocked).toBe(false);
+      expect(noBlocker.noBlockerCard).toBe(true);
+      expect(noBlocker.latched).toBe(true);
+      expect(noBlocker.commentPosted).toBe(true);
+      expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+      expect(isIssueLatched({ statePath: dir, issueId: "issue-no-blocker" })?.latched).toBe(true);
 
-    // Preserve in_review (skip PATCH)
-    calls.length = 0;
-    const inReview = await blockIssueAfterRetryCap({
-      apiBaseUrl: "http://127.0.0.1:3100",
-      authToken: "test-token",
-      issueId: "issue-2",
-      agentId: "agent-1",
-      errorCode: "loop_detected",
-      count: 2,
-      currentStatus: "in_review",
-      fetchImpl: fetchOk,
-    });
-    expect(inReview.preservedInReview).toBe(true);
-    expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+      calls.length = 0;
+      const blocked = await blockIssueAfterRetryCap({
+        apiBaseUrl: "http://127.0.0.1:3100",
+        authToken: "test-token",
+        issueId: "issue-1",
+        agentId: "agent-1",
+        agentName: "Worker",
+        errorCode: "loop_detected",
+        count: 2,
+        currentStatus: "in_progress",
+        hasRealBlocker: true,
+        statePath: dir,
+        fetchImpl: fetchOk,
+      });
+      expect(blocked.blocked).toBe(true);
+      expect(blocked.commentPosted).toBe(true);
+      const patchCall = calls.find((c) => c.method === "PATCH");
+      expect(JSON.parse(patchCall?.body ?? "{}")).toMatchObject({
+        status: "blocked",
+        unblockDescriptor: { owner: { agentId: "agent-1" } },
+      });
+      const commentCall = calls.find((c) => c.method === "POST" && c.url.endsWith("/comments"));
+      expect(commentCall?.body).toContain("[lead-alert]");
 
-    // Preserve pending stage (skip PATCH)
-    calls.length = 0;
-    const pendingStage = await blockIssueAfterRetryCap({
-      apiBaseUrl: "http://127.0.0.1:3100",
-      authToken: "test-token",
-      issueId: "issue-3",
-      agentId: "agent-1",
-      errorCode: "loop_detected",
-      count: 2,
-      currentStatus: "in_progress",
-      executionStateStatus: "pending",
-      fetchImpl: fetchOk,
-    });
-    expect(pendingStage.preservedPendingStage).toBe(true);
-    expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+      calls.length = 0;
+      const inReview = await blockIssueAfterRetryCap({
+        apiBaseUrl: "http://127.0.0.1:3100",
+        authToken: "test-token",
+        issueId: "issue-2",
+        agentId: "agent-1",
+        errorCode: "loop_detected",
+        count: 2,
+        currentStatus: "in_review",
+        hasRealBlocker: true,
+        fetchImpl: fetchOk,
+      });
+      expect(inReview.preservedInReview).toBe(true);
+      expect(calls.some((c) => c.method === "PATCH")).toBe(false);
 
-    // Report HTTP 422 honestly
-    const fetch422 = vi.fn(async (_url: string, init?: { method?: string }) => {
-      if (init?.method === "PATCH") {
-        return { ok: false, status: 422, json: async () => ({ error: "invalid descriptor" }) };
-      }
-      return { ok: true, status: 201, json: async () => ({}) };
-    });
-    const failed = await blockIssueAfterRetryCap({
-      apiBaseUrl: "http://127.0.0.1:3100",
-      authToken: "test-token",
-      issueId: "issue-4",
-      agentId: "agent-1",
-      errorCode: "loop_detected",
-      count: 2,
-      currentStatus: "in_progress",
-      fetchImpl: fetch422,
-    });
-    expect(failed.blocked).toBe(false);
-    expect(failed.patchStatus).toBe(422);
-    expect(failed.patchError).toContain("invalid descriptor");
+      calls.length = 0;
+      const pendingStage = await blockIssueAfterRetryCap({
+        apiBaseUrl: "http://127.0.0.1:3100",
+        authToken: "test-token",
+        issueId: "issue-3",
+        agentId: "agent-1",
+        errorCode: "loop_detected",
+        count: 2,
+        currentStatus: "in_progress",
+        executionStateStatus: "pending",
+        hasRealBlocker: true,
+        fetchImpl: fetchOk,
+      });
+      expect(pendingStage.preservedPendingStage).toBe(true);
+      expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+
+      const fetch422 = vi.fn(async (_url: string, init?: { method?: string }) => {
+        if (init?.method === "PATCH") {
+          return { ok: false, status: 422, json: async () => ({ error: "invalid descriptor" }) };
+        }
+        return { ok: true, status: 201, json: async () => ({}) };
+      });
+      const failed = await blockIssueAfterRetryCap({
+        apiBaseUrl: "http://127.0.0.1:3100",
+        authToken: "test-token",
+        issueId: "issue-4",
+        agentId: "agent-1",
+        errorCode: "loop_detected",
+        count: 2,
+        currentStatus: "in_progress",
+        hasRealBlocker: true,
+        fetchImpl: fetch422,
+      });
+      expect(failed.blocked).toBe(false);
+      expect(failed.patchStatus).toBe(422);
+      expect(failed.patchError).toContain("invalid descriptor");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("tracks counts per (issue, agent) across error codes, enforces a card ceiling, and requires board session release for latches", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cb-agent-ceiling-"));
+    try {
+      const a1 = recordFailureAndCheckRetryCap({
+        statePath: dir,
+        issueId: "issue-x",
+        agentId: "agent-enoch",
+        errorCode: "context_thrash",
+        maxAutomaticRetries: 2,
+        maxCardAutomaticRetries: 4,
+      });
+      expect(a1).toMatchObject({ count: 1, agentCount: 1, cardCount: 1, tripped: false, cardTripped: false });
+
+      const a2 = recordFailureAndCheckRetryCap({
+        statePath: dir,
+        issueId: "issue-x",
+        agentId: "agent-enoch",
+        errorCode: "max_turns_exhausted",
+        maxAutomaticRetries: 2,
+        maxCardAutomaticRetries: 4,
+      });
+      expect(a2).toMatchObject({ count: 2, agentCount: 2, cardCount: 2, tripped: true, cardTripped: false });
+
+      resetRetryCounters({ statePath: dir, issueId: "issue-x", agentId: "agent-mimir" });
+      const b1 = recordFailureAndCheckRetryCap({
+        statePath: dir,
+        issueId: "issue-x",
+        agentId: "agent-mimir",
+        errorCode: "max_turns_exhausted",
+        maxAutomaticRetries: 3,
+        maxCardAutomaticRetries: 4,
+      });
+      expect(b1.cardCount).toBe(3);
+      expect(b1.cardTripped).toBe(false);
+
+      const c1 = recordFailureAndCheckRetryCap({
+        statePath: dir,
+        issueId: "issue-x",
+        agentId: "agent-ron",
+        errorCode: "empty_success",
+        maxAutomaticRetries: 3,
+        maxCardAutomaticRetries: 4,
+      });
+      expect(c1.cardCount).toBe(4);
+      expect(c1.cardTripped).toBe(true);
+      expect(c1.tripped).toBe(true);
+
+      latchIssueCircuitBreaker({ statePath: dir, issueId: "issue-x", agentId: "agent-ron", errorCode: "empty_success", count: 4 });
+      expect(clearIssueLatch({ statePath: dir, issueId: "issue-x", actorType: "agent", actorSource: "agent_key" })).toEqual({
+        cleared: false,
+        rejected: true,
+      });
+      expect(clearIssueLatch({ statePath: dir, issueId: "issue-x", actorType: "board", actorSource: "board_key" })).toEqual({
+        cleared: false,
+        rejected: true,
+      });
+      expect(isIssueLatched({ statePath: dir, issueId: "issue-x" })?.latched).toBe(true);
+
+      expect(clearIssueLatch({ statePath: dir, issueId: "issue-x", actorType: "board", actorSource: "session" })).toEqual({
+        cleared: true,
+      });
+      expect(isIssueLatched({ statePath: dir, issueId: "issue-x" })).toBeNull();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("defaults retryStatePath when enabled and omitted, while honoring explicit disable", () => {

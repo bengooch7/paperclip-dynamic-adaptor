@@ -1,10 +1,42 @@
 import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
 import { withWorkspaceRestore } from "@paperclipai/adapter-utils/workspace-restore-result";
 import { cancellableSandboxStartup } from "@paperclipai/adapter-utils/acpx-engine/startup-cancellation";
+import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+
+async function readGitHeadSha(cwd: string): Promise<string | null> {
+  if (!cwd) return null;
+  try {
+    const { stdout } = await execFileAsync("git", ["rev-parse", "HEAD"], {
+      cwd,
+      timeout: 3000,
+    });
+    const sha = stdout.trim();
+    return sha.length > 0 ? sha : null;
+  } catch {
+    return null;
+  }
+}
+
+function isAuthorizedHumanBoardWake(context: Record<string, unknown>): boolean {
+  const actorType = typeof context.requestedByActorType === "string"
+    ? context.requestedByActorType.trim().toLowerCase()
+    : "";
+  const actorSource = typeof context.actorSource === "string"
+    ? context.actorSource.trim().toLowerCase()
+    : "";
+  if (actorType === "user") return true;
+  if (actorType === "board" && actorSource === "session") return true;
+  if (context.forceFreshSession === true && actorType !== "agent" && actorSource !== "board_key") return true;
+  if (context.allowReassignedSettledHold === true && actorType !== "agent" && actorSource !== "board_key") return true;
+  return false;
+}
 import type { AdapterExecutionContext, AdapterExecutionResult } from "@paperclipai/adapter-utils";
 import {
   adapterExecutionTargetIsRemote,
@@ -53,12 +85,15 @@ import {
   LOOP_DETECTED_ERROR_CODE,
   MAX_TURNS_ERROR_CODE,
   blockIssueAfterRetryCap,
+  clearIssueLatch,
   createCardProgressTracker,
   createCompactionMonitor,
   createStuckDetector,
   detectEmptySuccess,
   fetchIssueProgressSnapshot,
+  hasCardProgress,
   isContextOverflowError,
+  isIssueLatched,
   markContextOverflow,
   markMaxTurnsExhausted,
   parseGuardrailsConfig,
@@ -461,6 +496,63 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
     flowJobId = flowIssueFromContext;
   } else if (agent.id) {
     flowJobId = agent.id;
+  }
+
+  const earlyGuardrailIssueId: string | null = (() => {
+    if (typeof context.issueId === "string" && context.issueId.trim().length > 0) {
+      return context.issueId.trim();
+    }
+    if (context.issue && typeof context.issue === "object") {
+      const nestedId = (context.issue as { id?: unknown }).id;
+      if (typeof nestedId === "string" && nestedId.trim().length > 0) return nestedId.trim();
+    }
+    if (typeof context.taskId === "string" && context.taskId.trim().length > 0) {
+      return context.taskId.trim();
+    }
+    return null;
+  })();
+
+  if (guardrailsConfig?.retryStatePath && earlyGuardrailIssueId) {
+    const activeLatch = isIssueLatched({
+      statePath: guardrailsConfig.retryStatePath,
+      issueId: earlyGuardrailIssueId,
+    });
+    if (activeLatch) {
+      const wakeReasonRaw = typeof context.wakeReason === "string" && context.wakeReason.trim().length > 0
+        ? context.wakeReason.trim()
+        : null;
+      if (isAuthorizedHumanBoardWake(context)) {
+        clearIssueLatch({
+          statePath: guardrailsConfig.retryStatePath,
+          issueId: earlyGuardrailIssueId,
+          actorType: "board",
+          actorSource: "session",
+        });
+        await onLog(
+          "stdout",
+          `[guardrails] breaker-latch-cleared issueId=${earlyGuardrailIssueId} wakeReason=${wakeReasonRaw ?? "manual"}\n`,
+        );
+      } else {
+        await onLog(
+          "stderr",
+          `[guardrails] breaker-latched issueId=${earlyGuardrailIssueId} errorCode=${activeLatch.errorCode} wakeReason=${wakeReasonRaw ?? "automatic"}; exiting 0 before spawn\n`,
+        );
+        return {
+          exitCode: 0,
+          signal: null,
+          timedOut: false,
+          errorCode: null,
+          errorMessage: null,
+          summary: `Circuit breaker latch active for issue ${earlyGuardrailIssueId} (${activeLatch.errorCode}); skipped automatic wake without spawning grok.`,
+          resultJson: {
+            breakerLatched: true,
+            skippedBeforeSpawn: true,
+            latchErrorCode: activeLatch.errorCode,
+            wakeReason: wakeReasonRaw,
+          },
+        };
+      }
+    }
   }
 
   const captureFlowRunOutcome = (result: AdapterExecutionResult | null, resolvedModel?: string | null) => {
@@ -1310,6 +1402,77 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
             issueId: guardrailIssueId,
           }).catch(() => null)
         : null;
+    const beforeHeadSha: string | null = guardrailsConfig
+      ? await readGitHeadSha(cwd)
+      : null;
+
+    const recordGuardrailCountersAndBlock = async (
+      finalResult: AdapterExecutionResult,
+      options?: {
+        afterSnapshot?: IssueProgressSnapshot | null;
+        landedCommit?: boolean;
+      },
+    ): Promise<void> => {
+      if (!guardrailsConfig?.retryStatePath || !guardrailIssueId) return;
+      const trackedFailure =
+        finalResult.errorCode === CONTEXT_THRASH_ERROR_CODE ||
+        finalResult.errorCode === EMPTY_SUCCESS_ERROR_CODE ||
+        finalResult.errorCode === MAX_TURNS_ERROR_CODE ||
+        finalResult.errorCode === LOOP_DETECTED_ERROR_CODE ||
+        finalResult.errorCode === LOCAL_ONLY_OVERFLOW_ERROR_CODE;
+      if (trackedFailure && finalResult.errorCode) {
+        const retryInfo = recordFailureAndCheckRetryCap({
+          statePath: guardrailsConfig.retryStatePath,
+          issueId: guardrailIssueId,
+          agentId: agent.id ?? null,
+          errorCode: finalResult.errorCode,
+          maxAutomaticRetries: guardrailsConfig.maxAutomaticRetries,
+          maxCardAutomaticRetries: guardrailsConfig.maxCardAutomaticRetries,
+        });
+        if (retryInfo.tripped && guardrailsConfig.blockOnRetryCap) {
+          const blockRes = await blockIssueAfterRetryCap({
+            apiBaseUrl: guardrailApiBaseUrl,
+            authToken: authToken ?? "",
+            issueId: guardrailIssueId,
+            agentId: agent.id ?? null,
+            agentName: agent.name ?? agent.id ?? "agent",
+            errorCode: finalResult.errorCode,
+            count: retryInfo.cardTripped ? (retryInfo.cardCount ?? retryInfo.count) : retryInfo.count,
+            runId,
+            currentStatus: beforeSnapshot?.status ?? null,
+            executionStateStatus: beforeSnapshot?.executionStateStatus ?? null,
+            statePath: guardrailsConfig.retryStatePath,
+          }).catch(() => ({
+            blocked: false,
+            patchStatus: null,
+            patchError: "block_request_failed",
+            latched: false,
+          }));
+          await onLog(
+            "stderr",
+            `[guardrails] circuit-breaker-blocked issueId=${guardrailIssueId} errorCode=${finalResult.errorCode} count=${retryInfo.count} cardCount=${retryInfo.cardCount ?? retryInfo.count} latched=${blockRes.latched ?? false} blocked=${blockRes.blocked} patchStatus=${blockRes.patchStatus ?? "none"}\n`,
+          );
+        }
+        return;
+      }
+
+      if (finalResult.exitCode === 0 && !finalResult.errorCode) {
+        const beforeStatus = String(beforeSnapshot?.status ?? "").toLowerCase();
+        if (beforeStatus === "blocked" || beforeStatus === "waiting") {
+          return;
+        }
+        const cardProgress =
+          hasCardProgress(beforeSnapshot, options?.afterSnapshot) === true ||
+          options?.landedCommit === true;
+        if (cardProgress) {
+          resetRetryCounters({
+            statePath: guardrailsConfig.retryStatePath,
+            issueId: guardrailIssueId,
+            agentId: agent.id ?? null,
+          });
+        }
+      }
+    };
 
     const finalizeWithGuardrails = async (
       attempt: Awaited<ReturnType<typeof runAttempt>>,
@@ -1360,26 +1523,33 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         }
       }
 
+      let afterSnapshot: IssueProgressSnapshot | null = null;
+      let landedCommit = false;
+      if (!finalResult.errorCode && finalResult.exitCode === 0) {
+        const afterHeadSha = beforeHeadSha ? await readGitHeadSha(cwd) : null;
+        landedCommit = Boolean(beforeHeadSha && afterHeadSha && beforeHeadSha !== afterHeadSha);
+        if (beforeSnapshot && guardrailIssueId && guardrailApiBaseUrl && authToken) {
+          afterSnapshot = await fetchIssueProgressSnapshot({
+            apiBaseUrl: guardrailApiBaseUrl,
+            authToken,
+            issueId: guardrailIssueId,
+          }).catch(() => null);
+        }
+      }
+
       if (
         guardrailsConfig.emptySuccessEnabled &&
         guardrailIssueId &&
         !finalResult.errorCode &&
         finalResult.exitCode === 0
       ) {
-        const afterSnapshot =
-          beforeSnapshot && guardrailApiBaseUrl && authToken
-            ? await fetchIssueProgressSnapshot({
-                apiBaseUrl: guardrailApiBaseUrl,
-                authToken,
-                issueId: guardrailIssueId,
-              }).catch(() => null)
-            : null;
         const empty = detectEmptySuccess({
           result: finalResult,
           issueId: guardrailIssueId,
           beforeSnapshot,
           afterSnapshot,
           streamCardProgress,
+          landedCommit,
         });
         if (empty) {
           finalResult = {
@@ -1395,48 +1565,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         }
       }
 
-      if (guardrailsConfig.retryStatePath && guardrailIssueId) {
-        const trackedFailure =
-          finalResult.errorCode === CONTEXT_THRASH_ERROR_CODE ||
-          finalResult.errorCode === EMPTY_SUCCESS_ERROR_CODE ||
-          finalResult.errorCode === MAX_TURNS_ERROR_CODE ||
-          finalResult.errorCode === LOOP_DETECTED_ERROR_CODE;
-        if (trackedFailure && finalResult.errorCode) {
-          const retryInfo = recordFailureAndCheckRetryCap({
-            statePath: guardrailsConfig.retryStatePath,
-            issueId: guardrailIssueId,
-            errorCode: finalResult.errorCode,
-            maxAutomaticRetries: guardrailsConfig.maxAutomaticRetries,
-          });
-          if (retryInfo.tripped && guardrailsConfig.blockOnRetryCap && guardrailApiBaseUrl && authToken) {
-            const blockRes = await blockIssueAfterRetryCap({
-              apiBaseUrl: guardrailApiBaseUrl,
-              authToken,
-              issueId: guardrailIssueId,
-              agentId: agent.id ?? null,
-              agentName: agent.name ?? agent.id ?? "agent",
-              errorCode: finalResult.errorCode,
-              count: retryInfo.count,
-              runId,
-              currentStatus: beforeSnapshot?.status ?? null,
-              executionStateStatus: beforeSnapshot?.executionStateStatus ?? null,
-            }).catch(() => ({
-              blocked: false,
-              patchStatus: null,
-              patchError: "block_request_failed",
-            }));
-            await onLog(
-              "stderr",
-              `[guardrails] circuit-breaker-blocked issueId=${guardrailIssueId} errorCode=${finalResult.errorCode} count=${retryInfo.count} blocked=${blockRes.blocked} patchStatus=${blockRes.patchStatus ?? "none"}\n`,
-            );
-          }
-        } else if (finalResult.exitCode === 0 && !finalResult.errorCode) {
-          resetRetryCounters({
-            statePath: guardrailsConfig.retryStatePath,
-            issueId: guardrailIssueId,
-          });
-        }
-      }
+      await recordGuardrailCountersAndBlock(finalResult, { afterSnapshot, landedCommit });
 
       return finalResult;
     };
@@ -1674,7 +1803,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
             leadRoute: plan.leadRoute,
           },
         });
-        return {
+        const overflowResult: AdapterExecutionResult = {
           exitCode: 1,
           signal: null,
           timedOut: false,
@@ -1689,6 +1818,8 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
             reason: plan.reason,
           },
         };
+        await recordGuardrailCountersAndBlock(overflowResult);
+        return overflowResult;
       }
 
       emitEscalation(null, `compaction-thrash-${plan.reason}`.replace(/[^A-Za-z0-9._:-]/g, "-").slice(0, 64));

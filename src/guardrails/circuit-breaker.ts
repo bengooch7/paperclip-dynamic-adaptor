@@ -27,6 +27,7 @@ export const EMPTY_SUCCESS_ERROR_CODE = "empty_success";
 export const MAX_TURNS_ERROR_CODE = "max_turns_exhausted";
 export const MAX_TURNS_STDERR_LINE = "Error: max turns reached";
 export const DEFAULT_MAX_AUTOMATIC_RETRIES = 2;
+export const DEFAULT_MAX_CARD_AUTOMATIC_RETRIES = 4;
 export const DEFAULT_RETRY_STATE_PATH = path.join(
   os.homedir(),
   ".paperclip",
@@ -64,6 +65,18 @@ export interface IssueProgressSnapshot {
 export interface RetryCapResult {
   count: number;
   tripped: boolean;
+  agentCount?: number;
+  cardCount?: number;
+  cardTripped?: boolean;
+}
+
+export interface IssueLatchEntry {
+  latched: boolean;
+  agentId?: string | null;
+  errorCode: string;
+  count: number;
+  reason?: string;
+  trippedAt: string;
 }
 
 export interface BlockIssueResult {
@@ -72,14 +85,21 @@ export interface BlockIssueResult {
   patchError: string | null;
   preservedInReview?: boolean;
   preservedPendingStage?: boolean;
+  noBlockerCard?: boolean;
+  latched?: boolean;
   commentPosted?: boolean;
   reason?: string;
   error?: string;
 }
 
 interface RetryStateEntry {
-  count: number;
-  updatedAt: string;
+  count?: number;
+  updatedAt?: string;
+  latched?: boolean;
+  agentId?: string | null;
+  errorCode?: string;
+  reason?: string;
+  trippedAt?: string;
 }
 
 type RetryStateMap = Record<string, RetryStateEntry>;
@@ -133,10 +153,14 @@ export function detectEmptySuccess(input: {
   beforeSnapshot?: IssueProgressSnapshot | null;
   afterSnapshot?: IssueProgressSnapshot | null;
   streamCardProgress?: boolean;
+  landedCommit?: boolean;
 }): { errorCode: typeof EMPTY_SUCCESS_ERROR_CODE; reason: "no_card_progress" | "no_card_progress_in_stream" } | null {
-  const { result, issueId, beforeSnapshot, afterSnapshot, streamCardProgress } = input;
+  const { result, issueId, beforeSnapshot, afterSnapshot, streamCardProgress, landedCommit } = input;
   if (!issueId || !result || typeof result !== "object") return null;
   if (result.exitCode !== 0 || result.timedOut || result.signal || result.errorCode) return null;
+  const beforeStatus = String(beforeSnapshot?.status || "").toLowerCase();
+  if (beforeStatus === "blocked" || beforeStatus === "waiting") return null;
+  if (landedCommit === true) return null;
   const apiProgress = hasCardProgress(beforeSnapshot, afterSnapshot);
   if (apiProgress === true) return null;
   if (apiProgress === false) {
@@ -402,38 +426,166 @@ function writeRetryState(filePath: string, state: RetryStateMap): boolean {
   }
 }
 
-/** Increment consecutive failure count for (issueId, errorCode) and report if retry cap is reached. */
+function latchStateKey(issueId: string): string {
+  return `latch::${issueId}`;
+}
+
+function parseIssueLatch(state: RetryStateMap, issueId: string): IssueLatchEntry | null {
+  const entry = state[latchStateKey(issueId)];
+  if (!entry || entry.latched !== true) return null;
+  return {
+    latched: true,
+    agentId: entry.agentId ?? null,
+    errorCode: typeof entry.errorCode === "string" ? entry.errorCode : "unknown",
+    count: typeof entry.count === "number" ? entry.count : 0,
+    ...(typeof entry.reason === "string" ? { reason: entry.reason } : {}),
+    trippedAt: typeof entry.trippedAt === "string" ? entry.trippedAt : "",
+  };
+}
+
+/** Read persistent breaker latch state for an issue. */
+export function isIssueLatched(input: { statePath: string; issueId: string }): IssueLatchEntry | null {
+  const { statePath, issueId } = input;
+  if (!statePath || !issueId) return null;
+  const state = readRetryState(resolveIssueStateFile(statePath, issueId));
+  return parseIssueLatch(state, issueId);
+}
+
+/** Latch an issue so automatic wakes exit 0 before spawning grok until a board session clears it. */
+export function latchIssueCircuitBreaker(input: {
+  statePath: string;
+  issueId: string;
+  agentId?: string | null;
+  errorCode: string;
+  count: number;
+  reason?: string;
+}): IssueLatchEntry | null {
+  const { statePath, issueId, agentId = null, errorCode, count, reason } = input;
+  if (!statePath || !issueId) return null;
+  const filePath = resolveIssueStateFile(statePath, issueId);
+  const state = readRetryState(filePath);
+  const entry: IssueLatchEntry = {
+    latched: true,
+    agentId,
+    errorCode,
+    count,
+    ...(reason ? { reason } : {}),
+    trippedAt: new Date().toISOString(),
+  };
+  state[latchStateKey(issueId)] = entry;
+  writeRetryState(filePath, state);
+  return entry;
+}
+
+/** Clear an active breaker latch (and optionally counters). Board-session release only. */
+export function clearIssueLatch(input: {
+  statePath: string;
+  issueId: string;
+  actorType?: string | null;
+  actorSource?: string | null;
+  resetCounters?: boolean;
+}): { cleared: boolean; rejected?: boolean } {
+  const { statePath, issueId, actorType, actorSource, resetCounters = true } = input;
+  if (!statePath || !issueId) return { cleared: false };
+  // Fail closed when caller supplies auth metadata: require human board session, never agent/board API key.
+  if (actorType !== undefined || actorSource !== undefined) {
+    const isHumanUser = actorType === "user";
+    const isBoardSession = actorType === "board" && actorSource === "session";
+    if (!isHumanUser && !isBoardSession) {
+      return { cleared: false, rejected: true };
+    }
+  }
+  const filePath = resolveIssueStateFile(statePath, issueId);
+  const state = readRetryState(filePath);
+  let changed = false;
+  if (latchStateKey(issueId) in state) {
+    delete state[latchStateKey(issueId)];
+    changed = true;
+  }
+  if (resetCounters) {
+    const prefix = `${issueId}::`;
+    for (const key of Object.keys(state)) {
+      if (key.startsWith(prefix)) {
+        delete state[key];
+        changed = true;
+      }
+    }
+  }
+  if (changed) writeRetryState(filePath, state);
+  return { cleared: changed };
+}
+
+/**
+ * Increment consecutive failure count for (issueId, agentId, errorCode), compute
+ * per-agent and per-card totals across error codes, and report if either cap tripped.
+ */
 export function recordFailureAndCheckRetryCap(input: {
   statePath: string;
   issueId: string;
   errorCode: string;
+  agentId?: string | null;
   maxAutomaticRetries?: number;
+  maxCardAutomaticRetries?: number;
 }): RetryCapResult {
-  const { statePath, issueId, errorCode } = input;
+  const { statePath, issueId, errorCode, agentId } = input;
   const maxRetries =
     typeof input.maxAutomaticRetries === "number" && input.maxAutomaticRetries >= 1
       ? Math.floor(input.maxAutomaticRetries)
       : DEFAULT_MAX_AUTOMATIC_RETRIES;
+  const hasExplicitCardCap =
+    typeof input.maxCardAutomaticRetries === "number" && input.maxCardAutomaticRetries >= 1;
+  const maxCardRetries = hasExplicitCardCap
+    ? Math.floor(input.maxCardAutomaticRetries!)
+    : Math.max(DEFAULT_MAX_CARD_AUTOMATIC_RETRIES, maxRetries * 2);
   if (!statePath || !issueId || !errorCode) {
     return { count: 0, tripped: false };
   }
   const filePath = resolveIssueStateFile(statePath, issueId);
   const state = readRetryState(filePath);
-  const key = `${issueId}::${errorCode}`;
+  const hasAgentScope = typeof agentId === "string" && agentId.trim().length > 0;
+  const agentKeyPart = hasAgentScope ? agentId!.trim() : null;
+  const key = agentKeyPart ? `${issueId}::${agentKeyPart}::${errorCode}` : `${issueId}::${errorCode}`;
   const prev = typeof state[key]?.count === "number" ? state[key].count : 0;
-  const count = prev + 1;
-  state[key] = { count, updatedAt: new Date().toISOString() };
+  const nextEntryCount = prev + 1;
+  state[key] = { count: nextEntryCount, updatedAt: new Date().toISOString() };
   writeRetryState(filePath, state);
-  return { count, tripped: count >= maxRetries };
+
+  const issuePrefix = `${issueId}::`;
+  let cardCount = 0;
+  let agentCount = 0;
+  const agentScopedPrefix = agentKeyPart ? `${issueId}::${agentKeyPart}::` : null;
+  for (const [entryKey, entryVal] of Object.entries(state)) {
+    if (!entryKey.startsWith(issuePrefix)) continue;
+    const c = typeof entryVal?.count === "number" ? entryVal.count : 0;
+    cardCount += c;
+    if (agentScopedPrefix && entryKey.startsWith(agentScopedPrefix)) {
+      agentCount += c;
+    }
+  }
+
+  const effectiveCount = agentScopedPrefix ? agentCount : cardCount;
+  const agentTripped = effectiveCount >= maxRetries;
+  const cardTripped = cardCount >= maxCardRetries;
+  if (!hasAgentScope && !hasExplicitCardCap) {
+    return { count: effectiveCount, tripped: agentTripped };
+  }
+  return {
+    count: effectiveCount,
+    tripped: agentTripped || cardTripped,
+    agentCount,
+    cardCount,
+    cardTripped,
+  };
 }
 
-/** Clear failure counters for an issue once a run succeeds with real progress. */
-export function resetRetryCounters(input: { statePath: string; issueId: string }): void {
-  const { statePath, issueId } = input;
+/** Clear failure counters for an issue (scoped to agentId when provided) once a run makes card progress. */
+export function resetRetryCounters(input: { statePath: string; issueId: string; agentId?: string | null }): void {
+  const { statePath, issueId, agentId } = input;
   if (!statePath || !issueId) return;
   const filePath = resolveIssueStateFile(statePath, issueId);
   const state = readRetryState(filePath);
-  const prefix = `${issueId}::`;
+  const hasAgentScope = typeof agentId === "string" && agentId.trim().length > 0;
+  const prefix = hasAgentScope ? `${issueId}::${agentId!.trim()}::` : `${issueId}::`;
   let changed = false;
   for (const key of Object.keys(state)) {
     if (key.startsWith(prefix)) {
@@ -444,10 +596,28 @@ export function resetRetryCounters(input: { statePath: string; issueId: string }
   if (changed) writeRetryState(filePath, state);
 }
 
+function issueHasRealBlockerCard(issue: Record<string, unknown> | null | undefined): boolean {
+  if (!issue || typeof issue !== "object") return false;
+  if (Array.isArray(issue.unresolvedBlockerIssueIds) && issue.unresolvedBlockerIssueIds.length > 0) {
+    return true;
+  }
+  if (typeof issue.unresolvedBlockerCount === "number" && issue.unresolvedBlockerCount > 0) {
+    return true;
+  }
+  if (Array.isArray(issue.blockedBy)) {
+    return issue.blockedBy.some((b) => {
+      if (!b || typeof b !== "object") return false;
+      const st = String((b as { status?: unknown }).status ?? "").toLowerCase();
+      return st !== "done" && st !== "cancelled";
+    });
+  }
+  return false;
+}
+
 /**
- * After hitting the retry cap, block non-in_review, non-pending-stage issues with
- * a valid owner unblockDescriptor before posting a [lead-alert] comment.
- * Never posts /interactions and never echoes authToken.
+ * After hitting the retry cap, record the local breaker latch, optionally block the
+ * issue only when it already has a real unresolved blocker card (never setting blocked
+ * without a blocker card), and post a [lead-alert] comment.
  */
 export async function blockIssueAfterRetryCap(input: {
   apiBaseUrl: string;
@@ -460,6 +630,8 @@ export async function blockIssueAfterRetryCap(input: {
   runId?: string | null;
   currentStatus?: string | null;
   executionStateStatus?: string | null;
+  statePath?: string;
+  hasRealBlocker?: boolean;
   fetchImpl?: FetchLike;
 }): Promise<BlockIssueResult> {
   const {
@@ -473,10 +645,31 @@ export async function blockIssueAfterRetryCap(input: {
     runId = null,
     currentStatus = null,
     executionStateStatus = null,
+    statePath,
+    hasRealBlocker,
   } = input;
   const fetchImpl = input.fetchImpl ?? (globalThis.fetch as FetchLike | undefined);
+  let latched = false;
+  if (statePath) {
+    latched = Boolean(
+      latchIssueCircuitBreaker({
+        statePath,
+        issueId,
+        agentId,
+        errorCode,
+        count,
+        reason: `retry_cap_reached:${errorCode}`,
+      }),
+    );
+  }
   if (!apiBaseUrl || !authToken || !issueId || typeof fetchImpl !== "function") {
-    return { blocked: false, patchStatus: null, patchError: null, reason: "missing_api_credentials" };
+    return {
+      blocked: false,
+      patchStatus: null,
+      patchError: null,
+      latched,
+      reason: "missing_api_credentials",
+    };
   }
   const base = apiBaseUrl.replace(/\/+$/, "");
   const headers = {
@@ -486,25 +679,30 @@ export async function blockIssueAfterRetryCap(input: {
   try {
     let status = currentStatus;
     let execStateStatus = executionStateStatus;
-    if (!status) {
+    let hasBlockerCard = hasRealBlocker;
+    if (!status || hasBlockerCard === undefined) {
       const getRes = await fetchImpl(`${base}/api/issues/${encodeURIComponent(issueId)}`, {
         headers: { Authorization: `Bearer ${authToken}` },
         signal: AbortSignal.timeout(PAPERCLIP_FETCH_TIMEOUT_MS),
       });
       if (getRes?.ok && typeof getRes.json === "function") {
         const issue = (await getRes.json()) as Record<string, unknown>;
-        status = typeof issue?.status === "string" ? issue.status : null;
+        status = status ?? (typeof issue?.status === "string" ? issue.status : null);
         const execState =
           issue?.executionState && typeof issue.executionState === "object"
             ? (issue.executionState as Record<string, unknown>)
             : null;
         execStateStatus = execStateStatus ?? (typeof execState?.status === "string" ? execState.status : null);
+        if (hasBlockerCard === undefined) {
+          hasBlockerCard = issueHasRealBlockerCard(issue);
+        }
       }
     }
 
     const isInReview = String(status || "").toLowerCase() === "in_review";
     const hasPendingStage = String(execStateStatus || "").toLowerCase() === "pending";
-    const skipPatch = isInReview || hasPendingStage;
+    const noBlockerCard = hasBlockerCard !== true;
+    const skipPatch = isInReview || hasPendingStage || noBlockerCard;
     let blocked = false;
     let patchStatus: number | null = null;
     let patchError: string | null = null;
@@ -559,6 +757,7 @@ export async function blockIssueAfterRetryCap(input: {
       `errorCode=${errorCode}`,
       `count=${count}`,
       `blocked=${blocked}`,
+      `latched=${latched}`,
       ...(runId ? [`runId=${runId}`] : []),
     ].join(" ");
 
@@ -566,9 +765,11 @@ export async function blockIssueAfterRetryCap(input: {
       ? `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Card remains in_review; lead intervention required.`
       : hasPendingStage
         ? `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Card has an active pending execution stage (status=${status}); skipping PATCH blocked to avoid stage conflict; lead intervention required.`
-        : blocked
-          ? `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Card set to blocked (unblockDescriptor attached) so it is not re-woken; lead review required.`
-          : `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Attempted to set card to blocked but Paperclip returned HTTP ${patchStatus ?? "unknown"}${patchError ? ` (detail: ${patchError})` : ""}; lead intervention required immediately.`;
+        : noBlockerCard
+          ? `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Card latched against automatic wakes without setting status=blocked (no real blocker card); lead intervention required.`
+          : blocked
+            ? `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Card set to blocked (unblockDescriptor attached) so it is not re-woken; lead review required.`
+            : `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Attempted to set card to blocked but Paperclip returned HTTP ${patchStatus ?? "unknown"}${patchError ? ` (detail: ${patchError})` : ""}; lead intervention required immediately.`;
 
     const commentRes = await fetchImpl(`${base}/api/issues/${encodeURIComponent(issueId)}/comments`, {
       method: "POST",
@@ -583,6 +784,8 @@ export async function blockIssueAfterRetryCap(input: {
       patchError,
       preservedInReview: isInReview,
       preservedPendingStage: hasPendingStage,
+      noBlockerCard,
+      latched,
       commentPosted: Boolean(commentRes?.ok),
     };
   } catch (err) {
@@ -590,6 +793,7 @@ export async function blockIssueAfterRetryCap(input: {
       blocked: false,
       patchStatus: null,
       patchError: null,
+      latched,
       error: err instanceof Error ? err.message : String(err),
     };
   }

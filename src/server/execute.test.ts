@@ -1964,14 +1964,18 @@ describe("grok_local execute", () => {
       const r2 = await execute(await makeRunCtx("run-cb-2"));
       expect(r2.exitCode).toBe(1);
       expect(r2.errorCode).toBe("empty_success");
-      const patchCall = calls.find((c) => c.method === "PATCH");
-      expect(patchCall).toBeDefined();
-      expect(JSON.parse(patchCall?.body ?? "{}")).toMatchObject({
-        status: "blocked",
-        unblockDescriptor: { owner: { agentId: "agent-1" } },
-      });
+      // No real blocker card on issue-cb-1: never PATCH status=blocked, post [lead-alert], and latch locally.
+      expect(calls.some((c) => c.method === "PATCH")).toBe(false);
       const commentCall = calls.find((c) => c.method === "POST" && c.url.endsWith("/comments"));
       expect(commentCall?.body).toContain("[lead-alert]");
+
+      // Subsequent automatic wake on the latched card exits 0 before spawning grok.
+      const beforeSpawns = runProcessMock.mock.calls.length;
+      const r3 = await execute(await makeRunCtx("run-cb-3"));
+      expect(r3.exitCode).toBe(0);
+      expect(r3.errorCode).toBeNull();
+      expect(r3.resultJson).toMatchObject({ breakerLatched: true, skippedBeforeSpawn: true });
+      expect(runProcessMock.mock.calls.length).toBe(beforeSpawns);
     });
 
     it("tags real Grok 1.0.41 max_turns_reached exits and counts them toward retry-cap blocking", async () => {
@@ -2029,12 +2033,114 @@ describe("grok_local execute", () => {
       const r2 = await execute(await makeRunCtx("run-mt-2"));
       expect(r2.exitCode).toBe(1);
       expect(r2.errorCode).toBe("max_turns_exhausted");
-      const patchCall = calls.find((c) => c.method === "PATCH");
-      expect(patchCall?.url).toContain("/api/issues/issue-real-id");
-      expect(JSON.parse(patchCall?.body ?? "{}")).toMatchObject({
-        status: "blocked",
-        unblockDescriptor: { owner: { agentId: "agent-1" } },
+      expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+      const commentCall = calls.find((c) => c.method === "POST" && c.url.endsWith("/comments"));
+      expect(commentCall?.body).toContain("[lead-alert]");
+
+      // Latched wake exits 0 without spawning even if wakeReason=issue_commented arrives.
+      const autoCtx = await makeRunCtx("run-mt-3");
+      autoCtx.context = { ...autoCtx.context, wakeReason: "issue_commented" };
+      const r3 = await execute(autoCtx);
+      expect(r3.exitCode).toBe(0);
+      expect(r3.resultJson).toMatchObject({ breakerLatched: true, skippedBeforeSpawn: true });
+      expect(runProcessMock).toHaveBeenCalledTimes(2);
+    });
+
+    it("clears retry counters on landed commit (git rev-parse HEAD change), ignores non-progress wakes on blocked cards, and isolates other agents' successes", async () => {
+      const { execFileSync } = await import("node:child_process");
+      const root = await makeTempRoot();
+      const repoDir = path.join(root, "git-repo");
+      await fs.mkdir(repoDir, { recursive: true });
+      execFileSync("git", ["init"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.name", "Test User"], { cwd: repoDir });
+      await fs.writeFile(path.join(repoDir, "README.md"), "base\n", "utf8");
+      execFileSync("git", ["add", "README.md"], { cwd: repoDir });
+      execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir });
+
+      const retryDir = path.join(root, "retries-git");
+      let issueStatus = "in_progress";
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string, init?: { method?: string }) => {
+          if (String(url).endsWith("/comments") && !init?.method) {
+            return { ok: true, status: 200, json: async () => [] };
+          }
+          if (String(url).endsWith("/documents") || String(url).endsWith("/interactions")) {
+            return { ok: true, status: 200, json: async () => [] };
+          }
+          return { ok: true, status: 200, json: async () => ({ status: issueStatus, executionState: null }) };
+        }),
+      );
+
+      const makeAgentCtx = async (runId: string, agentId: string) => {
+        const ctx = await makeCtx(runId, repoDir);
+        ctx.agent = { ...ctx.agent, id: agentId, name: agentId };
+        ctx.context = { issueId: "issue-git-1", wakeReason: "issue_commented" };
+        ctx.config = {
+          cwd: repoDir,
+          guardrails: {
+            enabled: true,
+            emptySuccessEnabled: true,
+            maxAutomaticRetries: 2,
+            maxCardAutomaticRetries: 4,
+            retryStatePath: retryDir,
+            apiBaseUrl: "http://127.0.0.1:3100",
+          },
+        };
+        return ctx;
+      };
+
+      // Agent A fails once with max_turns_exhausted.
+      runProcessMock.mockImplementationOnce(async () => ({
+        pid: null,
+        startedAt: new Date().toISOString(),
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        stdout: `${JSON.stringify({ type: "max_turns_reached" })}\n`,
+        stderr: "Error: max turns reached\n",
+      }));
+      const f1 = await execute(await makeAgentCtx("run-a1", "agent-a"));
+      expect(f1.errorCode).toBe("max_turns_exhausted");
+
+      // Agent B makes a card-progress comment (via commit) -> clears Agent B only, Agent A's 1 failure stays recorded.
+      runProcessMock.mockImplementationOnce(async () => {
+        await fs.writeFile(path.join(repoDir, "work.txt"), "agent-b\n", "utf8");
+        execFileSync("git", ["add", "work.txt"], { cwd: repoDir });
+        execFileSync("git", ["commit", "-m", "agent b"], { cwd: repoDir });
+        return makeSuccessfulRunResult();
       });
+      const bOk = await execute(await makeAgentCtx("run-b1", "agent-b"));
+      expect(bOk.exitCode).toBe(0);
+      expect(bOk.errorCode).toBeUndefined();
+
+      // Agent A second failure hits its per-agent cap=2 and latches; Agent A did not reset.
+      runProcessMock.mockImplementationOnce(async () => ({
+        pid: null,
+        startedAt: new Date().toISOString(),
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        stdout: `${JSON.stringify({ type: "max_turns_reached" })}\n`,
+        stderr: "Error: max turns reached\n",
+      }));
+      const f2 = await execute(await makeAgentCtx("run-a2", "agent-a"));
+      expect(f2.errorCode).toBe("max_turns_exhausted");
+
+      // Automatic wake skips before spawn; human user wake clears the latch.
+      const skipped = await execute(await makeAgentCtx("run-auto-skip", "agent-a"));
+      expect(skipped.exitCode).toBe(0);
+      expect(skipped.resultJson).toMatchObject({ breakerLatched: true, skippedBeforeSpawn: true });
+
+      issueStatus = "blocked";
+      const userCtx = await makeAgentCtx("run-user-clear", "agent-a");
+      userCtx.context = { issueId: "issue-git-1", requestedByActorType: "user", wakeReason: "manual_invoke" };
+      runProcessMock.mockImplementationOnce(async () => makeSuccessfulRunResult());
+      const noopBlocked = await execute(userCtx);
+      // Legitimate no-op on blocked card neither triggers empty_success nor errors.
+      expect(noopBlocked.exitCode).toBe(0);
+      expect(noopBlocked.errorCode).toBeUndefined();
     });
 
     it("tracks streamCardProgress even when compactionMonitor is disabled", async () => {
@@ -2643,6 +2749,42 @@ describe("grok_local execute", () => {
         if (previousTrace === undefined) delete process.env.PAPERCLIP_ROUTER_FLOW_TRACE_PATH;
         else process.env.PAPERCLIP_ROUTER_FLOW_TRACE_PATH = previousTrace;
       }
+    });
+
+    it("counts local_only_context_overflow failures toward retry cap and latches on repeat", async () => {
+      const root = await makeTempRoot();
+      const files = await writeEscalationFixtures(root, "Local-Only");
+      const retryDir = path.join(root, "retries-local-only");
+      stubHosts();
+      runProcessMock.mockImplementation(async (_runId, _target, _command, _args, options) => {
+        const opts = options as { onLog?: (stream: string, chunk: string) => Promise<void> };
+        await opts.onLog?.("stdout", compactChunk("2026-12-28T03:00:00.000Z"));
+        await opts.onLog?.("stdout", compactChunk("2026-12-28T03:01:00.000Z"));
+        return { exitCode: 1, signal: "SIGTERM", timedOut: false, stdout: "", stderr: "" };
+      });
+      const makeLocalOnlyCtx = async (runId: string) => {
+        const ctx = await makeEscalationCtx(runId, root, files, { seatLadder: ["forge/1"] });
+        ctx.context = { ...ctx.context, issueId: "issue-local-only-cb", wakeReason: "issue_commented" };
+        ctx.config = {
+          ...ctx.config,
+          guardrails: {
+            enabled: true,
+            emptySuccessEnabled: false,
+            maxAutomaticRetries: 2,
+            retryStatePath: retryDir,
+            apiBaseUrl: "http://127.0.0.1:3100",
+          },
+        };
+        return ctx;
+      };
+      const r1 = await execute(await makeLocalOnlyCtx("run-lo-1"));
+      expect(r1.errorCode).toBe("local_only_context_overflow");
+      const r2 = await execute(await makeLocalOnlyCtx("run-lo-2"));
+      expect(r2.errorCode).toBe("local_only_context_overflow");
+      const r3 = await execute(await makeLocalOnlyCtx("run-lo-3"));
+      expect(r3.exitCode).toBe(0);
+      expect(r3.resultJson).toMatchObject({ breakerLatched: true, skippedBeforeSpawn: true });
+      expect(runProcessMock).toHaveBeenCalledTimes(2);
     });
   });
 });
