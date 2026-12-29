@@ -473,27 +473,28 @@ export function latchIssueCircuitBreaker(input: {
     trippedAt: new Date().toISOString(),
   };
   state[latchStateKey(issueId)] = entry;
-  writeRetryState(filePath, state);
+  if (!writeRetryState(filePath, state)) {
+    return null;
+  }
   return entry;
 }
 
-/** Clear an active breaker latch (and optionally counters). Board-session release only. */
+/** Clear an active breaker latch (and optionally counters). Fails closed unless given a release credential. */
 export function clearIssueLatch(input: {
   statePath: string;
   issueId: string;
+  taskRetryRequestId?: string | null;
   actorType?: string | null;
   actorSource?: string | null;
   resetCounters?: boolean;
 }): { cleared: boolean; rejected?: boolean } {
-  const { statePath, issueId, actorType, actorSource, resetCounters = true } = input;
+  const { statePath, issueId, taskRetryRequestId, actorType, actorSource, resetCounters = true } = input;
   if (!statePath || !issueId) return { cleared: false };
-  // Fail closed when caller supplies auth metadata: require human board session, never agent/board API key.
-  if (actorType !== undefined || actorSource !== undefined) {
-    const isHumanUser = actorType === "user";
-    const isBoardSession = actorType === "board" && actorSource === "session";
-    if (!isHumanUser && !isBoardSession) {
-      return { cleared: false, rejected: true };
-    }
+  const hasRetryRequest = typeof taskRetryRequestId === "string" && taskRetryRequestId.trim().length > 0;
+  const isHumanUser = actorType === "user";
+  const isBoardSession = actorType === "board" && actorSource === "session";
+  if (!hasRetryRequest && !isHumanUser && !isBoardSession) {
+    return { cleared: false, rejected: true };
   }
   const filePath = resolveIssueStateFile(statePath, issueId);
   const state = readRetryState(filePath);
@@ -515,9 +516,15 @@ export function clearIssueLatch(input: {
   return { cleared: changed };
 }
 
+function isAgentScopedCounterKey(entryKey: string, issuePrefix: string): boolean {
+  if (!entryKey.startsWith(issuePrefix)) return false;
+  return entryKey.slice(issuePrefix.length).includes("::");
+}
+
 /**
- * Increment consecutive failure count for (issueId, agentId, errorCode), compute
- * per-agent and per-card totals across error codes, and report if either cap tripped.
+ * Increment consecutive failure count for (issueId, agentId, errorCode), prune legacy
+ * two-part keys, compute per-agent and per-card totals across error codes, and report
+ * if either cap tripped.
  */
 export function recordFailureAndCheckRetryCap(input: {
   statePath: string;
@@ -542,20 +549,25 @@ export function recordFailureAndCheckRetryCap(input: {
   }
   const filePath = resolveIssueStateFile(statePath, issueId);
   const state = readRetryState(filePath);
+  const issuePrefix = `${issueId}::`;
+  for (const existingKey of Object.keys(state)) {
+    if (existingKey.startsWith(issuePrefix) && !isAgentScopedCounterKey(existingKey, issuePrefix)) {
+      delete state[existingKey];
+    }
+  }
   const hasAgentScope = typeof agentId === "string" && agentId.trim().length > 0;
-  const agentKeyPart = hasAgentScope ? agentId!.trim() : null;
-  const key = agentKeyPart ? `${issueId}::${agentKeyPart}::${errorCode}` : `${issueId}::${errorCode}`;
+  const agentKeyPart = hasAgentScope ? agentId!.trim() : "unknown";
+  const key = `${issueId}::${agentKeyPart}::${errorCode}`;
   const prev = typeof state[key]?.count === "number" ? state[key].count : 0;
   const nextEntryCount = prev + 1;
   state[key] = { count: nextEntryCount, updatedAt: new Date().toISOString() };
   writeRetryState(filePath, state);
 
-  const issuePrefix = `${issueId}::`;
   let cardCount = 0;
   let agentCount = 0;
-  const agentScopedPrefix = agentKeyPart ? `${issueId}::${agentKeyPart}::` : null;
+  const agentScopedPrefix = hasAgentScope ? `${issueId}::${agentKeyPart}::` : null;
   for (const [entryKey, entryVal] of Object.entries(state)) {
-    if (!entryKey.startsWith(issuePrefix)) continue;
+    if (!isAgentScopedCounterKey(entryKey, issuePrefix)) continue;
     const c = typeof entryVal?.count === "number" ? entryVal.count : 0;
     cardCount += c;
     if (agentScopedPrefix && entryKey.startsWith(agentScopedPrefix)) {
@@ -578,17 +590,18 @@ export function recordFailureAndCheckRetryCap(input: {
   };
 }
 
-/** Clear failure counters for an issue (scoped to agentId when provided) once a run makes card progress. */
+/** Clear failure counters for an issue (scoped to agentId when provided) and prune legacy 2-part keys. */
 export function resetRetryCounters(input: { statePath: string; issueId: string; agentId?: string | null }): void {
   const { statePath, issueId, agentId } = input;
   if (!statePath || !issueId) return;
   const filePath = resolveIssueStateFile(statePath, issueId);
   const state = readRetryState(filePath);
   const hasAgentScope = typeof agentId === "string" && agentId.trim().length > 0;
-  const prefix = hasAgentScope ? `${issueId}::${agentId!.trim()}::` : `${issueId}::`;
+  const issuePrefix = `${issueId}::`;
+  const prefix = hasAgentScope ? `${issueId}::${agentId!.trim()}::` : issuePrefix;
   let changed = false;
   for (const key of Object.keys(state)) {
-    if (key.startsWith(prefix)) {
+    if (key.startsWith(prefix) || (key.startsWith(issuePrefix) && !isAgentScopedCounterKey(key, issuePrefix))) {
       delete state[key];
       changed = true;
     }

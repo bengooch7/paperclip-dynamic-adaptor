@@ -24,18 +24,33 @@ async function readGitHeadSha(cwd: string): Promise<string | null> {
   }
 }
 
-function isAuthorizedHumanBoardWake(context: Record<string, unknown>): boolean {
-  const actorType = typeof context.requestedByActorType === "string"
-    ? context.requestedByActorType.trim().toLowerCase()
+async function didLandCommitSince(cwd: string, beforeHeadSha: string | null): Promise<boolean> {
+  if (!cwd || !beforeHeadSha) return false;
+  const afterHeadSha = await readGitHeadSha(cwd);
+  if (!afterHeadSha || afterHeadSha === beforeHeadSha) return false;
+  try {
+    await execFileAsync("git", ["merge-base", "--is-ancestor", beforeHeadSha, afterHeadSha], {
+      cwd,
+      timeout: 3000,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readTaskRetryRequestId(context: Record<string, unknown>): string | null {
+  const raw = context.taskRetryRequestId;
+  return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : null;
+}
+
+function isAuthorizedTaskRetryWake(context: Record<string, unknown>): boolean {
+  const wakeReason = typeof context.wakeReason === "string" ? context.wakeReason.trim() : "";
+  const triggeredBy = typeof context.triggeredBy === "string"
+    ? context.triggeredBy.trim().toLowerCase()
     : "";
-  const actorSource = typeof context.actorSource === "string"
-    ? context.actorSource.trim().toLowerCase()
-    : "";
-  if (actorType === "user") return true;
-  if (actorType === "board" && actorSource === "session") return true;
-  if (context.forceFreshSession === true && actorType !== "agent" && actorSource !== "board_key") return true;
-  if (context.allowReassignedSettledHold === true && actorType !== "agent" && actorSource !== "board_key") return true;
-  return false;
+  if (triggeredBy === "agent") return false;
+  return wakeReason === "task_retry" && readTaskRetryRequestId(context) !== null;
 }
 import type { AdapterExecutionContext, AdapterExecutionResult } from "@paperclipai/adapter-utils";
 import {
@@ -521,16 +536,15 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       const wakeReasonRaw = typeof context.wakeReason === "string" && context.wakeReason.trim().length > 0
         ? context.wakeReason.trim()
         : null;
-      if (isAuthorizedHumanBoardWake(context)) {
+      if (isAuthorizedTaskRetryWake(context)) {
         clearIssueLatch({
           statePath: guardrailsConfig.retryStatePath,
           issueId: earlyGuardrailIssueId,
-          actorType: "board",
-          actorSource: "session",
+          taskRetryRequestId: readTaskRetryRequestId(context),
         });
         await onLog(
           "stdout",
-          `[guardrails] breaker-latch-cleared issueId=${earlyGuardrailIssueId} wakeReason=${wakeReasonRaw ?? "manual"}\n`,
+          `[guardrails] breaker-latch-cleared issueId=${earlyGuardrailIssueId} wakeReason=${wakeReasonRaw ?? "task_retry"}\n`,
         );
       } else {
         await onLog(
@@ -1457,10 +1471,6 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       }
 
       if (finalResult.exitCode === 0 && !finalResult.errorCode) {
-        const beforeStatus = String(beforeSnapshot?.status ?? "").toLowerCase();
-        if (beforeStatus === "blocked" || beforeStatus === "waiting") {
-          return;
-        }
         const cardProgress =
           hasCardProgress(beforeSnapshot, options?.afterSnapshot) === true ||
           options?.landedCommit === true;
@@ -1526,8 +1536,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       let afterSnapshot: IssueProgressSnapshot | null = null;
       let landedCommit = false;
       if (!finalResult.errorCode && finalResult.exitCode === 0) {
-        const afterHeadSha = beforeHeadSha ? await readGitHeadSha(cwd) : null;
-        landedCommit = Boolean(beforeHeadSha && afterHeadSha && beforeHeadSha !== afterHeadSha);
+        landedCommit = await didLandCommitSince(cwd, beforeHeadSha);
         if (beforeSnapshot && guardrailIssueId && guardrailApiBaseUrl && authToken) {
           afterSnapshot = await fetchIssueProgressSnapshot({
             apiBaseUrl: guardrailApiBaseUrl,

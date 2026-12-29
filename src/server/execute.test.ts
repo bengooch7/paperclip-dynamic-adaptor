@@ -2128,19 +2128,43 @@ describe("grok_local execute", () => {
       const f2 = await execute(await makeAgentCtx("run-a2", "agent-a"));
       expect(f2.errorCode).toBe("max_turns_exhausted");
 
-      // Automatic wake skips before spawn; human user wake clears the latch.
-      const skipped = await execute(await makeAgentCtx("run-auto-skip", "agent-a"));
-      expect(skipped.exitCode).toBe(0);
-      expect(skipped.resultJson).toMatchObject({ breakerLatched: true, skippedBeforeSpawn: true });
+      // System wakes carrying forceFreshSession (or inherited taskRetryRequestId without task_retry) stay latched.
+      for (const badWake of [
+        { issueId: "issue-git-1", wakeReason: "max_turns_continuation_retry", forceFreshSession: true },
+        { issueId: "issue-git-1", wakeReason: "issue_unblock_requested", forceFreshSession: true, taskRetryRequestId: "inherited-id" },
+        { issueId: "issue-git-1", wakeReason: "task_retry", forceFreshSession: true },
+        { issueId: "issue-git-1", wakeReason: "task_retry", taskRetryRequestId: "spoof-1", triggeredBy: "agent" },
+      ]) {
+        const autoCtx = await makeAgentCtx("run-auto-stay-latched", "agent-a");
+        autoCtx.context = badWake;
+        const skipped = await execute(autoCtx);
+        expect(skipped.exitCode).toBe(0);
+        expect(skipped.resultJson).toMatchObject({ breakerLatched: true, skippedBeforeSpawn: true });
+      }
 
+      // A git reset backwards does NOT count as a landed commit -> empty_success triggers (still doesn't reset).
+      const beforeResetSpawns = runProcessMock.mock.calls.length;
+
+      // Board task_retry with non-empty taskRetryRequestId clears the latch.
       issueStatus = "blocked";
-      const userCtx = await makeAgentCtx("run-user-clear", "agent-a");
-      userCtx.context = { issueId: "issue-git-1", requestedByActorType: "user", wakeReason: "manual_invoke" };
+      const retryCtx = await makeAgentCtx("run-board-retry-clear", "agent-a");
+      retryCtx.context = { issueId: "issue-git-1", wakeReason: "task_retry", taskRetryRequestId: "req-retry-42", triggeredBy: "board" };
       runProcessMock.mockImplementationOnce(async () => makeSuccessfulRunResult());
-      const noopBlocked = await execute(userCtx);
-      // Legitimate no-op on blocked card neither triggers empty_success nor errors.
+      const noopBlocked = await execute(retryCtx);
+      // Legitimate no-op on blocked card neither triggers empty_success nor errors, and did spawn once after clearing latch.
       expect(noopBlocked.exitCode).toBe(0);
       expect(noopBlocked.errorCode).toBeUndefined();
+      expect(runProcessMock.mock.calls.length).toBe(beforeResetSpawns + 1);
+
+      // Verify git reset --hard HEAD~1 does NOT count as a landed commit (triggers empty_success).
+      issueStatus = "in_progress";
+      runProcessMock.mockImplementationOnce(async () => {
+        execFileSync("git", ["reset", "--hard", "HEAD~1"], { cwd: repoDir });
+        return makeSuccessfulRunResult();
+      });
+      const resetRun = await execute(await makeAgentCtx("run-reset-backwards", "agent-a"));
+      expect(resetRun.exitCode).toBe(1);
+      expect(resetRun.errorCode).toBe("empty_success");
     });
 
     it("tracks streamCardProgress even when compactionMonitor is disabled", async () => {

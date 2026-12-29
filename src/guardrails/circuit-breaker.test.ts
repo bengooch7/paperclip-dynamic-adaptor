@@ -349,6 +349,10 @@ describe("circuit-breaker", () => {
       expect(c1.tripped).toBe(true);
 
       latchIssueCircuitBreaker({ statePath: dir, issueId: "issue-x", agentId: "agent-ron", errorCode: "empty_success", count: 4 });
+      expect(clearIssueLatch({ statePath: dir, issueId: "issue-x" })).toEqual({
+        cleared: false,
+        rejected: true,
+      });
       expect(clearIssueLatch({ statePath: dir, issueId: "issue-x", actorType: "agent", actorSource: "agent_key" })).toEqual({
         cleared: false,
         rejected: true,
@@ -359,10 +363,40 @@ describe("circuit-breaker", () => {
       });
       expect(isIssueLatched({ statePath: dir, issueId: "issue-x" })?.latched).toBe(true);
 
-      expect(clearIssueLatch({ statePath: dir, issueId: "issue-x", actorType: "board", actorSource: "session" })).toEqual({
+      expect(clearIssueLatch({ statePath: dir, issueId: "issue-x", taskRetryRequestId: "retry-req-1" })).toEqual({
         cleared: true,
       });
       expect(isIssueLatched({ statePath: dir, issueId: "issue-x" })).toBeNull();
+
+      // Legacy 2-part issueId::errorCode keys are pruned and excluded from cardCount.
+      const legacyIssue = "issue-legacy";
+      fs.writeFileSync(
+        path.join(dir, `${legacyIssue}.json`),
+        JSON.stringify({ [`${legacyIssue}::max_turns_exhausted`]: { count: 4, updatedAt: new Date().toISOString() } }),
+        { mode: 0o600 },
+      );
+      const afterLegacy = recordFailureAndCheckRetryCap({
+        statePath: dir,
+        issueId: legacyIssue,
+        agentId: "agent-new",
+        errorCode: "max_turns_exhausted",
+        maxAutomaticRetries: 2,
+        maxCardAutomaticRetries: 4,
+      });
+      expect(afterLegacy).toMatchObject({ count: 1, agentCount: 1, cardCount: 1, tripped: false, cardTripped: false });
+      const writtenLegacy = JSON.parse(fs.readFileSync(path.join(dir, `${legacyIssue}.json`), "utf8")) as Record<string, unknown>;
+      expect(`${legacyIssue}::max_turns_exhausted` in writtenLegacy).toBe(false);
+
+      // Failed writeRetryState reports latched: false rather than misreporting success.
+      const badStatePath = path.join(dir, "not-a-dir");
+      fs.writeFileSync(badStatePath, "blocking-file", { mode: 0o600 });
+      expect(latchIssueCircuitBreaker({
+        statePath: badStatePath,
+        issueId: "issue-write-fail",
+        agentId: "agent-1",
+        errorCode: "loop_detected",
+        count: 2,
+      })).toBeNull();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
