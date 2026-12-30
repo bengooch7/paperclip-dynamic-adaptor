@@ -74,9 +74,10 @@
   ],
   "scripts": {
     "build": "tsc && cp src/server/grok-auth-merge-decision.cjs dist/server/",
-    "clean": "rm -rf dist",
+    "build:plugin": "node plugin/build.mjs",
+    "clean": "rm -rf dist plugin/dist",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit && tsc --noEmit -p plugin/tsconfig.json"
   },
   "dependencies": {
     "@paperclipai/adapter-utils": "2026.1202.0",
@@ -84,7 +85,11 @@
     "picocolors": "^1.1.1"
   },
   "devDependencies": {
+    "@paperclipai/plugin-sdk": "2026.1202.0",
     "@types/node": "^24.0.0",
+    "@types/react": "^19.0.0",
+    "esbuild": "^0.28.2",
+    "react": "^19.0.0",
     "typescript": "^7.0.2",
     "vitest": "5.1.2"
   },
