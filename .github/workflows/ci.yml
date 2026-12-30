@@ -19,4 +19,5 @@ jobs:
           node-version: "24"
       - run: npm ci --ignore-scripts
       - run: npm run build
+      - run: npm run build:plugin
       - run: npm test

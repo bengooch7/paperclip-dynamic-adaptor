@@ -10,6 +10,7 @@ This package builds and tests standalone against published Paperclip `2026.1202.
 npm ci
 npm run typecheck
 npm run build
+npm run build:plugin
 npm test
 ```
 
@@ -114,3 +115,9 @@ This package exports `createServerAdapter()` from its Node root entry (`./dist/s
 - By default it registers under adapter type **`grok_dynamic`** so it can load alongside the built-in `grok_local` adapter during canary rollouts.
 - Override the type with `createServerAdapter({ type })` or `PAPERCLIP_DYNAMIC_ADAPTER_TYPE`.
 - Build with `npm ci && npm run build`, then register the package directory with Paperclip via `POST /api/adapters/install` (`{ "packageName": "/abs/path/to/paperclip-dynamic-adaptor", "isLocalPath": true }`).
+
+## Seat Count Settings Plugin (`plugin/` / `goochmakes.seat-ladder`)
+
+- Shared store helpers in `src/router/seat-config.ts` and `src/router/inference-state.ts` manage `seat-config.json` (`version: 1`, `revision`, `updatedAt`, `updatedBy`, `hosts: { "<hostId>": { "seats": 1..16 } }`) with `O_EXCL` locking, `O_NOFOLLOW` symlink checks, atomic temp-file + rename writes (mode `0640`), and `FALLBACK_SEATS = 1` (`seat-config-fallback`).
+- Build the Paperclip UI/worker plugin bundle with `npm run build:plugin`, emitting `plugin/dist/{manifest.js,worker.js,ui/index.js}`.
+- `e2e/throwaway-paperclip.mjs` and `e2e/plugin-smoke.mjs` verify plugin installation, editor allowlist authorization (`editorUserIds`), optimistic concurrency (`409`), query/body `DELETE`, Playwright viewport/tap-target checks, and UI CRUD on an isolated throwaway Paperclip instance (`PAPERCLIP_DEPLOYMENT_MODE=authenticated`).

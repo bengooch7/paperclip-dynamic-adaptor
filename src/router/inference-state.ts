@@ -7,6 +7,7 @@ export const DEFAULT_INFERENCE_STATE_DIR = "/var/lib/paperclip-inference-state";
 export const OCCUPANCY_FILE_NAME = "occupancy.json";
 export const OCCUPANCY_LOCK_FILE_NAME = "occupancy.lock";
 export const DECISION_LOG_FILE_NAME = "local-seat-decisions.jsonl";
+export const SEAT_CONFIG_FILE_NAME = "seat-config.json";
 export const DRAIN_DIR_NAME = "drain";
 export const DRAIN_HOSTS_FILE_NAME = "hosts.json";
 export const GROK_PACE_FILE_NAME = "grok-pace.json";
@@ -33,6 +34,10 @@ export function occupancyLockPath(stateDir = resolveInferenceStateDir()): string
 
 export function decisionLogPath(stateDir = resolveInferenceStateDir()): string {
   return path.join(stateDir, DECISION_LOG_FILE_NAME);
+}
+
+export function seatConfigPath(stateDir = resolveInferenceStateDir()): string {
+  return path.join(stateDir, SEAT_CONFIG_FILE_NAME);
 }
 
 export function drainHostsPath(stateDir = resolveInferenceStateDir()): string {
