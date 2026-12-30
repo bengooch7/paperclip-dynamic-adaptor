@@ -126,4 +126,95 @@ describe("mergeSensitivity and resolveJobProfile", () => {
     expect(merged.piiCategories).toEqual(["email"]);
     expect(merged.effectiveEstTokens).toBe(22000);
   });
+
+  it("applies per-agent minTurnBudget and maxTurnBudget overrides and ignores invalid bounds", () => {
+    // No overrides: 10 stays 10, 90 caps at global 60.
+    expect(resolveJobProfile({ id: "t-base-10", mode: "smart", turnBudget: 10 }, null, { maxTurnBudget: 60 }).turnBudget).toBe(10);
+    expect(resolveJobProfile({ id: "t-base-90", mode: "smart", turnBudget: 90 }, null, { maxTurnBudget: 60 }).turnBudget).toBe(60);
+
+    // min 80 and max 80: raw 10 becomes 80.
+    expect(
+      resolveJobProfile(
+        { id: "t-pin-80", mode: "smart", turnBudget: 10, overrides: { minTurnBudget: 80, maxTurnBudget: 80 } },
+        null,
+        { maxTurnBudget: 60 },
+      ).turnBudget,
+    ).toBe(80);
+
+    // min 80 alone may exceed global ceiling 60.
+    expect(
+      resolveJobProfile(
+        { id: "t-floor-only", mode: "smart", turnBudget: 10, overrides: { minTurnBudget: 80 } },
+        null,
+        { maxTurnBudget: 60 },
+      ).turnBudget,
+    ).toBe(80);
+
+    // raw 100: max 80 -> 80, max 120 -> 100.
+    expect(
+      resolveJobProfile(
+        { id: "t-cap-80", mode: "smart", turnBudget: 100, overrides: { maxTurnBudget: 80 } },
+        null,
+        { maxTurnBudget: 60 },
+      ).turnBudget,
+    ).toBe(80);
+    expect(
+      resolveJobProfile(
+        { id: "t-cap-120", mode: "smart", turnBudget: 100, overrides: { maxTurnBudget: 120 } },
+        null,
+        { maxTurnBudget: 60 },
+      ).turnBudget,
+    ).toBe(100);
+
+    // min above per-agent max is clamped to per-agent max.
+    expect(
+      resolveJobProfile(
+        { id: "t-clamp", mode: "smart", turnBudget: 10, overrides: { minTurnBudget: 120, maxTurnBudget: 80 } },
+        null,
+        { maxTurnBudget: 60 },
+      ).turnBudget,
+    ).toBe(80);
+
+    // Fractional values floor >= 1; invalid values are ignored without throwing.
+    expect(
+      resolveJobProfile(
+        {
+          id: "t-floor-frac",
+          mode: "smart",
+          turnBudget: 10,
+          overrides: { minTurnBudget: 45.9 },
+        },
+        null,
+        { maxTurnBudget: 60 },
+      ).turnBudget,
+    ).toBe(45);
+    const bad = resolveJobProfile(
+      {
+        id: "t-invalid",
+        mode: "smart",
+        turnBudget: 90,
+        overrides: {
+          minTurnBudget: 0,
+          maxTurnBudget: -5,
+        },
+      },
+      null,
+      { maxTurnBudget: 60 },
+    );
+    expect(bad.turnBudget).toBe(60);
+    const nonNumeric = resolveJobProfile(
+      {
+        id: "t-nonnum",
+        mode: "smart",
+        turnBudget: 90,
+        overrides: {
+          minTurnBudget: Number.NaN,
+          maxTurnBudget: "120" as unknown as number,
+        },
+      },
+      null,
+      { maxTurnBudget: 60 },
+    );
+    expect(nonNumeric.turnBudget).toBe(60);
+  });
 });

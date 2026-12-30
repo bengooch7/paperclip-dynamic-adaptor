@@ -1390,6 +1390,50 @@ describe("grok_local execute", () => {
       expect(JSON.stringify(seenLoggedEnv)).not.toContain("local-test-token-value-98765");
     });
 
+    it("caps routed per-agent turn budget override (80) against adapterConfig.maxTurns (128 -> 80, 50 -> 50)", async () => {
+      const root = await makeTempRoot();
+      const files = await writeRouterFixtures(root);
+      stubHealthyLocalHost();
+      const seenMaxTurns: string[] = [];
+
+      runProcessMock.mockImplementation(async (_runId, _target, _command, args) => {
+        const list = args.map(String);
+        seenMaxTurns.push(list[list.indexOf("--max-turns") + 1] ?? "");
+        return makeSuccessfulRunResult();
+      });
+
+      const baseRouterConfig = {
+        enabled: true,
+        enforce: true,
+        mode: "smart" as const,
+        policyPath: files.policyPath,
+        classificationsPath: files.classificationsPath,
+        overrides: { minTurnBudget: 80, maxTurnBudget: 80 },
+        localHosts: [
+          {
+            id: "node-1",
+            endpoint: "http://127.0.0.1:8080/v1",
+            model: "local-node-1",
+            useConfiguredProfile: true,
+          },
+        ],
+      };
+
+      const ctxHigh = await makeCtx("run-tb-cap-128", root);
+      ctxHigh.config = { cwd: root, maxTurns: 128, dynamicRouter: baseRouterConfig };
+      ctxHigh.context = { issueId: "issue-1" };
+      const resHigh = await execute(ctxHigh);
+      expect(resHigh.exitCode).toBe(0);
+
+      const ctxLow = await makeCtx("run-tb-cap-50", root);
+      ctxLow.config = { cwd: root, maxTurns: 50, dynamicRouter: baseRouterConfig };
+      ctxLow.context = { issueId: "issue-1" };
+      const resLow = await execute(ctxLow);
+      expect(resLow.exitCode).toBe(0);
+
+      expect(seenMaxTurns).toEqual(["80", "50"]);
+    });
+
     it("refuses to spawn grok in enforce mode when local host has no dispatch binding", async () => {
       const root = await makeTempRoot();
       const files = await writeRouterFixtures(root);
