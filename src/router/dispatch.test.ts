@@ -1285,6 +1285,61 @@ describe("resolveDynamicRoute", () => {
     }
   });
 
+  it("logs turnBudgetOverride in decisionLogPath only when valid minTurnBudget or maxTurnBudget applies", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dispatch-tb-override-"));
+    try {
+      const policyPath = path.join(dir, "router-policy.json");
+      const classificationsPath = path.join(dir, "classifications.json");
+      const decisionLogPath = path.join(dir, "decisions.jsonl");
+      fs.writeFileSync(
+        policyPath,
+        JSON.stringify({
+          providers: [{ id: "x-ultra", kind: "subscription", botSharePercent: 30, safetyBufferPercent: 10 }],
+          fallbackPrecedence: ["x-ultra"],
+          maxReadingAgeMs: 900_000,
+          maxTokPerSecAgeMs: 300_000,
+          minHighPriorityTokPerSec: 0,
+          localTrajectoryFactor: 1.5,
+          localTurnOverheadTokens: 500,
+          sensitiveLocalBoost: 0,
+          useExtraCredits: true,
+          ignorePace: true,
+          ignoreReserve: true,
+          defaultBotSharePercent: 30,
+          defaultSafetyBufferPercent: 10,
+          defaultExtraCreditsMultiplier: 1,
+          maxTurnBudget: 60,
+          maxRetries: 2,
+          cooldownMs: 60_000,
+          variables: [],
+        }),
+        { mode: 0o600 },
+      );
+      fs.writeFileSync(
+        classificationsPath,
+        JSON.stringify({
+          version: 1,
+          by_id: {
+            "issue-90": {
+              id: "issue-90",
+              identifier: "TASK-90",
+              contentHash: "a".repeat(64),
+              size: "light",
+              estTokens: 8000,
+              workType: "build",
+              securityInfra: false,
+              priority: "medium",
+              sensitivity: "no",
+              piiCategories: [],
+              turnBudget: 90,
+              source: "local-llm",
+              classifiedAt: "2026-12-22T18:00:00Z",
+            },
+          },
+        }),
+        { mode: 0o600 },
+      );
+
       // No overrides -> no turnBudgetOverride logged, 90 capped at global 60.
       const baseOutcome = await resolveDynamicRoute({
         config: {
@@ -1417,6 +1472,62 @@ describe("resolveDynamicRoute", () => {
           ? r1.decision.selectedHost?.openSeats
           : -1,
       ).toBe(2);
+    } finally {
+      warnSpy.mockRestore();
+      if (prevState === undefined) delete process.env.PAPERCLIP_INFERENCE_STATE_DIR;
+      else process.env.PAPERCLIP_INFERENCE_STATE_DIR = prevState;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("logs seat-config-fallback exactly once per missing host during a resolveDynamicRoute call", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dispatch-s3-fallback-once-"));
+    const prevState = process.env.PAPERCLIP_INFERENCE_STATE_DIR;
+    const stateDir = path.join(dir, "state");
+    fs.mkdirSync(stateDir, { recursive: true });
+    process.env.PAPERCLIP_INFERENCE_STATE_DIR = stateDir;
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    try {
+      const { policyPath, classificationsPath } = writeFixtureFiles(dir);
+      fs.writeFileSync(
+        path.join(stateDir, "seat-config.json"),
+        JSON.stringify({ version: 1, revision: 1, updatedAt: "2026-12-29T00:00:00.000Z", updatedBy: "test", hosts: { forge: { seats: 2 } } }),
+      );
+      const healthy2 = async (url: string) => {
+        if (url.endsWith("/v1/models")) return { ok: true, status: 200, json: async () => ({ data: [] }) };
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            { id: 0, n_ctx: 131072, is_processing: false, predicted_per_second: 80 },
+            { id: 1, n_ctx: 131072, is_processing: false, predicted_per_second: 80 },
+          ],
+        };
+      };
+      await resolveDynamicRoute({
+        config: {
+          dynamicRouter: {
+            enabled: true,
+            enforce: true,
+            mode: "smart",
+            policyPath,
+            classificationsPath,
+            localHosts: [
+              { id: "forge", endpoint: "http://127.0.0.1:8095/v1", model: "forge-m" },
+              { id: "caroline", endpoint: "http://127.0.0.1:8096/v1", model: "caroline-m" },
+            ],
+          },
+        },
+        context: { issueId: "issue-1" },
+        agentId: "a1",
+        now: NOW,
+        fetchImpl: healthy2,
+      });
+      const carolineWarns = warnSpy.mock.calls.filter((c: unknown[]) =>
+        String(c[0]).includes("seat-config-fallback host=caroline"),
+      );
+      expect(carolineWarns).toHaveLength(1);
     } finally {
       warnSpy.mockRestore();
       if (prevState === undefined) delete process.env.PAPERCLIP_INFERENCE_STATE_DIR;

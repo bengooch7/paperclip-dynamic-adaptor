@@ -478,16 +478,27 @@ export async function resolveDynamicRoute(input: {
   const stateDir = resolveInferenceStateDir();
   logResolvedSeatStoreOnce(stateDir);
   const seatConfig = readSeatConfig(stateDir);
+  const seenFallbacks = new Set<string>();
+  const logSeatFallbackOnce = (message: string): void => {
+    if (seenFallbacks.has(message)) return;
+    seenFallbacks.add(message);
+    console.warn(message);
+  };
   const occupancy = await readOccupancy({ stateDir, now });
   emitExpiredLeaseTraces(occupancy.pruned);
   const drain = readDrainState({ stateDir, now });
-  const hostConfigs: LocalSeatHostConfig[] = (parsed.localHosts ?? []).map((host) => ({
-    id: host.id,
-    seats: seatCountFor(seatConfig, host.id),
-    healthy: host.healthy,
-    contextCap: host.contextCap,
-    model: host.model,
-  }));
+  const seatsByHost = new Map<string, number>();
+  const hostConfigs: LocalSeatHostConfig[] = (parsed.localHosts ?? []).map((host) => {
+    const seats = seatCountFor(seatConfig, host.id, { log: logSeatFallbackOnce });
+    seatsByHost.set(host.id, seats);
+    return {
+      id: host.id,
+      seats,
+      healthy: host.healthy,
+      contextCap: host.contextCap,
+      model: host.model,
+    };
+  });
   const parseNonNegInt = (v: unknown): number | null =>
     v !== undefined && v !== null && String(v).trim() !== "" && Number.isFinite(Number(v))
       ? Math.max(0, Math.floor(Number(v)))
@@ -536,7 +547,7 @@ export async function resolveDynamicRoute(input: {
     drain,
     now,
     requiredTokens,
-    { stateDir, seatConfig },
+    { stateDir, seatConfig, log: logSeatFallbackOnce },
   );
   if (occupancy.malformed) {
     snapshot.localHosts = snapshot.localHosts.map((host) => ({ ...host, openSeats: 0, healthy: false }));
@@ -565,7 +576,7 @@ export async function resolveDynamicRoute(input: {
     return {
       id: reading.id,
       healthy: reading.healthy && configured?.healthy !== false,
-      seats: seatCountFor(seatConfig, reading.id),
+      seats: seatsByHost.get(reading.id) ?? seatCountFor(seatConfig, reading.id, { log: logSeatFallbackOnce }),
       contextCap: configured?.contextCap ?? reading.contextCap,
       totalSeats: reading.totalSeats,
       openSeats: reading.openSeats,
@@ -580,6 +591,7 @@ export async function resolveDynamicRoute(input: {
       ladder: parsed.seatLadder,
       acquire: false,
       logDecision: !parsed.enforce,
+      warn: logSeatFallbackOnce,
       jobId,
       agentId: input.agentId,
       agentName: input.agentName,
@@ -671,6 +683,7 @@ export async function resolveDynamicRoute(input: {
         hosts: seatHosts,
         ladder: parsed.seatLadder,
         acquire: true,
+        warn: logSeatFallbackOnce,
         jobId,
         agentId: input.agentId,
         agentName: input.agentName,

@@ -115,6 +115,7 @@ export async function runSelectLocalSeatCli(argv: string[], io: CliIo = process)
   const stateDir = readFlag(argv, "--state-dir") || resolveInferenceStateDir();
   const warnings: string[] = [];
   const warn = (message: string) => {
+    if (warnings.includes(message)) return;
     warnings.push(message);
     io.stderr.write(`[select-local-seat] ${message}\n`);
   };
