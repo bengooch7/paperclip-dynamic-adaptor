@@ -17,8 +17,10 @@ import {
   type FlowTraceStep,
 } from "./flow-trace.js";
 import { resolveInferenceStateDir } from "./inference-state.js";
+import { readSeatConfig, seatCountFor } from "./seat-config.js";
 import {
   applySeatAvailabilityToHosts,
+  logResolvedSeatStoreOnce,
   selectLocalSeat,
   type LocalSeatEvalStep,
   type LocalSeatHostConfig,
@@ -137,6 +139,16 @@ function parseEnvRecord(raw: unknown): Record<string, string> | undefined {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+let ignoredConfigSeatsLogged = false;
+
+if (process.env.VITEST !== "true" && process.env.NODE_ENV !== "test") {
+  logResolvedSeatStoreOnce();
+}
+
+export function resetIgnoredConfigSeatsLogForTests(): void {
+  ignoredConfigSeatsLogged = false;
+}
+
 export function parseDynamicRouterConfig(raw: unknown): DynamicRouterAdapterConfig | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
@@ -169,7 +181,13 @@ export function parseDynamicRouterConfig(raw: unknown): DynamicRouterAdapterConf
             ...(Number.isFinite(Number(h.timeoutMs)) ? { timeoutMs: Number(h.timeoutMs) } : {}),
             ...(Number.isFinite(Number(h.contextCap)) ? { contextCap: Number(h.contextCap) } : {}),
             ...(Number.isFinite(Number(h.tokPerSec)) ? { tokPerSec: Number(h.tokPerSec) } : {}),
-            ...(Number.isFinite(Number(h.seats)) && Number(h.seats) > 0 ? { seats: Math.floor(Number(h.seats)) } : {}),
+            ...(() => {
+              if (h.seats !== undefined && !ignoredConfigSeatsLogged) {
+                ignoredConfigSeatsLogged = true;
+                console.warn("dynamicRouter.localHosts[].seats is ignored; using seat-config.json");
+              }
+              return {};
+            })(),
             ...(h.healthy === false ? { healthy: false } : {}),
             ...(h.healthy === true ? { healthy: true } : {}),
           };
@@ -458,12 +476,14 @@ export async function resolveDynamicRoute(input: {
   );
 
   const stateDir = resolveInferenceStateDir();
+  logResolvedSeatStoreOnce(stateDir);
+  const seatConfig = readSeatConfig(stateDir);
   const occupancy = await readOccupancy({ stateDir, now });
   emitExpiredLeaseTraces(occupancy.pruned);
   const drain = readDrainState({ stateDir, now });
   const hostConfigs: LocalSeatHostConfig[] = (parsed.localHosts ?? []).map((host) => ({
     id: host.id,
-    seats: host.seats,
+    seats: seatCountFor(seatConfig, host.id),
     healthy: host.healthy,
     contextCap: host.contextCap,
     model: host.model,
@@ -516,6 +536,7 @@ export async function resolveDynamicRoute(input: {
     drain,
     now,
     requiredTokens,
+    { stateDir, seatConfig },
   );
   if (occupancy.malformed) {
     snapshot.localHosts = snapshot.localHosts.map((host) => ({ ...host, openSeats: 0, healthy: false }));
@@ -544,7 +565,7 @@ export async function resolveDynamicRoute(input: {
     return {
       id: reading.id,
       healthy: reading.healthy && configured?.healthy !== false,
-      seats: configured?.seats ?? reading.totalSeats,
+      seats: seatCountFor(seatConfig, reading.id),
       contextCap: configured?.contextCap ?? reading.contextCap,
       totalSeats: reading.totalSeats,
       openSeats: reading.openSeats,

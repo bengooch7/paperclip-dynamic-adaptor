@@ -48,10 +48,11 @@ export {
 } from "./issue-metadata.js";
 export type { SeatLeaseIssueMetadata } from "./issue-metadata.js";
 export {
-  DEFAULT_HOST_SEAT_COUNTS,
   DEFAULT_SEAT_LADDER,
   appendLocalSeatDecisionLog,
   applySeatAvailabilityToHosts,
+  defaultHostsFromLadder,
+  logResolvedSeatStoreOnce,
   resolveSeatLadder,
   selectLocalSeat,
 } from "./local-seat.js";

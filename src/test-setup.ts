@@ -28,6 +28,29 @@ if (typeof process.umask === "function") {
   process.umask(0o022);
 }
 
+if (!process.env.PAPERCLIP_INFERENCE_STATE_DIR) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-inference-state-"));
+  fs.writeFileSync(
+    path.join(dir, "seat-config.json"),
+    JSON.stringify({
+      version: 1,
+      revision: 1,
+      updatedAt: "2026-12-29T00:00:00.000Z",
+      updatedBy: "test-setup",
+      hosts: {
+        forge: { seats: 3 },
+        bluepill: { seats: 1 },
+        caroline: { seats: 4 },
+        pbody: { seats: 2 },
+        atlas: { seats: 2 },
+        "black-mesa": { seats: 1 },
+      },
+    }),
+    { mode: 0o640 },
+  );
+  process.env.PAPERCLIP_INFERENCE_STATE_DIR = dir;
+}
+
 if (!process.env.PAPERCLIP_ROUTER_FLOW_TRACE_PATH) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-flow-trace-"));
   process.env.PAPERCLIP_ROUTER_FLOW_TRACE_PATH = path.join(dir, "router-flow-trace.jsonl");

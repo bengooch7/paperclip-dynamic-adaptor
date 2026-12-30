@@ -21,6 +21,7 @@ import {
 import { releaseSeatLease, type SeatLease } from "./occupancy.js";
 import type { ProviderConfig, ProviderEvaluation, ProviderKind, RouterMode, RouterPolicy } from "./types.js";
 import { resolveInferenceStateDir } from "./inference-state.js";
+import { readSeatConfig, seatCountFor } from "./seat-config.js";
 
 export const LOCAL_ONLY_OVERFLOW_ERROR_CODE = "local_only_context_overflow";
 export const MAX_128K_ESCALATIONS = 1;
@@ -264,10 +265,14 @@ export function selectCloudRunnerUp(
   };
 }
 
-export function hostConfigsFromLocalHosts(localHosts: LocalHostTarget[] | undefined): LocalSeatHostConfig[] {
+export function hostConfigsFromLocalHosts(
+  localHosts: LocalHostTarget[] | undefined,
+  stateDir = resolveInferenceStateDir(),
+): LocalSeatHostConfig[] {
+  const seatConfig = readSeatConfig(stateDir);
   return (localHosts ?? []).map((host) => ({
     id: host.id,
-    seats: host.seats,
+    seats: seatCountFor(seatConfig, host.id),
     healthy: host.healthy,
     contextCap: resolveHostContextCap({ id: host.id, contextCap: host.contextCap }),
     model: host.model,
@@ -307,7 +312,7 @@ export async function acquire128kSeat(input: {
   reason: string;
   endpoint?: string;
 }> {
-  const hosts = hostConfigsFromLocalHosts(input.localHosts).filter((host) =>
+  const hosts = hostConfigsFromLocalHosts(input.localHosts, input.stateDir).filter((host) =>
     is128kCapableSeat({ host: host.id, contextCap: host.contextCap }),
   );
   if (hosts.length === 0) {

@@ -62,6 +62,16 @@ describe("context escalation planner", () => {
 
   beforeEach(() => {
     stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "ctx-esc-"));
+    fs.writeFileSync(
+      path.join(stateDir, "seat-config.json"),
+      JSON.stringify({
+        version: 1,
+        revision: 1,
+        updatedAt: "2026-12-29T00:00:00.000Z",
+        updatedBy: "test",
+        hosts: { forge: { seats: 3 }, caroline: { seats: 3 }, bluepill: { seats: 1 } },
+      }),
+    );
   });
 
   afterEach(() => {
@@ -234,5 +244,24 @@ describe("context escalation planner", () => {
     expect(acquired.lease).toBeTruthy();
     const occupancy = await readOccupancy({ stateDir });
     expect(occupancy.leases.some((lease) => lease.jobId === "lease-1")).toBe(true);
+  });
+
+  it("escalation obeys seat-config.json even when localHosts specifies seats: 3", async () => {
+    fs.writeFileSync(
+      path.join(stateDir, "seat-config.json"),
+      JSON.stringify({
+        version: 1,
+        revision: 2,
+        updatedAt: "2026-12-29T00:00:00.000Z",
+        updatedBy: "test",
+        hosts: { forge: { seats: 1 }, caroline: { seats: 2 } },
+      }),
+    );
+    const first = await acquire128kSeat({ localHosts: HOSTS, pid: process.pid, jobId: "esc-s3-1", stateDir });
+    expect(first.host).toBe("forge");
+    expect(first.seat).toBe(1);
+    const second = await acquire128kSeat({ localHosts: HOSTS, pid: process.pid, jobId: "esc-s3-2", stateDir });
+    expect(second.host).toBe("caroline");
+    expect(second.seat).toBe(1);
   });
 });

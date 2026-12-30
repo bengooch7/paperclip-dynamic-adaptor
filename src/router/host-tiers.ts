@@ -1,10 +1,11 @@
 /**
  * Host/tier metadata for local inference seats.
  *
- * Forge and Caroline are the 128k-capable tier: 3 dynamic seats each, up to
- * 131072 tokens per slot (`-kvu -c 262144 -np 3 --kv-unified-per-slot 131072`).
- * Escalation prefers Forge, then Caroline.
+ * Forge and Caroline are the 128k-capable tier (up to 131072 tokens per slot).
+ * Authoritative seat counts come from seat-config.json; escalation prefers Forge, then Caroline.
  */
+
+import { FALLBACK_SEATS } from "./seat-config.js";
 
 export const CONTEXT_TIER_128K_TOKENS = 131_072;
 
@@ -15,7 +16,6 @@ export type Tier128kHostId = (typeof TIER_128K_HOST_ORDER)[number];
 export interface HostTierMetadata {
   id: string;
   contextCap: number;
-  seats: number;
   endpointHost: string;
   endpointPort: number;
   tier: "128k" | "standard";
@@ -25,7 +25,6 @@ export const DEFAULT_128K_HOSTS: Readonly<Record<Tier128kHostId, HostTierMetadat
   forge: Object.freeze({
     id: "forge",
     contextCap: CONTEXT_TIER_128K_TOKENS,
-    seats: 3,
     endpointHost: "100.90.33.121",
     endpointPort: 8095,
     tier: "128k" as const,
@@ -33,7 +32,6 @@ export const DEFAULT_128K_HOSTS: Readonly<Record<Tier128kHostId, HostTierMetadat
   caroline: Object.freeze({
     id: "caroline",
     contextCap: CONTEXT_TIER_128K_TOKENS,
-    seats: 3,
     endpointHost: "100.65.221.107",
     endpointPort: 52415,
     tier: "128k" as const,
@@ -112,7 +110,7 @@ export function default128kSeatLadder(
     const seats =
       Number.isInteger(host.seats) && Number(host.seats) > 0
         ? Number(host.seats)
-        : (DEFAULT_128K_HOSTS[id as Tier128kHostId]?.seats ?? 1);
+        : FALLBACK_SEATS;
     for (let seat = 1; seat <= seats; seat += 1) {
       ladder.push({ host: host.id, seat });
     }

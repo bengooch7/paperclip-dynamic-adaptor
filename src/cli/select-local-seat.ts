@@ -56,7 +56,13 @@ function hasFlag(argv: string[], name: string): boolean {
   return argv.includes(name);
 }
 
-function parseHosts(raw: string | undefined): LocalSeatHostConfig[] | undefined {
+let ignoredCliSeatsLogged = false;
+
+export function resetIgnoredCliSeatsLogForTests(): void {
+  ignoredCliSeatsLogged = false;
+}
+
+function parseHosts(raw: string | undefined, warn?: (msg: string) => void): LocalSeatHostConfig[] | undefined {
   if (!raw) return undefined;
   const text = raw.trim().startsWith("[") || raw.trim().startsWith("{")
     ? raw
@@ -76,7 +82,12 @@ function parseHosts(raw: string | undefined): LocalSeatHostConfig[] | undefined 
       const host: LocalSeatHostConfig = { id };
       if (row.healthy === false) host.healthy = false;
       if (row.healthy === true) host.healthy = true;
-      if (Number.isFinite(Number(row.seats))) host.seats = Number(row.seats);
+      if (row.seats !== undefined && !ignoredCliSeatsLogged) {
+        ignoredCliSeatsLogged = true;
+        const msg = "--hosts seats is ignored; using seat-config.json";
+        if (warn) warn(msg);
+        else console.warn(msg);
+      }
       if (Number.isFinite(Number(row.contextCap))) host.contextCap = Number(row.contextCap);
       if (Number.isFinite(Number(row.openSeats))) host.openSeats = Number(row.openSeats);
       if (Number.isFinite(Number(row.totalSeats))) host.totalSeats = Number(row.totalSeats);
@@ -176,7 +187,7 @@ export async function runSelectLocalSeatCli(argv: string[], io: CliIo = process)
     }
 
     const acquire = hasFlag(argv, "--acquire");
-    const hosts = parseHosts(readFlag(argv, "--hosts")) ?? defaultHostsFromLadder();
+    const hosts = parseHosts(readFlag(argv, "--hosts"), warn) ?? defaultHostsFromLadder(stateDir, { log: warn });
     const ttlRaw = readFlag(argv, "--ttl");
     const pidRaw = readPidFlag(argv);
     if (acquire) {
