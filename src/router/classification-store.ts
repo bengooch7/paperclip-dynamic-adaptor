@@ -135,6 +135,65 @@ export function mergeSensitivity(a?: Sensitivity, b?: Sensitivity): Sensitivity 
   return SENSITIVITY_RANK[va] >= SENSITIVITY_RANK[vb] ? va : vb;
 }
 
+export interface TurnBudgetOverrideLog {
+  minTurnBudget?: number;
+  maxTurnBudget?: number;
+  before: number;
+  after: number;
+}
+
+function normalizeTurnBudgetBound(raw: unknown): number | undefined {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return undefined;
+  const floored = Math.floor(raw);
+  return floored >= 1 ? floored : undefined;
+}
+
+/**
+ * Resolve a job's effective turn budget with optional per-agent floor/ceiling
+ * overrides, alongside the un-overridden baseline for decision logging.
+ */
+export function resolveTurnBudget(
+  job: Pick<Job, "turnBudget" | "overrides">,
+  classification: CardClassification | null | undefined,
+  globalMaxTurnBudget?: number,
+): { turnBudget: number; override?: TurnBudgetOverrideLog } {
+  const globalCeiling = Number.isFinite(globalMaxTurnBudget)
+    ? Math.max(1, Math.floor(Number(globalMaxTurnBudget)))
+    : 60;
+  const rawTurnBudget =
+    job.turnBudget ??
+    classification?.turnBudget ??
+    job.overrides?.defaultTurnBudget ??
+    30;
+  const baseTurnBudget = Math.floor(Number(rawTurnBudget) || 30);
+  const before = Math.max(1, Math.min(globalCeiling, baseTurnBudget));
+
+  const minTurnBudget = normalizeTurnBudgetBound(job.overrides?.minTurnBudget);
+  const maxTurnBudget = normalizeTurnBudgetBound(job.overrides?.maxTurnBudget);
+  const ceiling = maxTurnBudget ?? globalCeiling;
+
+  let after = Math.max(1, Math.min(ceiling, baseTurnBudget));
+  if (minTurnBudget !== undefined) {
+    after = Math.max(after, minTurnBudget);
+  }
+  if (maxTurnBudget !== undefined) {
+    after = Math.min(after, ceiling);
+  }
+
+  if (minTurnBudget === undefined && maxTurnBudget === undefined) {
+    return { turnBudget: after };
+  }
+  return {
+    turnBudget: after,
+    override: {
+      ...(minTurnBudget !== undefined ? { minTurnBudget } : {}),
+      ...(maxTurnBudget !== undefined ? { maxTurnBudget } : {}),
+      before,
+      after,
+    },
+  };
+}
+
 export function resolveJobProfile(
   job: Job,
   classification: CardClassification | null | undefined,
@@ -150,9 +209,6 @@ export function resolveJobProfile(
   const perTurnOverhead = Number.isFinite(options.turnOverheadTokens)
     ? Math.max(0, Number(options.turnOverheadTokens))
     : 500;
-  const maxTurnBudget = Number.isFinite(options.maxTurnBudget)
-    ? Math.max(1, Math.floor(Number(options.maxTurnBudget)))
-    : 60;
 
   const rawSize = job.size ?? classification?.size ?? "general";
   const size: CardSize = VALID_SIZES.has(rawSize) ? rawSize : "general";
@@ -184,12 +240,7 @@ export function resolveJobProfile(
     ]),
   ).sort();
 
-  const rawTurnBudget =
-    job.turnBudget ??
-    classification?.turnBudget ??
-    job.overrides?.defaultTurnBudget ??
-    30;
-  const turnBudget = Math.max(1, Math.min(maxTurnBudget, Math.floor(Number(rawTurnBudget) || 30)));
+  const { turnBudget } = resolveTurnBudget(job, classification, options.maxTurnBudget);
 
   const baseEstTokens = Math.max(
     0,

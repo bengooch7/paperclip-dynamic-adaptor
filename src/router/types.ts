@@ -45,6 +45,8 @@ export interface AgentRoutingOverrides {
   ignorePace?: TriStateBool;
   ignoreReserve?: TriStateBool;
   defaultTurnBudget?: number;
+  minTurnBudget?: number;
+  maxTurnBudget?: number;
 }
 
 export interface Job {

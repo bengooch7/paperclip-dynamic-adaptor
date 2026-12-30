@@ -1,4 +1,4 @@
-import { readCardClassification, resolveJobProfile } from "./classification-store.js";
+import { readCardClassification, resolveJobProfile, resolveTurnBudget } from "./classification-store.js";
 import { isLocalOnlyTask } from "./context-escalation.js";
 import { DEFAULT_RETRY_STATE_PATH, readIssueRetrySummary } from "../guardrails/circuit-breaker.js";
 import { appendDecisionLog } from "./decision-log.js";
@@ -507,6 +507,7 @@ export async function resolveDynamicRoute(input: {
     turnOverheadTokens: policy.localTurnOverheadTokens,
     maxTurnBudget: policy.maxTurnBudget,
   });
+  const turnBudgetResolution = resolveTurnBudget(job, classification, policy.maxTurnBudget);
   const requiredTokens = profile.effectiveEstTokens;
   snapshot.localHosts = applySeatAvailabilityToHosts(
     snapshot.localHosts,
@@ -610,6 +611,7 @@ export async function resolveDynamicRoute(input: {
       model: decision.kind === "run" ? (decision.selectedModel ?? null) : null,
       effort: decision.kind === "run" ? decision.effort : null,
       turnBudget: decision.kind === "run" ? decision.turnBudget : null,
+      ...(turnBudgetResolution.override ? { turnBudgetOverride: turnBudgetResolution.override } : {}),
       usedFallback: decision.kind === "run" ? decision.usedFallback : false,
       reason: decision.reason,
       sensitivity: decision.profile.sensitivity,

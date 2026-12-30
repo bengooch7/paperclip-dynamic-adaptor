@@ -14,6 +14,12 @@ export interface DecisionLogEntry {
   model: string | null;
   effort: string | null;
   turnBudget: number | null;
+  turnBudgetOverride?: {
+    minTurnBudget?: number;
+    maxTurnBudget?: number;
+    before: number;
+    after: number;
+  };
   usedFallback: boolean;
   reason: string;
   sensitivity: string;
