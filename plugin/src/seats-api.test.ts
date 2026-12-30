@@ -64,9 +64,9 @@ describe("seats-api and manifest config schema", () => {
       makeReq({
         routeKey: "seats.patch",
         method: "PATCH",
-        path: "/seats/forge",
-        params: { hostId: "forge" },
-        body: { seats: 2, expectRevision: 0 },
+        path: "/seats/host-a",
+        params: { hostId: "host-a" },
+        body: { seats: 4, expectRevision: 0 },
       }),
       { stateDir: dir, getConfig: async () => ({ editorUserIds: [] }) },
     );
@@ -76,9 +76,9 @@ describe("seats-api and manifest config schema", () => {
       makeReq({
         routeKey: "seats.patch",
         method: "PATCH",
-        path: "/seats/forge",
-        params: { hostId: "forge" },
-        body: { seats: 2, expectRevision: 0 },
+        path: "/seats/host-a",
+        params: { hostId: "host-a" },
+        body: { seats: 4, expectRevision: 0 },
         actor: { actorType: "user", actorId: "viewer-1", userId: "viewer-1", agentId: null, runId: null },
       }),
       { stateDir: dir, getConfig: async () => ({ editorUserIds: ["editor-1"] }) },
@@ -89,9 +89,9 @@ describe("seats-api and manifest config schema", () => {
       makeReq({
         routeKey: "seats.patch",
         method: "PATCH",
-        path: "/seats/forge",
-        params: { hostId: "forge" },
-        body: { seats: 2, expectRevision: 0 },
+        path: "/seats/host-a",
+        params: { hostId: "host-a" },
+        body: { seats: 4, expectRevision: 0 },
         actor: { actorType: "agent", actorId: "agent-1", agentId: "agent-1", userId: null, runId: "run-1" },
       }),
       { stateDir: dir, getConfig: async () => ({ editorUserIds: ["editor-1"] }) },
@@ -112,9 +112,9 @@ describe("seats-api and manifest config schema", () => {
       makeReq({
         routeKey: "seats.patch",
         method: "PATCH",
-        path: "/seats/forge",
-        params: { hostId: "forge" },
-        body: { seats: 2, expectRevision: 0 },
+        path: "/seats/host-a",
+        params: { hostId: "host-a" },
+        body: { seats: 4, expectRevision: 0 },
       }),
       deps,
     );
@@ -125,9 +125,9 @@ describe("seats-api and manifest config schema", () => {
       makeReq({
         routeKey: "seats.patch",
         method: "PATCH",
-        path: "/seats/forge",
-        params: { hostId: "forge" },
-        body: { seats: 3, expectRevision: 0 },
+        path: "/seats/host-a",
+        params: { hostId: "host-a" },
+        body: { seats: 5, expectRevision: 0 },
       }),
       deps,
     );
@@ -137,8 +137,8 @@ describe("seats-api and manifest config schema", () => {
       makeReq({
         routeKey: "seats.delete",
         method: "DELETE",
-        path: "/seats/forge",
-        params: { hostId: "forge" },
+        path: "/seats/host-a",
+        params: { hostId: "host-a" },
         query: { expectRevision: "1" },
         body: { expectRevision: 2 },
       }),
@@ -150,8 +150,8 @@ describe("seats-api and manifest config schema", () => {
       makeReq({
         routeKey: "seats.delete",
         method: "DELETE",
-        path: "/seats/forge",
-        params: { hostId: "forge" },
+        path: "/seats/host-a",
+        params: { hostId: "host-a" },
         query: { expectRevision: "1" },
         body: null,
       }),
@@ -165,9 +165,9 @@ describe("seats-api and manifest config schema", () => {
       makeReq({
         routeKey: "seats.patch",
         method: "PATCH",
-        path: "/seats/caroline",
-        params: { hostId: "caroline" },
-        body: { seats: 3, expectRevision: 2 },
+        path: "/seats/host-b",
+        params: { hostId: "host-b" },
+        body: { seats: 5, expectRevision: 2 },
       }),
       deps,
     );
@@ -177,8 +177,8 @@ describe("seats-api and manifest config schema", () => {
       makeReq({
         routeKey: "seats.delete",
         method: "DELETE",
-        path: "/seats/caroline",
-        params: { hostId: "caroline" },
+        path: "/seats/host-b",
+        params: { hostId: "host-b" },
         query: {},
         body: { expectRevision: 3 },
       }),
@@ -203,9 +203,9 @@ describe("seats-api and manifest config schema", () => {
       makeReq({
         routeKey: "seats.patch",
         method: "PATCH",
-        path: "/seats/forge",
-        params: { hostId: "forge" },
-        body: { seats: 2, expectRevision: 0 },
+        path: "/seats/host-a",
+        params: { hostId: "host-a" },
+        body: { seats: 4, expectRevision: 0 },
       }),
       deps,
     );

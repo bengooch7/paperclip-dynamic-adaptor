@@ -240,7 +240,7 @@ export async function handleSeatsApiRequest(
         return jsonResponse(500, { error: err.message });
       }
       return jsonResponse(500, {
-        error: err instanceof Error ? err.message : "Failed to write seat config",
+        error: "Failed to write seat config",
       });
     }
   }
@@ -296,7 +296,7 @@ export async function handleSeatsApiRequest(
         return jsonResponse(500, { error: err.message });
       }
       return jsonResponse(500, {
-        error: err instanceof Error ? err.message : "Failed to delete host seat config",
+        error: "Failed to delete host seat config",
       });
     }
   }

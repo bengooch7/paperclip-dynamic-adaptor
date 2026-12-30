@@ -223,8 +223,8 @@ try {
     server.baseUrl,
     nonEditorCookie,
     "PATCH",
-    `/api/plugins/goochmakes.seat-ladder/api/seats/forge?companyId=${encodeURIComponent(companyId)}`,
-    { seats: 2, expectRevision: 0 },
+    `/api/plugins/goochmakes.seat-ladder/api/seats/host-a?companyId=${encodeURIComponent(companyId)}`,
+    { seats: 4, expectRevision: 0 },
   );
   assert.equal(nonEditorWrite.status, 403, `Expected 403, got ${nonEditorWrite.status}`);
   console.log("PASS: non-editor gets 403");
@@ -233,19 +233,19 @@ try {
     server.baseUrl,
     adminCookie,
     "PATCH",
-    `/api/plugins/goochmakes.seat-ladder/api/seats/atlas?companyId=${encodeURIComponent(companyId)}`,
-    { seats: 2, expectRevision: 0 },
+    `/api/plugins/goochmakes.seat-ladder/api/seats/host-b?companyId=${encodeURIComponent(companyId)}`,
+    { seats: 5, expectRevision: 0 },
   );
   assert.equal(seedPatch.status, 200);
   const delQuery = await apiReq(
     server.baseUrl,
     adminCookie,
     "DELETE",
-    `/api/plugins/goochmakes.seat-ladder/api/seats/atlas?companyId=${encodeURIComponent(companyId)}&expectRevision=1`,
+    `/api/plugins/goochmakes.seat-ladder/api/seats/host-b?companyId=${encodeURIComponent(companyId)}&expectRevision=1`,
   );
   assert.equal(delQuery.status, 200, `Query-string DELETE failed: ${JSON.stringify(delQuery.json)}`);
   assert.equal(delQuery.json.config.revision, 2);
-  assert.equal(delQuery.json.config.hosts.atlas, undefined);
+  assert.equal(delQuery.json.config.hosts["host-b"], undefined);
   console.log("PASS: query-string DELETE");
 
   // 5. Playwright UI checks + responsive screenshots at 320, 390, 768, 1280 px
@@ -278,49 +278,67 @@ try {
   assert.equal(shownPath, expectedStorePath);
   console.log("PASS: absolute path shown");
 
-  // Editor save writes the file
-  const forgeInput = page.locator("#seats-input-forge");
-  await forgeInput.fill("2");
-  const forgeRow = page.locator('[data-testid="host-row-forge"]');
-  await forgeRow.getByRole("button", { name: "Save" }).click();
+  // Editor save writes the file (via Add host two-click confirmation for host-a, then inline row Save)
+  await page.locator("#add-host-id").fill("host-a");
+  await page.locator("#add-host-seats").fill("4");
+  await page.getByRole("button", { name: "Add host" }).click();
+  await page.waitForSelector('[data-testid="unknown-host-warning"]', { timeout: 5_000 });
+  const diskBeforeConfirm = JSON.parse(fs.readFileSync(expectedStorePath, "utf8"));
+  assert.equal(diskBeforeConfirm.hosts["host-a"], undefined);
+  await page.getByRole("button", { name: "Confirm add unknown host" }).click();
   await page.waitForFunction(
-    () => document.body.textContent?.includes("Saved forge: 2 seats."),
+    () => document.body.textContent?.includes("Saved host-a: 4 seats."),
+    null,
+    { timeout: 10_000 },
+  );
+  const hostARow = page.locator('[data-testid="host-row-host-a"]');
+  await page.locator("#seats-input-host-a").fill("5");
+  await hostARow.getByRole("button", { name: "Save" }).click();
+  await page.waitForFunction(
+    () => document.body.textContent?.includes("Saved host-a: 5 seats."),
     null,
     { timeout: 10_000 },
   );
   const diskAfterSave = JSON.parse(fs.readFileSync(expectedStorePath, "utf8"));
-  assert.equal(diskAfterSave.hosts.forge.seats, 2);
+  assert.equal(diskAfterSave.hosts["host-a"].seats, 5);
   console.log("PASS: editor save writes the file");
+  console.log("PASS: unknown host id needs a second click");
 
-  // Unknown host requires a second click
-  await page.locator("#add-host-id").fill("phantom-host");
-  await page.locator("#add-host-seats").fill("3");
-  await page.getByRole("button", { name: "Add host" }).click();
-  await page.waitForSelector('[data-testid="unknown-host-warning"]', { timeout: 5_000 });
-  const diskBeforeConfirm = JSON.parse(fs.readFileSync(expectedStorePath, "utf8"));
-  assert.equal(diskBeforeConfirm.hosts["phantom-host"], undefined);
-  await page.getByRole("button", { name: "Confirm add unknown host" }).click();
+  // 409 conflict banner remains visible after automatic reload
+  const conflictBump = await apiReq(
+    server.baseUrl,
+    adminCookie,
+    "PATCH",
+    `/api/plugins/goochmakes.seat-ladder/api/seats/host-a?companyId=${encodeURIComponent(companyId)}`,
+    { seats: 6, expectRevision: diskAfterSave.revision },
+  );
+  assert.equal(conflictBump.status, 200);
+  await page.locator("#seats-input-host-a").fill("7");
+  await hostARow.getByRole("button", { name: "Save" }).click();
   await page.waitForFunction(
-    () => document.body.textContent?.includes("Saved phantom-host: 3 seats."),
+    () => document.querySelector('[role="alert"]')?.textContent?.includes("Revision conflict (409)"),
     null,
     { timeout: 10_000 },
   );
-  console.log("PASS: unknown host id needs a second click");
+  await page.waitForTimeout(300);
+  const conflictAlert = await page.locator('[role="alert"]').textContent();
+  assert.ok(conflictAlert?.includes("Revision conflict (409)"), `Conflict alert missing after reload: ${conflictAlert}`);
+  assert.equal(await page.locator("#seats-input-host-a").inputValue(), "6");
+  console.log("PASS: 409 conflict message persists across reload");
 
   // DELETE asks for confirmation before running
-  const phantomRow = page.locator('[data-testid="host-row-phantom-host"]');
-  await phantomRow.getByRole("button", { name: "Delete" }).click();
-  await phantomRow.getByRole("button", { name: "Confirm delete" }).waitFor({ timeout: 5_000 });
+  await hostARow.getByRole("button", { name: "Delete" }).click();
+  await hostARow.getByRole("button", { name: "Confirm delete" }).waitFor({ timeout: 5_000 });
   const diskBeforeDeleteConfirm = JSON.parse(fs.readFileSync(expectedStorePath, "utf8"));
-  assert.equal(diskBeforeDeleteConfirm.hosts["phantom-host"].seats, 3);
-  await phantomRow.getByRole("button", { name: "Confirm delete" }).click();
+  assert.equal(diskBeforeDeleteConfirm.hosts["host-a"].seats, 6);
+  await hostARow.getByRole("button", { name: "Confirm delete" }).click();
   await page.waitForFunction(
-    () => document.body.textContent?.includes("Removed phantom-host from seat config."),
+    () => document.body.textContent?.includes("Removed host-a from seat config."),
     null,
     { timeout: 10_000 },
   );
   const diskAfterDelete = JSON.parse(fs.readFileSync(expectedStorePath, "utf8"));
-  assert.equal(diskAfterDelete.hosts["phantom-host"], undefined);
+  assert.equal(diskAfterDelete.hosts["host-a"], undefined);
   console.log("PASS: DELETE asks for confirmation");
 
   // Layout, tap-target, label checks + screenshots at 320, 390, 768, 1280 px
@@ -339,7 +357,7 @@ try {
       const innerWidth = window.innerWidth;
       const main = document.querySelector("main") ?? document.body;
       const controls = Array.from(main.querySelectorAll("button, input"));
-      const smallControls = controls
+      const measured = controls
         .map((el) => {
           const r = el.getBoundingClientRect();
           return {
@@ -349,8 +367,12 @@ try {
             height: Math.round(r.height),
           };
         })
-        .filter((c) => c.width > 0 && c.height > 0 && c.height < 44);
-      const unlabeledInputs = Array.from(main.querySelectorAll("input")).filter((input) => {
+        .filter((c) => c.width > 0 && c.height > 0);
+      const smallControls = measured.filter((c) => c.height < 44);
+      const minHeight = measured.reduce((m, c) => Math.min(m, c.height), Infinity);
+      const minWidth = measured.reduce((m, c) => Math.min(m, c.width), Infinity);
+      const allInputs = Array.from(main.querySelectorAll("input"));
+      const unlabeledInputs = allInputs.filter((input) => {
         if (!input.id) return true;
         return !document.querySelector(`label[for="${CSS.escape(input.id)}"]`);
       });
@@ -358,6 +380,9 @@ try {
         scrollWidth,
         innerWidth,
         smallControls,
+        minWidth: Number.isFinite(minWidth) ? minWidth : 0,
+        minHeight: Number.isFinite(minHeight) ? minHeight : 0,
+        totalInputs: allInputs.length,
         unlabeledCount: unlabeledInputs.length,
       };
     });
@@ -374,7 +399,9 @@ try {
 
     const shotPath = path.join(screenshotOutDir, `seats-${width}.png`);
     await page.screenshot({ path: shotPath, fullPage: true });
-    console.log(`PASS: viewport ${width}px clean (scrollWidth=${metrics.scrollWidth} <= ${metrics.innerWidth})`);
+    console.log(
+      `PASS: viewport ${width}px clean (scrollWidth=${metrics.scrollWidth} <= innerWidth=${metrics.innerWidth}, minTapTarget=${metrics.minWidth}x${metrics.minHeight}px, labeledInputs=${metrics.totalInputs - metrics.unlabeledCount}/${metrics.totalInputs}, saved=${shotPath})`,
+    );
   }
 } finally {
   if (browser) {

@@ -76,7 +76,7 @@ export function SeatsPage({ context }: PluginPageProps) {
   const [confirmDeleteHost, setConfirmDeleteHost] = useState<string | null>(null);
   const [savingKey, setSavingKey] = useState<string | null>(null);
 
-  const loadSeats = useCallback(async () => {
+  const loadSeats = useCallback(async (options?: { preserveError?: boolean }) => {
     if (!companyId) {
       setLoading(false);
       setErrorMsg("No active company selected.");
@@ -95,12 +95,16 @@ export function SeatsPage({ context }: PluginPageProps) {
         return;
       }
       setState(data);
-      setErrorMsg(data.ok ? null : (data.error ?? "Invalid seat config file"));
+      if (!options?.preserveError) {
+        setErrorMsg(data.ok ? null : (data.error ?? "Invalid seat config file"));
+      } else if (!data.ok && data.error) {
+        setErrorMsg(data.error);
+      }
       const nextDrafts: Record<string, string> = {};
       const hosts = data.config?.hosts ?? {};
       const allHosts = Array.from(new Set([...(data.knownHosts ?? []), ...Object.keys(hosts)]));
       for (const host of allHosts) {
-        nextDrafts[host] = host in hosts ? String(hosts[host].seats) : "1";
+        nextDrafts[host] = Object.hasOwn(hosts, host) ? String(hosts[host].seats) : "1";
       }
       setDrafts(nextDrafts);
     } catch (err) {
@@ -120,7 +124,7 @@ export function SeatsPage({ context }: PluginPageProps) {
     const hosts = data.config?.hosts ?? {};
     const allHosts = Array.from(new Set([...(data.knownHosts ?? []), ...Object.keys(hosts)]));
     for (const host of allHosts) {
-      nextDrafts[host] = host in hosts ? String(hosts[host].seats) : "1";
+      nextDrafts[host] = Object.hasOwn(hosts, host) ? String(hosts[host].seats) : "1";
     }
     setDrafts(nextDrafts);
   };
@@ -148,10 +152,10 @@ export function SeatsPage({ context }: PluginPageProps) {
         currentRevision?: number;
       };
       if (res.status === 409) {
+        await loadSeats({ preserveError: true });
         setErrorMsg(
           `Revision conflict (409): ${body.error ?? "Configuration changed elsewhere"}. Reloaded latest revision.`,
         );
-        await loadSeats();
         return;
       }
       if (!res.ok) {
@@ -183,11 +187,11 @@ export function SeatsPage({ context }: PluginPageProps) {
       );
       const body = (await res.json()) as SeatsResponse & { error?: string };
       if (res.status === 409) {
+        setConfirmDeleteHost(null);
+        await loadSeats({ preserveError: true });
         setErrorMsg(
           `Revision conflict (409): ${body.error ?? "Configuration changed elsewhere"}. Reloaded latest revision.`,
         );
-        setConfirmDeleteHost(null);
-        await loadSeats();
         return;
       }
       if (!res.ok) {
@@ -218,7 +222,7 @@ export function SeatsPage({ context }: PluginPageProps) {
       return;
     }
     const isKnown =
-      state.knownHosts.includes(hostId) || hostId in (state.config.hosts ?? {});
+      state.knownHosts.includes(hostId) || Object.hasOwn(state.config.hosts ?? {}, hostId);
     if (!isKnown && pendingUnknownHost !== hostId) {
       setPendingUnknownHost(hostId);
       setErrorMsg(null);
@@ -327,7 +331,7 @@ export function SeatsPage({ context }: PluginPageProps) {
 
       <section aria-label="Configured inference hosts" style={{ display: "grid", gap: 12 }}>
         {hostRows.map((hostId) => {
-          const isConfigured = hostId in configuredHosts;
+          const isConfigured = Object.hasOwn(configuredHosts, hostId);
           const storedSeats = isConfigured ? configuredHosts[hostId].seats : null;
           const inputId = `seats-input-${hostId}`;
           const draftValue = drafts[hostId] ?? "1";

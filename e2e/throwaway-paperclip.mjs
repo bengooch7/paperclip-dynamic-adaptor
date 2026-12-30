@@ -204,18 +204,36 @@ export async function startThrowawayPaperclip(options = {}) {
       databaseUrl,
     });
 
-    pg = new EmbeddedPostgres({
-      databaseDir: pgDataDir,
-      user: "paperclip",
-      password: pgPassword,
-      port: pgPort,
-      persistent: false,
-      onLog: () => {},
-      onError: () => {},
+    const cleanPgEnv = buildAllowlistedEnv({
+      HOME: homeDir,
+      LANG: process.env.LANG ?? "C.UTF-8",
+      LC_ALL: process.env.LC_ALL ?? "C.UTF-8",
     });
-    await pg.initialise();
-    await pg.start();
-    await pg.createDatabase("paperclip");
+    const savedEnv = { ...process.env };
+    for (const k of Object.keys(process.env)) {
+      if (!(k in cleanPgEnv)) delete process.env[k];
+    }
+    Object.assign(process.env, cleanPgEnv);
+    try {
+      pg = new EmbeddedPostgres({
+        databaseDir: pgDataDir,
+        user: "paperclip",
+        password: pgPassword,
+        port: pgPort,
+        persistent: false,
+        postgresFlags: ["-c", "listen_addresses=127.0.0.1"],
+        onLog: () => {},
+        onError: () => {},
+      });
+      await pg.initialise();
+      await pg.start();
+      await pg.createDatabase("paperclip");
+    } finally {
+      for (const k of Object.keys(process.env)) {
+        if (!(k in savedEnv)) delete process.env[k];
+      }
+      Object.assign(process.env, savedEnv);
+    }
 
     const logsDir = path.join(instanceDir, "logs");
     const backupsDir = path.join(instanceDir, "data", "backups");

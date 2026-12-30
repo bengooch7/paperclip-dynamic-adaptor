@@ -326,14 +326,22 @@ export interface WriteSeatConfigInput {
   seats?: number;
   delete?: boolean;
   now?: Date;
+  /** Test-only override for deterministic temp-file symlink tests. */
+  tempFileName?: string;
 }
 
 function seatConfigLockPath(stateDir: string): string {
   return path.join(stateDir, ".seat-config.lock");
 }
 
-function writeAtomicNoFollow(stateDir: string, targetPath: string, payload: string): void {
-  const tmpPath = path.join(stateDir, `.seat-config.tmp-${process.pid}-${randomUUID()}`);
+function writeAtomicNoFollow(
+  stateDir: string,
+  targetPath: string,
+  payload: string,
+  tempFileName?: string,
+): void {
+  const resolvedTmpName = tempFileName ?? `.seat-config.tmp-${process.pid}-${randomUUID()}`;
+  const tmpPath = path.join(stateDir, resolvedTmpName);
   let fd: number | null = null;
   try {
     assertNotSymlink(tmpPath, "file");
@@ -425,7 +433,7 @@ export async function writeSeatConfig(input: WriteSeatConfigInput): Promise<Seat
 
     const nextHosts: Record<string, SeatConfigHostEntry> = { ...current.hosts };
     if (input.delete) {
-      if (!(input.hostId in nextHosts)) {
+      if (!Object.hasOwn(nextHosts, input.hostId)) {
         throw new SeatConfigNotFoundError(`Host "${input.hostId}" is not configured`);
       }
       delete nextHosts[input.hostId];
@@ -441,7 +449,7 @@ export async function writeSeatConfig(input: WriteSeatConfigInput): Promise<Seat
       hosts: nextHosts,
     };
 
-    writeAtomicNoFollow(stateDir, targetPath, `${JSON.stringify(nextConfig, null, 2)}\n`);
+    writeAtomicNoFollow(stateDir, targetPath, `${JSON.stringify(nextConfig, null, 2)}\n`, input.tempFileName);
     return nextConfig;
   });
 }

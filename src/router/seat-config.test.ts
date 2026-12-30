@@ -43,7 +43,7 @@ describe("seat-config store", () => {
     expect(res.config.hosts).toEqual({});
 
     const logs: string[] = [];
-    expect(seatCountFor(res, "forge", { log: (m) => logs.push(m) })).toBe(FALLBACK_SEATS);
+    expect(seatCountFor(res, "host-a", { log: (m) => logs.push(m) })).toBe(FALLBACK_SEATS);
     expect(logs).toHaveLength(1);
     expect(logs[0]).toContain("seat-config-fallback");
   });
@@ -52,8 +52,8 @@ describe("seat-config store", () => {
     const dir = makeTempDir();
     const created = await writeSeatConfig({
       stateDir: dir,
-      hostId: "forge",
-      seats: 2,
+      hostId: "host-a",
+      seats: 4,
       expectRevision: 0,
       updatedBy: "user-1",
       now: new Date("2026-12-30T15:00:00.000Z"),
@@ -63,21 +63,21 @@ describe("seat-config store", () => {
       revision: 1,
       updatedAt: "2026-12-30T15:00:00.000Z",
       updatedBy: "user-1",
-      hosts: { forge: { seats: 2 } },
+      hosts: { "host-a": { seats: 4 } },
     });
     const mode = fs.statSync(seatConfigPath(dir)).mode & 0o777;
     expect(mode).toBe(0o640);
 
     const updated = await writeSeatConfig({
       stateDir: dir,
-      hostId: "caroline",
-      seats: 3,
+      hostId: "host-b",
+      seats: 5,
       expectRevision: 1,
       updatedBy: "user-2",
     });
     expect(updated.revision).toBe(2);
-    expect(seatCountFor(updated, "forge")).toBe(2);
-    expect(seatCountFor(updated, "caroline")).toBe(3);
+    expect(seatCountFor(updated, "host-a")).toBe(4);
+    expect(seatCountFor(updated, "host-b")).toBe(5);
 
     const logs: string[] = [];
     expect(seatCountFor(updated, "unknown-host", { log: (m) => logs.push(m) })).toBe(FALLBACK_SEATS);
@@ -93,29 +93,32 @@ describe("seat-config store", () => {
       writeSeatConfig({ stateDir: dir, hostId: "-bad", seats: 2, expectRevision: 0, updatedBy: "u" }),
     ).rejects.toBeInstanceOf(SeatConfigValidationError);
     await expect(
-      writeSeatConfig({ stateDir: dir, hostId: "forge", seats: MIN_SEATS - 1, expectRevision: 0, updatedBy: "u" }),
+      writeSeatConfig({ stateDir: dir, hostId: "host-a", seats: MIN_SEATS - 1, expectRevision: 0, updatedBy: "u" }),
     ).rejects.toBeInstanceOf(SeatConfigValidationError);
     await expect(
-      writeSeatConfig({ stateDir: dir, hostId: "forge", seats: MAX_SEATS + 1, expectRevision: 0, updatedBy: "u" }),
+      writeSeatConfig({ stateDir: dir, hostId: "host-a", seats: MAX_SEATS + 1, expectRevision: 0, updatedBy: "u" }),
     ).rejects.toBeInstanceOf(SeatConfigValidationError);
     await expect(
-      writeSeatConfig({ stateDir: dir, hostId: "forge", seats: 1.5, expectRevision: 0, updatedBy: "u" }),
+      writeSeatConfig({ stateDir: dir, hostId: "host-a", seats: 1.5, expectRevision: 0, updatedBy: "u" }),
     ).rejects.toBeInstanceOf(SeatConfigValidationError);
     await expect(
-      writeSeatConfig({ stateDir: dir, hostId: "forge", seats: 2, expectRevision: -1, updatedBy: "u" }),
+      writeSeatConfig({ stateDir: dir, hostId: "host-a", seats: 2, expectRevision: -1, updatedBy: "u" }),
     ).rejects.toBeInstanceOf(SeatConfigValidationError);
   });
 
-  it("deletes an existing host entry and throws 404 for absent host", async () => {
+  it("deletes an existing host entry and throws 404 for absent host or inherited Object property names", async () => {
     const dir = makeTempDir();
-    await writeSeatConfig({ stateDir: dir, hostId: "forge", seats: 2, expectRevision: 0, updatedBy: "u" });
+    await writeSeatConfig({ stateDir: dir, hostId: "host-a", seats: 4, expectRevision: 0, updatedBy: "u" });
     await expect(
-      writeSeatConfig({ stateDir: dir, hostId: "caroline", delete: true, expectRevision: 1, updatedBy: "u" }),
+      writeSeatConfig({ stateDir: dir, hostId: "host-b", delete: true, expectRevision: 1, updatedBy: "u" }),
+    ).rejects.toBeInstanceOf(SeatConfigNotFoundError);
+    await expect(
+      writeSeatConfig({ stateDir: dir, hostId: "constructor", delete: true, expectRevision: 1, updatedBy: "u" }),
     ).rejects.toBeInstanceOf(SeatConfigNotFoundError);
 
     const after = await writeSeatConfig({
       stateDir: dir,
-      hostId: "forge",
+      hostId: "host-a",
       delete: true,
       expectRevision: 1,
       updatedBy: "u",
@@ -126,11 +129,11 @@ describe("seat-config store", () => {
 
   it("serializes concurrent writes and rejects stale revisions with 409", async () => {
     const dir = makeTempDir();
-    await writeSeatConfig({ stateDir: dir, hostId: "forge", seats: 2, expectRevision: 0, updatedBy: "u" });
+    await writeSeatConfig({ stateDir: dir, hostId: "host-a", seats: 4, expectRevision: 0, updatedBy: "u" });
 
     const [a, b] = await Promise.allSettled([
-      writeSeatConfig({ stateDir: dir, hostId: "caroline", seats: 3, expectRevision: 1, updatedBy: "u" }),
-      writeSeatConfig({ stateDir: dir, hostId: "pbody", seats: 2, expectRevision: 1, updatedBy: "u" }),
+      writeSeatConfig({ stateDir: dir, hostId: "host-b", seats: 5, expectRevision: 1, updatedBy: "u" }),
+      writeSeatConfig({ stateDir: dir, hostId: "host-c", seats: 2, expectRevision: 1, updatedBy: "u" }),
     ]);
 
     const fulfilled = [a, b].filter((r) => r.status === "fulfilled");
@@ -146,22 +149,22 @@ describe("seat-config store", () => {
   it("refuses to overwrite an invalid existing file", async () => {
     const dir = makeTempDir();
     const target = seatConfigPath(dir);
-    const badText = '{"version": 1, "revision": 0, "hosts": {"forge": {"seats": 99}}}';
+    const badText = '{"version": 1, "revision": 0, "hosts": {"host-a": {"seats": 99}}}';
     fs.writeFileSync(target, badText, "utf8");
 
     const readRes = readSeatConfig(dir);
     expect(readRes.ok).toBe(false);
     const logs: string[] = [];
-    expect(seatCountFor(readRes, "forge", { log: (m) => logs.push(m) })).toBe(FALLBACK_SEATS);
+    expect(seatCountFor(readRes, "host-a", { log: (m) => logs.push(m) })).toBe(FALLBACK_SEATS);
     expect(logs[0]).toContain("seat-config-fallback");
 
     await expect(
-      writeSeatConfig({ stateDir: dir, hostId: "forge", seats: 2, expectRevision: 0, updatedBy: "u" }),
+      writeSeatConfig({ stateDir: dir, hostId: "host-a", seats: 2, expectRevision: 0, updatedBy: "u" }),
     ).rejects.toBeInstanceOf(SeatConfigCorruptError);
     expect(fs.readFileSync(target, "utf8")).toBe(badText);
   });
 
-  it("refuses to read or write through a symlinked target or lockfile", async () => {
+  it("refuses to read or write through a symlinked target or temp file", async () => {
     const dir = makeTempDir();
     const target = seatConfigPath(dir);
     const decoys = path.join(dir, "real.json");
@@ -172,7 +175,25 @@ describe("seat-config store", () => {
     expect(readRes.ok).toBe(false);
 
     await expect(
-      writeSeatConfig({ stateDir: dir, hostId: "forge", seats: 2, expectRevision: 0, updatedBy: "u" }),
+      writeSeatConfig({ stateDir: dir, hostId: "host-a", seats: 4, expectRevision: 0, updatedBy: "u" }),
     ).rejects.toBeInstanceOf(SeatConfigSymlinkError);
+
+    const dir2 = makeTempDir();
+    const symlinkTmpName = ".seat-config.tmp-symlink";
+    const decoyTmp = path.join(dir2, "decoy-tmp.json");
+    fs.writeFileSync(decoyTmp, "decoy", "utf8");
+    fs.symlinkSync(decoyTmp, path.join(dir2, symlinkTmpName));
+
+    await expect(
+      writeSeatConfig({
+        stateDir: dir2,
+        hostId: "host-a",
+        seats: 4,
+        expectRevision: 0,
+        updatedBy: "u",
+        tempFileName: symlinkTmpName,
+      }),
+    ).rejects.toBeInstanceOf(SeatConfigSymlinkError);
+    expect(fs.readFileSync(decoyTmp, "utf8")).toBe("decoy");
   });
 });
