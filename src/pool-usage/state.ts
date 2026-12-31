@@ -18,6 +18,9 @@ export const OWNED_TOP_LEVEL_KEYS = [
   "billingSource",
 ] as const;
 
+/** Timestamp keys stay out of the shadow diff so the 24h watch shows real deltas. */
+export const SHADOW_DIFF_SKIP_KEYS = new Set(["at", "billingFetchedAt"]);
+
 export const OWNED_LEDGER_KEYS = [
   "billingOk",
   "billingPercent",
@@ -238,6 +241,7 @@ export function diffOwnedBillingFields(
   const liveRoot = asRecord(live) ?? {};
   const shadowRoot = asRecord(shadow) ?? {};
   for (const key of OWNED_TOP_LEVEL_KEYS) {
+    if (SHADOW_DIFF_SKIP_KEYS.has(key)) continue;
     if (!sameValue(liveRoot[key], shadowRoot[key])) {
       diffs.push({ path: key, live: liveRoot[key], shadow: shadowRoot[key] });
     }
@@ -245,6 +249,7 @@ export function diffOwnedBillingFields(
   const liveLedger = asRecord(asRecord(liveRoot.ledgers)?.[poolId]) ?? {};
   const shadowLedger = asRecord(asRecord(shadowRoot.ledgers)?.[poolId]) ?? asRecord(shadowRoot.ledger) ?? {};
   for (const key of OWNED_LEDGER_KEYS) {
+    if (SHADOW_DIFF_SKIP_KEYS.has(key)) continue;
     if (!sameValue(liveLedger[key], shadowLedger[key])) {
       diffs.push({ path: `ledgers.${poolId}.${key}`, live: liveLedger[key], shadow: shadowLedger[key] });
     }

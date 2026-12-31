@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import {
   closeSync,
   existsSync,
@@ -9,6 +8,7 @@ import {
   unlinkSync,
   writeSync,
 } from "node:fs";
+import { holdExclusiveLock } from "../file-lock.js";
 import { parseXUltraBillingResponse } from "../parse-billing.js";
 import type { PoolUsageFetchResult, PoolUsageLastGood, PoolUsageProvider } from "../types.js";
 
@@ -38,6 +38,11 @@ export interface XUltraProviderOptions {
   log?: (message: string) => void;
   /** Test-only: allow loopback billing/token URLs. */
   allowTestUrls?: boolean;
+  /**
+   * When false, read the current token and never refresh or rewrite auth.json.
+   * Shadow mode uses this so pool-cap-switch stays the only token rotator.
+   */
+  allowTokenRefresh?: boolean;
 }
 
 function allowedUrl(url: string, origin: string, allowTestUrls: boolean): boolean {
@@ -70,38 +75,9 @@ function tokenSecondsLeft(token: string, nowMs: number): number | null {
   }
 }
 
-function authLockCommand(lockPath: string, timeoutSeconds: number): [string, string[]] {
-  if (process.platform === "linux" && existsSync("/usr/bin/flock")) {
-    return ["/usr/bin/flock", ["-x", "-w", String(timeoutSeconds), lockPath, "/bin/sh", "-c", "echo locked; exec cat >/dev/null"]];
-  }
-  return ["/usr/bin/lockf", ["-k", "-s", "-t", String(timeoutSeconds), lockPath, "/bin/sh", "-c", "echo locked; exec cat >/dev/null"]];
-}
-
 /** Hold hermes auth.lock until release(). Null when the lock cannot be had in time. */
-export function holdAuthLock(authPath: string, timeoutSeconds = 25): Promise<(() => void) | null> {
-  return new Promise((resolve) => {
-    let child: ReturnType<typeof spawn>;
-    try {
-      const lockPath = authPath.replace(/\.json$/, ".lock");
-      const [command, args] = authLockCommand(lockPath, timeoutSeconds);
-      child = spawn(command, args, { stdio: ["pipe", "pipe", "ignore"] });
-    } catch {
-      resolve(null);
-      return;
-    }
-    child.stdin?.on("error", () => {});
-    let settled = false;
-    const settle = (value: (() => void) | null) => {
-      if (settled) return;
-      settled = true;
-      resolve(value);
-    };
-    child.stdout?.on("data", (chunk) => {
-      if (String(chunk).includes("locked")) settle(() => child.stdin?.end());
-    });
-    child.on("error", () => settle(null));
-    child.on("exit", () => settle(null));
-  });
+export function holdAuthLock(authPath: string, timeoutSeconds = 25): Promise<(() => Promise<void>) | null> {
+  return holdExclusiveLock(authPath.replace(/\.json$/, ".lock"), timeoutSeconds);
 }
 
 function readAuthStore(authPath: string): Record<string, unknown> {
@@ -191,7 +167,7 @@ async function refreshPoolLogin(
     const outcome = err?.name === "TimeoutError" ? "timeout" : err?.code ? `error-${err.code}` : "error";
     return { entry: null, outcome };
   } finally {
-    release();
+    await release();
   }
 }
 
@@ -299,14 +275,31 @@ export function createXUltraProvider(options: XUltraProviderOptions): PoolUsageP
         );
       }
       let refresh = "none";
+      const allowRefresh = options.allowTokenRefresh !== false;
       const left = tokenSecondsLeft(entry.access_token ?? "", (options.now ?? (() => new Date()))().getTime());
-      if (left !== null && left < XAI_REFRESH_SKEW_SECONDS) {
+      if (!allowRefresh && left !== null && left <= 0) {
+        log(`${fetchedAt} pool billing ${entry.label ?? "x-ultra"}: shadow skip, token expired, refresh=not-attempted`);
+        return rememberBilling(
+          {
+            ok: false,
+            reading: null,
+            lastGood: null,
+            status: 0,
+            reason: "token-expired",
+            products: [],
+            prepaidUsd: null,
+            fetchedAt,
+          },
+          options.readLastGood,
+        );
+      }
+      if (allowRefresh && left !== null && left < XAI_REFRESH_SKEW_SECONDS) {
         const renewed = await refreshPoolLogin(entry, options);
         refresh = `expiring:${renewed.outcome}`;
         if (renewed.entry) entry = renewed.entry;
       }
       let [result, reason] = await readPoolBilling(entry, fetchedAt, options);
-      if (result.status === 401 && refresh === "none") {
+      if (allowRefresh && result.status === 401 && refresh === "none") {
         const renewed = await refreshPoolLogin(entry, options);
         refresh = `401:${renewed.outcome}`;
         if (renewed.entry) [result, reason] = await readPoolBilling(renewed.entry, fetchedAt, options);

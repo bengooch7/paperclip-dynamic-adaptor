@@ -616,6 +616,21 @@ describe("grok_local execute", () => {
     });
   });
 
+  it("keeps alwaysApprove false when the agent config sets it false", async () => {
+    let seenArgs: string[] = [];
+    runProcessMock.mockImplementation(async (_runId, _target, _command, args) => {
+      seenArgs = args;
+      return makeSuccessfulRunResult();
+    });
+
+    const ctx = await makeCtx("run-always-approve-false", await makeTempRoot());
+    ctx.config = { ...ctx.config, alwaysApprove: false, disableWebSearch: true };
+    await execute(ctx);
+
+    expect(seenArgs).not.toContain("--always-approve");
+    expect(seenArgs).toContain("--disable-web-search");
+  });
+
   it("passes an explicitly configured permissionMode through to the CLI", async () => {
     let seenArgs: string[] = [];
     runProcessMock.mockImplementation(async (_runId, _target, _command, args) => {

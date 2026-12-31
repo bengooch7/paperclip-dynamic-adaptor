@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { writeFileAtomic } from "./atomic-write.js";
+import { holdExclusiveLock } from "./file-lock.js";
 import { loadPoolUsageConfig, outputPathFor } from "./config.js";
 import { parseXUltraBillingResponse } from "./parse-billing.js";
 import { createXUltraProvider } from "./providers/x-ultra.js";
@@ -136,6 +137,46 @@ describe("x-ultra provider parse and lastGood", () => {
     }
   });
 
+  it("shadow mode skips an expired token without refreshing auth.json", async () => {
+    const dir = scratch();
+    const authPath = path.join(dir, "auth.json");
+    const expired = Buffer.from(JSON.stringify({ exp: 1 })).toString("base64url");
+    const token = `aaa.${expired}.bbb`;
+    fs.writeFileSync(
+      authPath,
+      JSON.stringify({
+        credential_pool: {
+          "xai-oauth": [
+            {
+              id: "fixture-login",
+              label: "bengooch7-grok-oauth",
+              access_token: token,
+              refresh_token: "REDACTED_REFRESH_TOKEN",
+            },
+          ],
+        },
+      }),
+      { mode: 0o600 },
+    );
+    const before = fs.readFileSync(authPath, "utf8");
+    const logs: string[] = [];
+    const provider = createXUltraProvider({
+      authPath,
+      billingUrl: "http://127.0.0.1:9/v1/billing?format=credits",
+      allowTestUrls: true,
+      allowTokenRefresh: false,
+      readLastGood: () => null,
+      now: () => new Date("2026-12-31T12:00:00.000Z"),
+      log: (message) => logs.push(message),
+    });
+    const result = await provider.fetch();
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe("token-expired");
+    expect(fs.readFileSync(authPath, "utf8")).toBe(before);
+    expect(logs.some((line) => line.includes("token expired"))).toBe(true);
+    expect(JSON.stringify(result)).not.toContain(token);
+  });
+
   it("keeps lastGood on failure and backs off", async () => {
     const lastGood = { percent: 20, fetchedAt: "2026-12-31T11:50:00.000Z" };
     const dir = scratch();
@@ -234,6 +275,27 @@ describe("refresh loop, atomic write, and shadow switch", () => {
     expect(started).toBe(1);
   });
 
+  it("a second loop skips while pool-cap-state.lock is held", async () => {
+    const dir = scratch();
+    const statePath = path.join(dir, "pool-cap-state.json");
+    const lockPath = path.join(dir, "pool-cap-state.lock");
+    const release = await holdExclusiveLock(lockPath, 0);
+    expect(release).not.toBeNull();
+    try {
+      const loop = createRefreshLoop({
+        config: loadPoolUsageConfig({}, { shadow: true, statePath, shadowPath: path.join(dir, "pool-cap-state.shadow.json") }),
+        providers: [okProvider(10)],
+        log: () => {},
+      });
+      const result = await loop.tick();
+      expect(result.skipped).toBe(true);
+      expect(result.reason).toBe("lock-held");
+      expect(fs.existsSync(path.join(dir, "pool-cap-state.shadow.json"))).toBe(false);
+    } finally {
+      await release?.();
+    }
+  });
+
   it("atomic write leaves no partial file", () => {
     const dir = scratch();
     const target = path.join(dir, "pool-cap-state.json");
@@ -282,6 +344,7 @@ describe("refresh loop, atomic write, and shadow switch", () => {
     expect(shadow.decisions).toEqual([{ name: "Ada" }]);
     expect(result.diffs.some((diff) => diff.path === "ledgers.x-ultra.billingPercent")).toBe(true);
     expect(result.diffs.some((diff) => diff.path === "ledgers.x-ultra.billingSource")).toBe(true);
+    expect(result.diffs.some((diff) => diff.path === "at" || diff.path.endsWith(".billingFetchedAt"))).toBe(false);
     expect(shadow.ledgers["x-ultra"].billingSource).toBe("live");
     expect(shadow.ledgers["x-ultra"].billingFetchedAt).toBe("2026-12-31T12:00:00.000Z");
     expect(shadow.ledgers["x-ultra"].billingPeriodStart).toBe("2026-12-26T18:00:00.000Z");

@@ -12,6 +12,7 @@ export {
   resolvePoolCapShadowPath,
   resolvePoolCapStatePath,
 } from "./paths.js";
+export { holdExclusiveLock } from "./file-lock.js";
 export { createXUltraProvider, holdAuthLock } from "./providers/x-ultra.js";
 export { createProviders } from "./registry.js";
 export {

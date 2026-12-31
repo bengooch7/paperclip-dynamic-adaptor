@@ -479,8 +479,6 @@ export async function resolveDynamicRoute(input: {
   const stateDir = resolveInferenceStateDir();
   logResolvedSeatStoreOnce(stateDir);
   const seatConfig = readSeatConfig(stateDir);
-  // Seat-drift flag check lives next to the seat-config read. Host probes run
-  // after a lease, with a bounded timeout, and never fail the route.
   const seenFallbacks = new Set<string>();
   const logSeatFallbackOnce = (message: string): void => {
     if (seenFallbacks.has(message)) return;
@@ -802,12 +800,12 @@ export async function resolveDynamicRoute(input: {
       };
       emitSeatLeaseTrace({ ...leaseTrace, action: "acquire", reason: "ranked-ladder" });
       if (target?.endpoint) {
-        await checkSeatDrift({
+        void checkSeatDrift({
           baseUrl: target.endpoint,
           fetchImpl: input.fetchImpl as
             | ((url: string, init?: { headers?: Record<string, string>; signal?: AbortSignal }) => Promise<{ ok: boolean; status: number }>)
             | undefined,
-        });
+        }).catch(() => {});
       }
       const releaseLease = async () => {
         await releaseSeatLease({

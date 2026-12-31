@@ -193,7 +193,7 @@ import {
   releaseHeldSeatLease,
 } from "../router/context-escalation.js";
 import { resolveInferenceStateDir } from "../router/inference-state.js";
-import { checkSeatDrift, startPoolUsageRefresh } from "../pool-usage/index.js";
+import { checkSeatDrift } from "../pool-usage/index.js";
 import type { ProviderEvaluation } from "../router/types.js";
 import { releaseSeatLease, releaseSeatLeaseSync, type SeatLease } from "../router/occupancy.js";
 import { createLeaseSignalGuard } from "./lease-signal.js";
@@ -536,18 +536,14 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
   const permissionMode = asString(config.permissionMode, "").trim();
   let reasoningEffort = asString(config.reasoningEffort, "").trim();
   let maxTurns = asNumber(config.maxTurns, 0);
-  startPoolUsageRefresh();
-  const flagDrift = await checkSeatDrift({
+  await checkSeatDrift({
     config: {
       alwaysApprove: config.alwaysApprove,
       disableWebSearch: config.disableWebSearch,
     },
   });
-  // pool-cap-switch seat-flags-restored: a drifted grok seat is forced back to
-  // alwaysApprove/disableWebSearch true for this run. The stored row is left
-  // alone; pool-cap-switch still owns that rewrite until Card B.
-  const alwaysApprove = flagDrift.flags.drifted ? true : asBoolean(config.alwaysApprove, true);
-  const disableWebSearch = flagDrift.flags.drifted ? true : asBoolean(config.disableWebSearch, true);
+  const alwaysApprove = asBoolean(config.alwaysApprove, true);
+  const disableWebSearch = asBoolean(config.disableWebSearch, true);
   const guardrailsConfig = parseGuardrailsConfig(config.guardrails);
   let dynamicRouteEnvOverrides: Record<string, string> | undefined;
   let dynamicRouteSecretEnvOverrides: Record<string, string> | undefined;

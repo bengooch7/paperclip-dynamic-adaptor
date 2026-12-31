@@ -1,9 +1,12 @@
+import { mkdirSync } from "node:fs";
+import path from "node:path";
 import {
   loadPoolUsageConfig,
   outputPathFor,
   POOL_USAGE_BACKOFF_CAP_MS,
   POOL_USAGE_INTERVAL_MS,
 } from "./config.js";
+import { holdExclusiveLock } from "./file-lock.js";
 import { createProviders } from "./registry.js";
 import {
   billingFieldsFromFetch,
@@ -69,6 +72,7 @@ export function createRefreshLoop(options: RefreshLoopOptions = {}): RefreshLoop
       authPath: config.authPath,
       readLastGood: () => readLastGoodFromState(readStateFile(config.statePath), DEFAULT_BILLING_POOL),
       log,
+      allowTokenRefresh: config.shadow !== true,
     });
 
   async function tick(): Promise<RefreshTickResult> {
@@ -84,11 +88,37 @@ export function createRefreshLoop(options: RefreshLoopOptions = {}): RefreshLoop
     }
     inFlight = true;
     const results: Record<string, PoolUsageFetchResult> = {};
+    mkdirSync(path.dirname(config.statePath), { recursive: true });
+    const lockPath = path.join(path.dirname(config.statePath), "pool-cap-state.lock");
+    const release = await holdExclusiveLock(lockPath, 0);
+    if (!release) {
+      inFlight = false;
+      log(`pool-usage refresh skipped: pool-cap-state.lock held`);
+      return {
+        skipped: true,
+        reason: "lock-held",
+        results: {},
+        wrotePath: null,
+        diffs: [],
+        nextDelayMs: nextBackoffMs(consecutiveFailures, config.intervalMs, config.backoffCapMs),
+      };
+    }
     try {
       for (const provider of providers) {
         results[provider.id] = await provider.fetch();
       }
       const primary = results[DEFAULT_BILLING_POOL] ?? results[providers[0]?.id ?? ""];
+      if (config.shadow && primary?.reason === "token-expired") {
+        log(`pool-usage shadow skip: token expired, tick not written`);
+        return {
+          skipped: true,
+          reason: "token-expired",
+          results,
+          wrotePath: null,
+          diffs: [],
+          nextDelayMs: nextBackoffMs(consecutiveFailures, config.intervalMs, config.backoffCapMs),
+        };
+      }
       if (!primary) {
         consecutiveFailures += 1;
         return {
@@ -142,6 +172,7 @@ export function createRefreshLoop(options: RefreshLoopOptions = {}): RefreshLoop
         nextDelayMs: nextBackoffMs(consecutiveFailures, config.intervalMs, config.backoffCapMs),
       };
     } finally {
+      await release();
       inFlight = false;
     }
   }
@@ -153,6 +184,7 @@ export function createRefreshLoop(options: RefreshLoopOptions = {}): RefreshLoop
         schedule(result.nextDelayMs);
       });
     }, delayMs);
+    timer.unref?.();
   }
 
   return {
