@@ -3216,7 +3216,7 @@ describe("grok_local execute", () => {
       expect(runProcessMock).toHaveBeenCalledTimes(2);
     });
 
-    it("enforces x-ultra fallback reporting (BLOCKED/FAIL only, names model, never counts as approval)", async () => {
+    async function captureXUltraFallbackRun(runId: string) {
       const root = await makeTempRoot();
       const files = await writeEscalationFixtures(root, "smart");
       await fs.writeFile(
@@ -3283,18 +3283,24 @@ describe("grok_local execute", () => {
         };
       });
 
-      const ctx = await makeEscalationCtx("run-xultra-fallback-report", root, files, {
+      const ctx = await makeEscalationCtx(runId, root, files, {
         dynamicRouter: { providerModels: { "x-ultra": "grok-4.5" } },
         context: { previousFailures: 2 },
       });
       const res = await execute(ctx);
+      return { capturedPrompt, capturedEnv, res };
+    }
+
+    it("enforces x-ultra fallback reporting (BLOCKED/FAIL only, names model, never counts as approval)", async () => {
+      const { capturedPrompt, capturedEnv, res } = await captureXUltraFallbackRun("run-xultra-fallback-report");
       expect(res.exitCode).toBe(0);
       expect(capturedEnv?.PAPERCLIP_FALLBACK_PROVIDER).toBe("x-ultra");
       expect(capturedEnv?.PAPERCLIP_FALLBACK_MODEL).toBe("grok-4.5");
       expect(capturedEnv?.PAPERCLIP_FALLBACK_NO_APPROVAL).toBe("1");
       expect(capturedPrompt).toContain("x-ultra");
       expect(capturedPrompt).toContain("grok-4.5");
-      expect(capturedPrompt).toContain("NEVER submit or count this run as an approval decision");
+      expect(capturedPrompt).toContain("Handbook v18 §5 (Fallback runs)");
+      expect(capturedPrompt).toContain("can report only `BLOCKED` or `FAIL`");
       expect(res.summary).toContain("BLOCKED");
       expect(res.summary).toContain("grok-4.5");
       expect(res.summary).not.toMatch(/\b(?:PASS|APPROVE|APPROVED|LGTM)\b/);
@@ -3305,6 +3311,25 @@ describe("grok_local execute", () => {
         approvalProhibited: true,
         fallbackReportVerdict: "BLOCKED",
       });
+    });
+
+    it("tells a builder on fallback to push, open the PR, write the sha-record, post the result, and do the normal handoff without recording a stage decision", async () => {
+      const { capturedPrompt } = await captureXUltraFallbackRun("run-xultra-fallback-builder-handoff");
+      expect(capturedPrompt).toMatch(/pushes its own branch/i);
+      expect(capturedPrompt).toMatch(/opens or updates the PR/i);
+      expect(capturedPrompt).toMatch(/sha-record/i);
+      expect(capturedPrompt).toMatch(/result comment/i);
+      expect(capturedPrompt).toMatch(/normal handoff for its card type/i);
+      expect(capturedPrompt).toMatch(/records no stage decision/i);
+      expect(capturedPrompt).toMatch(/BLOCKED \(fallback: grok-4\.5; needs verification\)/);
+    });
+
+    it("tells a reviewer on fallback it cannot APPROVE, land, or merge, and may file a rework child or report FAIL", async () => {
+      const { capturedPrompt } = await captureXUltraFallbackRun("run-xultra-fallback-reviewer-limits");
+      expect(capturedPrompt).toMatch(/native stage approval/i);
+      expect(capturedPrompt).toMatch(/land or merge/i);
+      expect(capturedPrompt).toMatch(/rework child/i);
+      expect(capturedPrompt).toMatch(/\bFAIL\b/);
     });
   });
 });

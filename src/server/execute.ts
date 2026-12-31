@@ -44,6 +44,15 @@ export const DEFAULT_HIGH_CONTEXT_CLEAR_TOKENS = 48_000;
 const X_ULTRA_PROVIDER_ID = "x-ultra";
 const APPROVAL_WORD_RE = /\b(?:APPROVED?|PASS(?:ED)?|LGTM|SHIP\s+IT)\b/gi;
 
+/** Shared prompt block for x-ultra fallback runs, including compaction escalation. */
+function buildXUltraFallbackNote(model: string): string {
+  return [
+    `[FALLBACK EXECUTION POLICY — x-ultra (${model})]`,
+    `Handbook v18 §5 (Fallback runs)`,
+    `A run that executed on a fallback model, or was truncated, timed out, or hit its turn cap, can report only \`BLOCKED\` or \`FAIL\` and must name the model it ran on. It never yields \`PASS\`, a native stage approval, or a land or merge. The limit governs verdicts, not handoffs: a builder on such a run whose own tests pass still pushes its own branch, opens or updates the PR, writes the sha-record, posts its result comment, and does the normal handoff for its card type, with the verdict \`BLOCKED (fallback: ${model}; needs verification)\`. That handoff records no stage decision; any stage the builder owns stays pending. A builder whose own tests fail reports \`FAIL\` and follows the §7.2 test-fix cycle limit. A reviewer on fallback may still file a rework child, since that is a \`FAIL\`. When the pool gate blocks an agent, the preferred action is to defer the wake, not to run the work on an untested model.`,
+  ].join("\n");
+}
+
 function applyXUltraFallbackReporting(
   result: AdapterExecutionResult,
   resolvedModel: string,
@@ -1272,14 +1281,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         apiAccessNote,
         attemptRenderedPrompt,
       ]);
-      const xUltraFallbackNote = isXUltraFallbackRun
-        ? [
-            `[FALLBACK EXECUTION POLICY — x-ultra (${model})]`,
-            `This run is executing on fallback provider "${X_ULTRA_PROVIDER_ID}" with model "${model}".`,
-            `- Report ONLY "BLOCKED" or "FAIL" with explicit findings and explicitly name model "${model}".`,
-            `- Do NOT output PASS, APPROVE, APPROVED, or LGTM, and NEVER submit or count this run as an approval decision.`,
-          ].join("\n")
-        : "";
+      const xUltraFallbackNote = isXUltraFallbackRun ? buildXUltraFallbackNote(model) : "";
       const prompt = joinPromptSections([
         xUltraFallbackNote,
         handoffSummary ?? "",
