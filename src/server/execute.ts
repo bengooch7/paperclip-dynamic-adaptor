@@ -128,7 +128,6 @@ import {
   readPaperclipRuntimeSkillEntries,
   renderTemplate,
   hydrateFreshSessionHandoff,
-  selectPaperclipPromptSections,
   selectInitialCommunicationGuidance,
   isPaperclipRecoveryWakePayload,
   resolveLegacyPaperclipDesiredSkillNames,
@@ -136,6 +135,7 @@ import {
   DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE,
   DEFAULT_PAPERCLIP_CONVERSATION_PROMPT_TEMPLATE,
 } from "@paperclipai/adapter-utils/server-utils";
+import { selectPaperclipPromptSections } from "./interaction-wake.js";
 import { DEFAULT_GROK_LOCAL_MODEL } from "../index.js";
 import {
   BLOCKED_NOOP_STOP_REASON,
@@ -1269,7 +1269,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         includeCommunicationGuidance: false,
       });
       const attemptWakePrompt = attemptSections.wakePrompt;
-      const attemptRenderedPrompt = Boolean(resumeSessionId) && attemptWakePrompt.length > 0
+      const attemptRenderedPrompt = Boolean(resumeSessionId) && attemptWakePrompt.length > 0 && !attemptSections.preserveTemplatePrompt
         || isPaperclipRecoveryWakePayload(context.paperclipWake)
         ? ""
         : renderTemplate(promptTemplate, templateData);
