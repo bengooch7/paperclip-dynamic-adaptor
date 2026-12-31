@@ -15,8 +15,16 @@ import {
   STATE_FILE_MODE,
   decisionLogPath,
   resolveInferenceStateDir,
+  seatConfigPath,
   tryChmod,
 } from "./inference-state.js";
+import {
+  FALLBACK_SEATS,
+  readSeatConfig,
+  seatCountFor,
+  type SeatConfig,
+  type SeatConfigReadResult,
+} from "./seat-config.js";
 import {
   applyIssueMetadataToLease,
   resolveSeatLeaseIssueMetadata,
@@ -54,14 +62,29 @@ export const DEFAULT_SEAT_LADDER: readonly SeatSlot[] = [
   { host: "black-mesa", seat: 1 },
 ];
 
-export const DEFAULT_HOST_SEAT_COUNTS: Readonly<Record<string, number>> = {
-  forge: 3,
-  bluepill: 1,
-  caroline: 4,
-  pbody: 2,
-  atlas: 2,
-  "black-mesa": 1,
-};
+const DEFAULT_LADDER_HOSTS: readonly string[] = Array.from(
+  new Set(DEFAULT_SEAT_LADDER.map((slot) => slot.host)),
+);
+
+let loggedSeatStoreStartup = false;
+
+/** Log the resolved absolute seat-config.json store path once per process. */
+export function logResolvedSeatStoreOnce(
+  stateDir = resolveInferenceStateDir(),
+  log: (message: string) => void = (msg) => console.error(msg),
+): string {
+  const resolvedPath = path.resolve(seatConfigPath(stateDir));
+  if (!loggedSeatStoreStartup) {
+    loggedSeatStoreStartup = true;
+    log(`seat-config-store path=${resolvedPath}`);
+  }
+  return resolvedPath;
+}
+
+/** Test-only helper to reset the one-time startup store-path log flag. */
+export function resetSeatStoreStartupLogForTests(): void {
+  loggedSeatStoreStartup = false;
+}
 
 export interface SeatSkipSummary {
   unhealthy: string[];
@@ -150,10 +173,7 @@ export function formatSeatSlot(slot: SeatSlot): string {
 
 function hostSeatCount(host: LocalSeatHostConfig): number {
   if (Number.isInteger(host.seats) && Number(host.seats) > 0) return Number(host.seats);
-  if (Number.isInteger(host.totalSeats) && Number(host.totalSeats) > 0) return Number(host.totalSeats);
-  const fallback = DEFAULT_HOST_SEAT_COUNTS[host.id];
-  if (Number.isInteger(fallback) && fallback > 0) return fallback;
-  return 1;
+  return FALLBACK_SEATS;
 }
 
 function defaultLadderForHosts(hosts: LocalSeatHostConfig[]): SeatSlot[] {
@@ -198,10 +218,14 @@ export function resolveSeatLadder(
 
 export const BLACK_MESA_CONTEXT_CAP = 32768;
 
-export function defaultHostsFromLadder(): LocalSeatHostConfig[] {
-  return Object.entries(DEFAULT_HOST_SEAT_COUNTS).map(([id, seats]) => ({
+export function defaultHostsFromLadder(
+  stateDir = resolveInferenceStateDir(),
+  options: { seatConfig?: SeatConfig | SeatConfigReadResult | null; log?: (message: string) => void } = {},
+): LocalSeatHostConfig[] {
+  const seatConfig = options.seatConfig ?? readSeatConfig(stateDir);
+  return DEFAULT_LADDER_HOSTS.map((id) => ({
     id,
-    seats,
+    seats: seatCountFor(seatConfig, id, { log: options.log }),
     healthy: true,
     ...(id === "black-mesa" ? { contextCap: BLACK_MESA_CONTEXT_CAP } : {}),
   }));
@@ -341,8 +365,17 @@ function pickSeat(input: {
 
 export async function selectLocalSeat(input: SelectLocalSeatInput = {}): Promise<LocalSeatDecision> {
   const stateDir = input.stateDir ?? resolveInferenceStateDir();
+  logResolvedSeatStoreOnce(stateDir);
   const now = input.now instanceof Date ? input.now : new Date();
-  const hosts = Array.isArray(input.hosts) && input.hosts.length > 0 ? input.hosts : defaultHostsFromLadder();
+  const seatConfig = readSeatConfig(stateDir);
+  const logFallback = input.warn ?? ((msg: string) => console.warn(msg));
+  const hosts: LocalSeatHostConfig[] =
+    Array.isArray(input.hosts) && input.hosts.length > 0
+      ? input.hosts.map((host) => ({
+          ...host,
+          seats: seatCountFor(seatConfig, host.id, { log: logFallback }),
+        }))
+      : defaultHostsFromLadder(stateDir, { seatConfig, log: logFallback });
   const ladder = resolveSeatLadder(hosts, input.ladder);
   const drain = readDrainState({ stateDir, now, warn: input.warn });
   const acquire = input.acquire === true;
@@ -488,18 +521,25 @@ export function applySeatAvailabilityToHosts<T extends { id: string; healthy: bo
   drain: DrainReadResult,
   now: Date,
   requiredTokens?: number,
+  seatStore: {
+    stateDir?: string;
+    seatConfig?: SeatConfig | SeatConfigReadResult | null;
+    log?: (message: string) => void;
+  } = {},
 ): T[] {
   const leased = leasedSeatKeys(leases);
   const configById = new Map(hostConfigs.map((host) => [host.id, host]));
+  const seatConfig = seatStore.seatConfig ?? readSeatConfig(seatStore.stateDir ?? resolveInferenceStateDir());
   return readings.map((reading) => {
-    const config = configById.get(reading.id) ?? { id: reading.id, seats: reading.totalSeats, contextCap: reading.contextCap };
+    const config = configById.get(reading.id) ?? { id: reading.id, contextCap: reading.contextCap };
+    const storedSeats = seatCountFor(seatConfig, reading.id, { log: seatStore.log });
     const merged: LocalSeatHostConfig = {
       ...config,
       id: reading.id,
       healthy: reading.healthy && config.healthy !== false,
       contextCap: config.contextCap ?? reading.contextCap,
       totalSeats: reading.totalSeats || config.totalSeats,
-      seats: config.seats ?? reading.totalSeats,
+      seats: storedSeats,
     };
     const ladder = resolveSeatLadder([merged]);
     let free = 0;
@@ -507,6 +547,9 @@ export function applySeatAvailabilityToHosts<T extends { id: string; healthy: bo
       if (!merged.healthy) break;
       if (isHostDrained(merged.id, drain, now)) break;
       if (!hostFitsContext(merged, requiredTokens)) break;
+      if (Number.isInteger(merged.totalSeats) && Number(merged.totalSeats) > 0 && slot.seat > Number(merged.totalSeats)) {
+        continue;
+      }
       if (leased.has(seatKey(slot.host, slot.seat))) continue;
       free += 1;
     }

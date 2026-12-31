@@ -119,5 +119,6 @@ This package exports `createServerAdapter()` from its Node root entry (`./dist/s
 ## Seat Count Settings Plugin (`plugin/` / `goochmakes.seat-ladder`)
 
 - Shared store helpers in `src/router/seat-config.ts` and `src/router/inference-state.ts` manage `seat-config.json` (`version: 1`, `revision`, `updatedAt`, `updatedBy`, `hosts: { "<hostId>": { "seats": 1..16 } }`) with `O_EXCL` locking, `O_NOFOLLOW` symlink checks, atomic temp-file + rename writes (mode `0640`), and `FALLBACK_SEATS = 1` (`seat-config-fallback`).
+- All runtime routing, 128k escalation, and `select-local-seat` decisions read host seat counts directly from `seat-config.json` (ignoring legacy per-agent `localHosts[].seats` and CLI `--hosts` `seats` with a one-time warning) and log the resolved store path at startup (`seat-config-store path=...`).
 - Build the Paperclip UI/worker plugin bundle with `npm run build:plugin`, emitting `plugin/dist/{manifest.js,worker.js,ui/index.js}`.
 - `e2e/throwaway-paperclip.mjs` and `e2e/plugin-smoke.mjs` verify plugin installation, editor allowlist authorization (`editorUserIds`), optimistic concurrency (`409`), query/body `DELETE`, Playwright viewport/tap-target checks, and UI CRUD on an isolated throwaway Paperclip instance (`PAPERCLIP_DEPLOYMENT_MODE=authenticated`).

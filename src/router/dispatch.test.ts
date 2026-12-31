@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveDynamicRoute } from "./dispatch.js";
 import { resetGrokPaceExportState } from "./pace.js";
 
@@ -1402,6 +1402,136 @@ describe("resolveDynamicRoute", () => {
       expect(lines[1]?.turnBudgetOverride).toBeUndefined();
       expect(lines[2]?.turnBudgetOverride).toEqual({ maxTurnBudget: 120, before: 60, after: 90 });
     } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("ignores per-agent localHosts[].seats and logs once while enforcing seat-config.json", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dispatch-s3-store-"));
+    const prevState = process.env.PAPERCLIP_INFERENCE_STATE_DIR;
+    const stateDir = path.join(dir, "state");
+    fs.mkdirSync(stateDir, { recursive: true });
+    process.env.PAPERCLIP_INFERENCE_STATE_DIR = stateDir;
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    try {
+      const { resetIgnoredConfigSeatsLogForTests } = await import("./dispatch.js");
+      resetIgnoredConfigSeatsLogForTests();
+      const { policyPath, classificationsPath } = writeFixtureFiles(dir);
+      fs.writeFileSync(
+        path.join(stateDir, "seat-config.json"),
+        JSON.stringify({ version: 1, revision: 1, updatedAt: "2026-12-29T00:00:00.000Z", updatedBy: "test", hosts: { forge: { seats: 2 } } }),
+      );
+
+      const { parseDynamicRouterConfig } = await import("./dispatch.js");
+      const parsed = parseDynamicRouterConfig({
+        enabled: true,
+        policyPath,
+        localHosts: [{ id: "forge", endpoint: "http://127.0.0.1:8095/v1", model: "forge-m", seats: 5 }],
+      });
+      parseDynamicRouterConfig({
+        enabled: true,
+        policyPath,
+        localHosts: [{ id: "forge", endpoint: "http://127.0.0.1:8095/v1", model: "forge-m", seats: 5 }],
+      });
+      expect(parsed?.localHosts?.[0]?.seats).toBeUndefined();
+      expect(warnSpy.mock.calls.filter((c: unknown[]) => String(c[0]).includes("dynamicRouter.localHosts[].seats is ignored"))).toHaveLength(1);
+
+      const healthy3 = async (url: string) => {
+        if (url.endsWith("/v1/models")) {
+          return { ok: true, status: 200, json: async () => ({ data: [] }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            { id: 0, n_ctx: 131072, is_processing: false, predicted_per_second: 80 },
+            { id: 1, n_ctx: 131072, is_processing: false, predicted_per_second: 80 },
+            { id: 2, n_ctx: 131072, is_processing: false, predicted_per_second: 80 },
+          ],
+        };
+      };
+      const r1 = await resolveDynamicRoute({
+        config: {
+          dynamicRouter: {
+            enabled: true,
+            enforce: true,
+            mode: "smart",
+            policyPath,
+            classificationsPath,
+            localHosts: [{ id: "forge", endpoint: "http://127.0.0.1:8095/v1", model: "forge-m", seats: 3, useConfiguredProfile: true }],
+          },
+        },
+        context: { issueId: "issue-1" },
+        agentId: "a1",
+        now: NOW,
+        fetchImpl: healthy3,
+      });
+      expect(
+        r1.active && r1.enforce && !r1.blocked && r1.decision.kind === "run"
+          ? r1.decision.selectedHost?.openSeats
+          : -1,
+      ).toBe(2);
+    } finally {
+      warnSpy.mockRestore();
+      if (prevState === undefined) delete process.env.PAPERCLIP_INFERENCE_STATE_DIR;
+      else process.env.PAPERCLIP_INFERENCE_STATE_DIR = prevState;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("logs seat-config-fallback exactly once per missing host during a resolveDynamicRoute call", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dispatch-s3-fallback-once-"));
+    const prevState = process.env.PAPERCLIP_INFERENCE_STATE_DIR;
+    const stateDir = path.join(dir, "state");
+    fs.mkdirSync(stateDir, { recursive: true });
+    process.env.PAPERCLIP_INFERENCE_STATE_DIR = stateDir;
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    try {
+      const { policyPath, classificationsPath } = writeFixtureFiles(dir);
+      fs.writeFileSync(
+        path.join(stateDir, "seat-config.json"),
+        JSON.stringify({ version: 1, revision: 1, updatedAt: "2026-12-29T00:00:00.000Z", updatedBy: "test", hosts: { forge: { seats: 2 } } }),
+      );
+      const healthy2 = async (url: string) => {
+        if (url.endsWith("/v1/models")) return { ok: true, status: 200, json: async () => ({ data: [] }) };
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            { id: 0, n_ctx: 131072, is_processing: false, predicted_per_second: 80 },
+            { id: 1, n_ctx: 131072, is_processing: false, predicted_per_second: 80 },
+          ],
+        };
+      };
+      await resolveDynamicRoute({
+        config: {
+          dynamicRouter: {
+            enabled: true,
+            enforce: true,
+            mode: "smart",
+            policyPath,
+            classificationsPath,
+            localHosts: [
+              { id: "forge", endpoint: "http://127.0.0.1:8095/v1", model: "forge-m" },
+              { id: "caroline", endpoint: "http://127.0.0.1:8096/v1", model: "caroline-m" },
+            ],
+          },
+        },
+        context: { issueId: "issue-1" },
+        agentId: "a1",
+        now: NOW,
+        fetchImpl: healthy2,
+      });
+      const carolineWarns = warnSpy.mock.calls.filter((c: unknown[]) =>
+        String(c[0]).includes("seat-config-fallback host=caroline"),
+      );
+      expect(carolineWarns).toHaveLength(1);
+    } finally {
+      warnSpy.mockRestore();
+      if (prevState === undefined) delete process.env.PAPERCLIP_INFERENCE_STATE_DIR;
+      else process.env.PAPERCLIP_INFERENCE_STATE_DIR = prevState;
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });

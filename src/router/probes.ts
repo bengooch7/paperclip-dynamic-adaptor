@@ -21,7 +21,7 @@ export interface LocalHostTarget {
   contextCap?: number;
   tokPerSec?: number | null;
   tokPerSecReadAt?: string | null;
-  /** Concurrent local inference seats on this host. Defaults from the ranked ladder. */
+  /** Deprecated/ignored in routing: seat counts now come exclusively from seat-config.json. */
   seats?: number;
   /** When false, the ranked seat router skips every seat on this host. */
   healthy?: boolean;
