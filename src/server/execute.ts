@@ -48,10 +48,8 @@ const APPROVAL_WORD_RE = /\b(?:APPROVED?|PASS(?:ED)?|LGTM|SHIP\s+IT)\b/gi;
 function buildXUltraFallbackNote(model: string): string {
   return [
     `[FALLBACK EXECUTION POLICY — x-ultra (${model})]`,
-    `This run is on fallback model "${model}" (or was truncated, timed out, or hit its turn cap). Report only BLOCKED or FAIL and name that model. Never yield PASS, a native stage approval (GitHub APPROVE or Paperclip stage approve), or a land or merge (including Ron's land path). The limit governs verdicts, not handoffs.`,
-    `- Builder, own tests pass: push your branch, open or update the PR, write the sha-record, post your result comment, and do the normal handoff for this card type, with verdict BLOCKED (fallback: ${model}; needs verification). That handoff records no stage decision; any stage you own stays pending.`,
-    `- Builder, own tests fail: report FAIL and follow the §7.2 test-fix cycle limit.`,
-    `- Reviewer: you may file a rework child (that is a FAIL).`,
+    `Handbook v18 §5 (Fallback runs)`,
+    `A run that executed on a fallback model, or was truncated, timed out, or hit its turn cap, can report only \`BLOCKED\` or \`FAIL\` and must name the model it ran on. It never yields \`PASS\`, a native stage approval, or a land or merge. The limit governs verdicts, not handoffs: a builder on such a run whose own tests pass still pushes its own branch, opens or updates the PR, writes the sha-record, posts its result comment, and does the normal handoff for its card type, with the verdict \`BLOCKED (fallback: ${model}; needs verification)\`. That handoff records no stage decision; any stage the builder owns stays pending. A builder whose own tests fail reports \`FAIL\` and follows the §7.2 test-fix cycle limit. A reviewer on fallback may still file a rework child, since that is a \`FAIL\`. When the pool gate blocks an agent, the preferred action is to defer the wake, not to run the work on an untested model.`,
   ].join("\n");
 }
 

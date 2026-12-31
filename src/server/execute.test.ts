@@ -3299,7 +3299,8 @@ describe("grok_local execute", () => {
       expect(capturedEnv?.PAPERCLIP_FALLBACK_NO_APPROVAL).toBe("1");
       expect(capturedPrompt).toContain("x-ultra");
       expect(capturedPrompt).toContain("grok-4.5");
-      expect(capturedPrompt).toContain("Report only BLOCKED or FAIL");
+      expect(capturedPrompt).toContain("Handbook v18 §5 (Fallback runs)");
+      expect(capturedPrompt).toContain("can report only `BLOCKED` or `FAIL`");
       expect(res.summary).toContain("BLOCKED");
       expect(res.summary).toContain("grok-4.5");
       expect(res.summary).not.toMatch(/\b(?:PASS|APPROVE|APPROVED|LGTM)\b/);
@@ -3314,19 +3315,18 @@ describe("grok_local execute", () => {
 
     it("tells a builder on fallback to push, open the PR, write the sha-record, post the result, and do the normal handoff without recording a stage decision", async () => {
       const { capturedPrompt } = await captureXUltraFallbackRun("run-xultra-fallback-builder-handoff");
-      expect(capturedPrompt).toMatch(/push your branch/i);
-      expect(capturedPrompt).toMatch(/open or update the PR/i);
+      expect(capturedPrompt).toMatch(/pushes its own branch/i);
+      expect(capturedPrompt).toMatch(/opens or updates the PR/i);
       expect(capturedPrompt).toMatch(/sha-record/i);
       expect(capturedPrompt).toMatch(/result comment/i);
-      expect(capturedPrompt).toMatch(/normal handoff for this card type/i);
+      expect(capturedPrompt).toMatch(/normal handoff for its card type/i);
       expect(capturedPrompt).toMatch(/records no stage decision/i);
       expect(capturedPrompt).toMatch(/BLOCKED \(fallback: grok-4\.5; needs verification\)/);
     });
 
     it("tells a reviewer on fallback it cannot APPROVE, land, or merge, and may file a rework child or report FAIL", async () => {
       const { capturedPrompt } = await captureXUltraFallbackRun("run-xultra-fallback-reviewer-limits");
-      expect(capturedPrompt).toMatch(/GitHub APPROVE/i);
-      expect(capturedPrompt).toMatch(/Paperclip stage approve/i);
+      expect(capturedPrompt).toMatch(/native stage approval/i);
       expect(capturedPrompt).toMatch(/land or merge/i);
       expect(capturedPrompt).toMatch(/rework child/i);
       expect(capturedPrompt).toMatch(/\bFAIL\b/);
