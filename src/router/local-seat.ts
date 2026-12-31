@@ -176,6 +176,19 @@ function hostSeatCount(host: LocalSeatHostConfig): number {
   return FALLBACK_SEATS;
 }
 
+/** Count live leases per host. Out-of-range seats still occupy capacity after a count drop. */
+function liveLeaseCountsByHost(leases: SeatLease[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const lease of leases) {
+    counts.set(lease.host, (counts.get(lease.host) ?? 0) + 1);
+  }
+  return counts;
+}
+
+function hostIsAtSeatCapacity(host: LocalSeatHostConfig, liveLeaseCounts: Map<string, number>): boolean {
+  return (liveLeaseCounts.get(host.id) ?? 0) >= hostSeatCount(host);
+}
+
 function defaultLadderForHosts(hosts: LocalSeatHostConfig[]): SeatSlot[] {
   const byId = new Map(hosts.map((host) => [host.id, host]));
   const used = new Set<string>();
@@ -286,6 +299,7 @@ function pickSeat(input: {
   hosts: LocalSeatHostConfig[];
   ladder: SeatSlot[];
   leased: Set<string>;
+  liveLeaseCounts: Map<string, number>;
   drain: DrainReadResult;
   now: Date;
   requiredTokens?: number;
@@ -342,6 +356,11 @@ function pickSeat(input: {
       continue;
     }
     if (input.leased.has(seatKey(slot.host, slot.seat))) {
+      pushUnique(skipped.occupied, formatSeatSlot(slot));
+      record(slot, "skip", "occupied", host);
+      continue;
+    }
+    if (hostIsAtSeatCapacity(host, input.liveLeaseCounts)) {
       pushUnique(skipped.occupied, formatSeatSlot(slot));
       record(slot, "skip", "occupied", host);
       continue;
@@ -433,10 +452,11 @@ export async function selectLocalSeat(input: SelectLocalSeatInput = {}): Promise
         hosts,
         ladder,
         leased: leasedSeatKeys(kept),
+        liveLeaseCounts: liveLeaseCountsByHost(kept),
         drain,
         now,
-      requiredTokens: input.requiredTokens,
-    });
+        requiredTokens: input.requiredTokens,
+      });
 
       let lease: SeatLease | null = null;
       if (picked.slot && acquire) {
@@ -528,6 +548,7 @@ export function applySeatAvailabilityToHosts<T extends { id: string; healthy: bo
   } = {},
 ): T[] {
   const leased = leasedSeatKeys(leases);
+  const liveLeaseCounts = liveLeaseCountsByHost(leases);
   const configById = new Map(hostConfigs.map((host) => [host.id, host]));
   const seatConfig = seatStore.seatConfig ?? readSeatConfig(seatStore.stateDir ?? resolveInferenceStateDir());
   return readings.map((reading) => {
@@ -553,6 +574,8 @@ export function applySeatAvailabilityToHosts<T extends { id: string; healthy: bo
       if (leased.has(seatKey(slot.host, slot.seat))) continue;
       free += 1;
     }
+    const remainingByCount = Math.max(0, hostSeatCount(merged) - (liveLeaseCounts.get(merged.id) ?? 0));
+    free = Math.min(free, remainingByCount);
     const probeOpen = Number.isFinite(reading.openSeats) ? Math.max(0, reading.openSeats) : 0;
     return {
       ...reading,
