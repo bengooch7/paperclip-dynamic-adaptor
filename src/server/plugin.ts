@@ -1,4 +1,5 @@
 import { agentConfigurationDoc, models } from "../index.js";
+import { startPoolUsageRefresh } from "../pool-usage/index.js";
 import { GROK_DEVICE_LOGIN_COMMAND, parseGrokDeviceLoginPrompt } from "./device-login-parse.js";
 import { execute } from "./execute.js";
 import { sessionCodec } from "./index.js";
@@ -37,6 +38,7 @@ function readConfiguredCommand(adapterConfig?: Record<string, unknown>, fallback
  * `PAPERCLIP_DYNAMIC_ADAPTER_TYPE` to override.
  */
 export function createServerAdapter(options?: CreateServerAdapterOptions) {
+  startPoolUsageRefresh();
   const adapterType = resolveAdapterType(options);
   const loginCapability = {
     panelMode: "displayed_code" as const,

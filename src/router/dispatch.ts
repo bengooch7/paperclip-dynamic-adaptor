@@ -18,6 +18,7 @@ import {
 } from "./flow-trace.js";
 import { resolveInferenceStateDir } from "./inference-state.js";
 import { readSeatConfig, seatCountFor } from "./seat-config.js";
+import { checkSeatDrift } from "../pool-usage/seat-drift.js";
 import {
   applySeatAvailabilityToHosts,
   logResolvedSeatStoreOnce,
@@ -478,6 +479,8 @@ export async function resolveDynamicRoute(input: {
   const stateDir = resolveInferenceStateDir();
   logResolvedSeatStoreOnce(stateDir);
   const seatConfig = readSeatConfig(stateDir);
+  // Seat-drift flag check lives next to the seat-config read. Host probes run
+  // after a lease, with a bounded timeout, and never fail the route.
   const seenFallbacks = new Set<string>();
   const logSeatFallbackOnce = (message: string): void => {
     if (seenFallbacks.has(message)) return;
@@ -798,6 +801,14 @@ export async function resolveDynamicRoute(input: {
         tier: resolveHostTier(lease.host, rankedHost?.contextCap ?? target?.contextCap),
       };
       emitSeatLeaseTrace({ ...leaseTrace, action: "acquire", reason: "ranked-ladder" });
+      if (target?.endpoint) {
+        await checkSeatDrift({
+          baseUrl: target.endpoint,
+          fetchImpl: input.fetchImpl as
+            | ((url: string, init?: { headers?: Record<string, string>; signal?: AbortSignal }) => Promise<{ ok: boolean; status: number }>)
+            | undefined,
+        });
+      }
       const releaseLease = async () => {
         await releaseSeatLease({
           host: lease.host,

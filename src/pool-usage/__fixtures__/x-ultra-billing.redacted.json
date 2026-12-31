@@ -1,0 +1,14 @@
+{
+  "config": {
+    "creditUsagePercent": 42.5,
+    "currentPeriod": {
+      "start": "2026-12-26T18:00:00.000Z",
+      "end": "2027-01-02T18:00:00.000Z"
+    },
+    "productUsage": [
+      { "product": "GrokBuild", "usagePercent": 30 },
+      { "product": "GrokBot", "usagePercent": 12.5 }
+    ],
+    "prepaidBalance": { "val": 0 }
+  }
+}

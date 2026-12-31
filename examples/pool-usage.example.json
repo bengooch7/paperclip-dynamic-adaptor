@@ -1,0 +1,6 @@
+{
+  "shadow": true,
+  "providers": [{ "id": "x-ultra" }],
+  "intervalMs": 300000,
+  "backoffCapMs": 1800000
+}
