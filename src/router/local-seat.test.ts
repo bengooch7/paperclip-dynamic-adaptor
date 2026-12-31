@@ -633,7 +633,19 @@ describe("ranked local seat router", () => {
     writeSeatStore(stateDir, { forge: { seats: 2 } });
     expect((await readOccupancy({ stateDir })).leases).toHaveLength(3);
 
-    // Releasing forge/2 allows re-acquiring seat 2, while explicit ladder forge/3 is still refused above lowered count.
+    // Live leases still number 3, so the host is full even though seats 1-3 remain leased.
+    const overCapacity = await selectLocalSeat({
+      hosts: [{ id: "forge", healthy: true }],
+      acquire: true,
+      pid: process.pid,
+      jobId: "f-over",
+      stateDir,
+    });
+    expect(overCapacity.ok).toBe(false);
+    expect(overCapacity.reason).toBe("no-seat");
+    expect((await readOccupancy({ stateDir })).leases).toHaveLength(3);
+
+    // Releasing forge/2 leaves leases on 1 and 3: still at the lowered count of 2.
     await releaseSeatLease({ host: "forge", seat: 2, pid: process.pid, jobId: "f2", stateDir });
     const onlySeat3 = await selectLocalSeat({
       hosts: [{ id: "forge", healthy: true }],
@@ -643,13 +655,167 @@ describe("ranked local seat router", () => {
     });
     expect(onlySeat3.ok).toBe(false);
 
+    const stillFull = await selectLocalSeat({ hosts: [{ id: "forge", healthy: true }], acquire: true, pid: process.pid, jobId: "f2b", stateDir });
+    expect(stillFull.ok).toBe(false);
+    expect((await readOccupancy({ stateDir })).leases.map((lease) => lease.seat).sort()).toEqual([1, 3]);
+
+    // After the out-of-range lease drains, one live lease remains and seat 2 is leasable.
+    await releaseSeatLease({ host: "forge", seat: 3, pid: process.pid, jobId: "f3", stateDir });
     const reacquired = await selectLocalSeat({ hosts: [{ id: "forge", healthy: true }], acquire: true, pid: process.pid, jobId: "f2b", stateDir });
     expect(reacquired.selectedSeat).toBe(2);
 
-    // Raise without restart -> seat 4 becomes available immediately.
+    // Raise without restart -> seat 3 becomes available immediately.
     writeSeatStore(stateDir, { forge: { seats: 4 } });
     const raised = await selectLocalSeat({ hosts: [{ id: "forge", healthy: true }], acquire: false, stateDir });
-    expect(raised.selectedSeat).toBe(4);
+    expect(raised.selectedSeat).toBe(3);
+  });
+
+  it("does not lease a 2-seat host that already holds live leases on seats 2 and 3", async () => {
+    writeSeatStore(stateDir, { forge: { seats: 2 }, bluepill: { seats: 1 } });
+    fs.writeFileSync(
+      path.join(stateDir, "occupancy.json"),
+      JSON.stringify({
+        leases: [
+          {
+            host: "forge",
+            seat: 2,
+            pid: process.pid,
+            agentId: "a",
+            agentName: "held-2",
+            jobId: "held-2",
+            model: "m",
+            startedAt: new Date().toISOString(),
+            ttlSeconds: 1800,
+          },
+          {
+            host: "forge",
+            seat: 3,
+            pid: process.pid,
+            agentId: "a",
+            agentName: "held-3",
+            jobId: "held-3",
+            model: "m",
+            startedAt: new Date().toISOString(),
+            ttlSeconds: 1800,
+          },
+        ],
+      }),
+    );
+
+    const blocked = await selectLocalSeat({
+      hosts: [
+        { id: "forge", healthy: true },
+        { id: "bluepill", healthy: true },
+      ],
+      acquire: true,
+      pid: process.pid,
+      jobId: "after-reduce",
+      stateDir,
+    });
+    expect(`${blocked.selectedHost}/${blocked.selectedSeat}`).toBe("bluepill/1");
+    expect(blocked.skipped.occupied).toContain("forge/1");
+    expect(blocked.steps.some((step) => step.target === "forge/1" && step.result === "skip" && step.reason === "occupied")).toBe(true);
+
+    const occupancy = await readOccupancy({ stateDir });
+    expect(occupancy.leases.filter((lease) => lease.host === "forge")).toHaveLength(2);
+    expect(occupancy.leases.some((lease) => lease.host === "forge" && lease.seat === 1)).toBe(false);
+
+    const logPath = path.join(stateDir, "local-seat-decisions.jsonl");
+    const lastLog = JSON.parse(fs.readFileSync(logPath, "utf8").trim().split("\n").at(-1)!) as {
+      skipped: { occupied: string[] };
+      selectedHost: string;
+    };
+    expect(lastLog.selectedHost).toBe("bluepill");
+    expect(lastLog.skipped.occupied).toContain("forge/1");
+
+    const now = new Date();
+    const drain = readDrainState({ stateDir, now });
+    const probed = [
+      { id: "forge", healthy: true, openSeats: 1, totalSeats: 3, contextCap: 131072 },
+      { id: "bluepill", healthy: true, openSeats: 1, totalSeats: 1, contextCap: 32768 },
+    ];
+    const availability = applySeatAvailabilityToHosts(probed, probed, occupancy.leases, drain, now, undefined, { stateDir });
+    expect(availability.find((host) => host.id === "forge")?.openSeats).toBe(0);
+  });
+
+  it("leases seat 1 on a 2-seat host after one of the seats 2 and 3 leases drains", async () => {
+    writeSeatStore(stateDir, { forge: { seats: 2 } });
+    fs.writeFileSync(
+      path.join(stateDir, "occupancy.json"),
+      JSON.stringify({
+        leases: [
+          {
+            host: "forge",
+            seat: 2,
+            pid: process.pid,
+            agentId: "a",
+            agentName: "held-2",
+            jobId: "held-2",
+            model: "m",
+            startedAt: new Date().toISOString(),
+            ttlSeconds: 1800,
+          },
+          {
+            host: "forge",
+            seat: 3,
+            pid: process.pid,
+            agentId: "a",
+            agentName: "held-3",
+            jobId: "held-3",
+            model: "m",
+            startedAt: new Date().toISOString(),
+            ttlSeconds: 1800,
+          },
+        ],
+      }),
+    );
+
+    await releaseSeatLease({ host: "forge", seat: 3, pid: process.pid, jobId: "held-3", stateDir });
+    const leased = await selectLocalSeat({
+      hosts: [{ id: "forge", healthy: true }],
+      acquire: true,
+      pid: process.pid,
+      jobId: "after-drain",
+      stateDir,
+    });
+    expect(leased.ok).toBe(true);
+    expect(leased.selectedHost).toBe("forge");
+    expect(leased.selectedSeat).toBe(1);
+
+    const occupancy = await readOccupancy({ stateDir });
+    expect(occupancy.leases.map((lease) => lease.seat).sort()).toEqual([1, 2]);
+  });
+
+  it("still hands out the remaining seat on a normal 2-seat host with one lease", async () => {
+    writeSeatStore(stateDir, { forge: { seats: 2 } });
+    const first = await selectLocalSeat({
+      hosts: [{ id: "forge", healthy: true }],
+      acquire: true,
+      pid: process.pid,
+      jobId: "normal-1",
+      stateDir,
+    });
+    expect(first.selectedSeat).toBe(1);
+
+    const second = await selectLocalSeat({
+      hosts: [{ id: "forge", healthy: true }],
+      acquire: true,
+      pid: process.pid,
+      jobId: "normal-2",
+      stateDir,
+    });
+    expect(second.ok).toBe(true);
+    expect(second.selectedHost).toBe("forge");
+    expect(second.selectedSeat).toBe(2);
+
+    const third = await selectLocalSeat({
+      hosts: [{ id: "forge", healthy: true }],
+      acquire: true,
+      pid: process.pid,
+      jobId: "normal-3",
+      stateDir,
+    });
+    expect(third.ok).toBe(false);
   });
 
   it("handles missing/invalid store and missing ladder hosts with FALLBACK_SEATS=1 and seat-config-fallback logging", async () => {
