@@ -44,6 +44,17 @@ export const DEFAULT_HIGH_CONTEXT_CLEAR_TOKENS = 48_000;
 const X_ULTRA_PROVIDER_ID = "x-ultra";
 const APPROVAL_WORD_RE = /\b(?:APPROVED?|PASS(?:ED)?|LGTM|SHIP\s+IT)\b/gi;
 
+/** Shared prompt block for x-ultra fallback runs, including compaction escalation. */
+function buildXUltraFallbackNote(model: string): string {
+  return [
+    `[FALLBACK EXECUTION POLICY — x-ultra (${model})]`,
+    `This run is on fallback model "${model}" (or was truncated, timed out, or hit its turn cap). Report only BLOCKED or FAIL and name that model. Never yield PASS, a native stage approval (GitHub APPROVE or Paperclip stage approve), or a land or merge (including Ron's land path). The limit governs verdicts, not handoffs.`,
+    `- Builder, own tests pass: push your branch, open or update the PR, write the sha-record, post your result comment, and do the normal handoff for this card type, with verdict BLOCKED (fallback: ${model}; needs verification). That handoff records no stage decision; any stage you own stays pending.`,
+    `- Builder, own tests fail: report FAIL and follow the §7.2 test-fix cycle limit.`,
+    `- Reviewer: you may file a rework child (that is a FAIL).`,
+  ].join("\n");
+}
+
 function applyXUltraFallbackReporting(
   result: AdapterExecutionResult,
   resolvedModel: string,
@@ -1272,14 +1283,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         apiAccessNote,
         attemptRenderedPrompt,
       ]);
-      const xUltraFallbackNote = isXUltraFallbackRun
-        ? [
-            `[FALLBACK EXECUTION POLICY — x-ultra (${model})]`,
-            `This run is executing on fallback provider "${X_ULTRA_PROVIDER_ID}" with model "${model}".`,
-            `- Report ONLY "BLOCKED" or "FAIL" with explicit findings and explicitly name model "${model}".`,
-            `- Do NOT output PASS, APPROVE, APPROVED, or LGTM, and NEVER submit or count this run as an approval decision.`,
-          ].join("\n")
-        : "";
+      const xUltraFallbackNote = isXUltraFallbackRun ? buildXUltraFallbackNote(model) : "";
       const prompt = joinPromptSections([
         xUltraFallbackNote,
         handoffSummary ?? "",
