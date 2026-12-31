@@ -1,8 +1,20 @@
 import fs from "node:fs";
 import { pathToFileURL } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { selectPaperclipPromptSections as baseSections } from "@paperclipai/adapter-utils/server-utils";
 import { selectPaperclipPromptSections } from "./interaction-wake.js";
+
+const drift = vi.hoisted(() => ({ prompt: null as string | null }));
+vi.mock("@paperclipai/adapter-utils/server-utils", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@paperclipai/adapter-utils/server-utils")>();
+  return {
+    ...actual,
+    selectPaperclipPromptSections: (...args: Parameters<typeof actual.selectPaperclipPromptSections>) => {
+      const result = actual.selectPaperclipPromptSections(...args);
+      return drift.prompt === null ? result : { ...result, wakePrompt: drift.prompt };
+    },
+  };
+});
 
 const fence = String.fromCharCode(96).repeat(3);
 const header = "- pending interaction request (this is the request you were woken to answer; read it before doing other work):";
@@ -109,6 +121,55 @@ describe("interaction_pending wake rendering", () => {
     expect(render(null)).toEqual(base(null));
     expect(selectPaperclipPromptSections(undefined)).toEqual(baseSections(undefined));
   });
+
+  for (const [name, extra] of Object.entries({
+    "issue missing": { issue: undefined },
+    "issue null": { issue: null },
+    "issue with identifier but no title": { issue: { id: "issue-1", identifier: "GOO-1" } },
+  })) {
+    it("includes the interaction exactly once after the reason line: " + name, () => {
+      for (const resumed of [false, true]) {
+        const value = wake("Please review the plan.", extra);
+        const out = render(value, resumed).wakePrompt;
+        expect(out.split(header)).toHaveLength(2);
+        expect(out).toContain("- reason: interaction_pending\n" + header + "\n");
+        expect(out).toContain("  - interaction id: interaction-1");
+        expect(out).toContain(fence + "text\nPlease review the plan.\n" + fence);
+        if (name === "issue with identifier but no title") {
+          expect(out).toContain("\n- issue: GOO-1\n- fallback fetch needed: no");
+          const start = out.indexOf(header);
+          const end = out.indexOf("\n- issue: GOO-1", start);
+          expect(out.slice(0, start) + out.slice(end + 1)).toBe(base(value, resumed).wakePrompt);
+        }
+      }
+    });
+  }
+
+  for (const drifted of [
+    "## Changed wake format\n\n- reason: interaction_pending\n- task: GOO-1",
+    "- reason: interaction_pending",
+    "## Changed wake format without a reason line",
+  ]) {
+    it("falls back when the base wake format drifts: " + JSON.stringify(drifted), () => {
+      drift.prompt = drifted;
+      try {
+        const out = render(wake("secret " + token)).wakePrompt;
+        expect(out.split(header)).toHaveLength(2);
+        expect(out).not.toContain(token);
+        expect(out).toContain("secret ***REDACTED***");
+        if (drifted.includes("- reason: interaction_pending\n")) {
+          expect(out).toContain("- reason: interaction_pending\n" + header);
+          expect(out.endsWith("\n- task: GOO-1")).toBe(true);
+        } else if (drifted === "- reason: interaction_pending") {
+          expect(out.startsWith("- reason: interaction_pending\n" + header)).toBe(true);
+        } else {
+          expect(out).toContain(drifted);
+        }
+      } finally {
+        drift.prompt = null;
+      }
+    });
+  }
 
   // On GMS, compare with the patched host renderer when that install is present.
   const hostPath = process.env.PAPERCLIP_HOST_ADAPTER_UTILS

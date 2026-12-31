@@ -1269,7 +1269,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         includeCommunicationGuidance: false,
       });
       const attemptWakePrompt = attemptSections.wakePrompt;
-      const attemptRenderedPrompt = Boolean(resumeSessionId) && attemptWakePrompt.length > 0
+      const attemptRenderedPrompt = Boolean(resumeSessionId) && attemptWakePrompt.length > 0 && !attemptSections.preserveTemplatePrompt
         || isPaperclipRecoveryWakePayload(context.paperclipWake)
         ? ""
         : renderTemplate(promptTemplate, templateData);

@@ -5,7 +5,7 @@ const HEADER = "- pending interaction request (this is the request you were woke
 
 // Mirrors the host's gf-interaction-wake-payload-1202 renderer.
 // The adaptor uses its own pinned copy of adapter-utils.
-function interactionLines(value: unknown, normalized: NonNullable<ReturnType<typeof normalizePaperclipWakePayload>>): string[] {
+function interactionLines(value: unknown, normalized: { interactionId?: string | null; interactionKind?: string | null }): string[] {
   try {
     const raw = parseObject(parseObject(value).interactionRequest);
     const request = typeof raw.id === "string" && raw.id.trim().length > 0 ? raw : null;
@@ -54,14 +54,21 @@ function interactionLines(value: unknown, normalized: NonNullable<ReturnType<typ
   }
 }
 
-export function selectPaperclipPromptSections(...args: Parameters<typeof selectBasePromptSections>): ReturnType<typeof selectBasePromptSections> {
+export function selectPaperclipPromptSections(...args: Parameters<typeof selectBasePromptSections>): ReturnType<typeof selectBasePromptSections> & { preserveTemplatePrompt?: boolean } {
   const sections = selectBasePromptSections(...args);
   const value = args[0]?.paperclipWake;
-  if (asString(parseObject(value).reason, "").trim() !== "interaction_pending" || !sections.wakePrompt) {
+  const payload = parseObject(value);
+  if (asString(payload.reason, "").trim() !== "interaction_pending") {
     return sections;
   }
-  const normalized = normalizePaperclipWakePayload(value);
-  if (!normalized || normalized.reason !== "interaction_pending") return sections;
+  // The base normalizer returns null when the interaction is the only wake content.
+  const normalized = normalizePaperclipWakePayload(value) ?? {
+    reason: "interaction_pending",
+    issue: null,
+    interactionId: asString(payload.interactionId, "").trim() || null,
+    interactionKind: asString(payload.interactionKind, "").trim() || null,
+  };
+  if (normalized.reason !== "interaction_pending") return sections;
 
   const issue = "- issue: " + (normalized.issue?.identifier ?? normalized.issue?.id ?? "unknown")
     + (normalized.issue?.title ? " " + normalized.issue.title : "");
@@ -83,5 +90,25 @@ export function selectPaperclipPromptSections(...args: Parameters<typeof selectB
       };
     }
   }
-  return sections;
+
+  const block = interactionLines(value, normalized).join("\n");
+  const reason = /(^|\n)- reason: interaction_pending(?=\n|$)/.exec(prompt);
+  let wakePrompt: string;
+  if (reason) {
+    const end = reason.index + reason[0].length;
+    const after = prompt.slice(end);
+    const next = after.startsWith("\n") ? after.slice(1) : after;
+    if (next === HEADER || next.startsWith(HEADER + "\n")) return sections;
+    wakePrompt = after.startsWith("\n")
+      ? prompt.slice(0, end + 1) + block + after
+      : prompt.slice(0, end) + "\n" + block;
+  } else {
+    const added = "- reason: interaction_pending\n" + block;
+    wakePrompt = prompt ? added + "\n\n" + prompt : added;
+  }
+  return {
+    ...sections,
+    wakePrompt,
+    ...(!prompt ? { preserveTemplatePrompt: true } : {}),
+  };
 }
