@@ -102,6 +102,10 @@ describe("x-ultra provider parse and lastGood", () => {
     expect(fields.ledger.billingOk).toBe(true);
     expect(fields.ledger.billingLastGoodPercent).toBe(42.5);
     expect(fields.ledger.billingDepleted).toBe(false);
+    expect(fields.billingSource).toBe("live");
+    expect(fields.ledger.billingSource).toBe("live");
+    expect(fields.ledger.billingFetchedAt).toBe("2026-12-31T12:00:00.000Z");
+    expect(fields.ledger.prepaidUsd).toBe(0);
   });
 
   it("fetches the fixture over HTTP and never returns token values", async () => {
@@ -277,6 +281,12 @@ describe("refresh loop, atomic write, and shadow switch", () => {
     expect(shadow.ledgers["x-ultra"].weekUsedUsd).toBe(3);
     expect(shadow.decisions).toEqual([{ name: "Ada" }]);
     expect(result.diffs.some((diff) => diff.path === "ledgers.x-ultra.billingPercent")).toBe(true);
+    expect(result.diffs.some((diff) => diff.path === "ledgers.x-ultra.billingSource")).toBe(true);
+    expect(shadow.ledgers["x-ultra"].billingSource).toBe("live");
+    expect(shadow.ledgers["x-ultra"].billingFetchedAt).toBe("2026-12-31T12:00:00.000Z");
+    expect(shadow.ledgers["x-ultra"].billingPeriodStart).toBe("2026-12-26T18:00:00.000Z");
+    expect(shadow.ledgers["x-ultra"].billingPeriodEnd).toBe("2027-01-02T18:00:00.000Z");
+    expect(shadow.ledgers["x-ultra"].prepaidUsd).toBe(0);
     expect(logs.some((line) => line.includes("pool-usage shadow diff") && line.includes("billingPercent"))).toBe(true);
   });
 
@@ -347,6 +357,65 @@ describe("refresh loop, atomic write, and shadow switch", () => {
     );
     expect(merged.billingLastGoodPercent).toBe(18);
     expect((merged.ledgers as { "x-ultra": { billingPercent: number | null } })["x-ultra"].billingPercent).toBeNull();
+  });
+
+  it("moves top-level and ledger billingSource together when the fetch goes stale", () => {
+    const saved = {
+      billingSource: "live",
+      ledgers: {
+        "x-ultra": {
+          billingSource: "live",
+          billingLastGoodPercent: 18,
+          billingLastGoodAt: "2026-12-31T11:40:00.000Z",
+        },
+      },
+    };
+    const stale = mergeOwnedBillingFields(
+      saved,
+      billingFieldsFromFetch(
+        {
+          ok: false,
+          reading: null,
+          lastGood: { percent: 18, fetchedAt: "2026-12-31T11:40:00.000Z" },
+          status: 503,
+          reason: "http-error",
+          products: [],
+          prepaidUsd: null,
+          fetchedAt: "2026-12-31T12:00:00.000Z",
+        },
+        saved,
+      ),
+    );
+    expect(stale.billingSource).toBe("stale");
+    expect((stale.ledgers as { "x-ultra": { billingSource: string | null } })["x-ultra"].billingSource).toBe("stale");
+    expect(stale.billingSource).toBe(
+      (stale.ledgers as { "x-ultra": { billingSource: string | null } })["x-ultra"].billingSource,
+    );
+
+    const live = mergeOwnedBillingFields(
+      saved,
+      billingFieldsFromFetch(
+        {
+          ok: true,
+          reading: {
+            usedPercent: 19,
+            windowStart: "2026-12-26T18:00:00.000Z",
+            windowEnd: "2027-01-02T18:00:00.000Z",
+            resetsAt: "2027-01-02T18:00:00.000Z",
+            fetchedAt: "2026-12-31T12:05:00.000Z",
+          },
+          lastGood: { percent: 19, fetchedAt: "2026-12-31T12:05:00.000Z" },
+          status: 200,
+          reason: "ok",
+          products: [],
+          prepaidUsd: 0,
+          fetchedAt: "2026-12-31T12:05:00.000Z",
+        },
+        saved,
+      ),
+    );
+    expect(live.billingSource).toBe("live");
+    expect((live.ledgers as { "x-ultra": { billingSource: string | null } })["x-ultra"].billingSource).toBe("live");
   });
 });
 

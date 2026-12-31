@@ -32,6 +32,7 @@ export const OWNED_LEDGER_KEYS = [
   "billingDepleted",
   "prepaidUsd",
   "billingStatus",
+  "billingSource",
   "weekStart",
   "weekEnd",
 ] as const;
@@ -56,6 +57,7 @@ export interface OwnedBillingFields {
     billingDepleted: boolean;
     prepaidUsd: number | null;
     billingStatus: number | null;
+    billingSource: "live" | "stale" | null;
     weekStart: string | null;
     weekEnd: string | null;
   };
@@ -167,12 +169,13 @@ export function billingFieldsFromFetch(
   const lastGood = result.lastGood ?? readLastGoodFromState(saved, poolId);
   const window = billingWindow(result, prev, nowIso);
   const live = result.ok && result.reading !== null;
+  const billingSource: "live" | "stale" | null = live ? "live" : lastGood ? "stale" : null;
   return {
     at: nowIso,
     billingStatus: Number.isInteger(result.status) ? result.status : null,
     billingLastGoodAt: lastGood?.fetchedAt ?? null,
     billingLastGoodPercent: lastGood ? lastGood.percent : null,
-    billingSource: live ? "live" : lastGood ? "stale" : null,
+    billingSource,
     ledger: {
       billingOk: live,
       billingPercent: live ? result.reading!.usedPercent : null,
@@ -189,6 +192,7 @@ export function billingFieldsFromFetch(
         ? result.prepaidUsd
         : (typeof prev.prepaidUsd === "number" && Number.isFinite(prev.prepaidUsd) ? prev.prepaidUsd : null),
       billingStatus: Number.isInteger(result.status) ? result.status : null,
+      billingSource,
       weekStart: window.weekStart,
       weekEnd: window.weekEnd,
     },

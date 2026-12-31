@@ -16,7 +16,7 @@ npm test
 
 ## Pool usage refresh (`src/pool-usage`)
 
-The adaptor can refresh the x-ultra billing ledger that pool-share, the pool snapshot export, and pace already read from `pool-cap-state.json`. Shadow mode is the default: the module writes `pool-cap-state.shadow.json` beside the live file and logs field diffs. Set `POOL_USAGE_SHADOW=0` (or `"shadow": false` in `POOL_USAGE_CONFIG`) to write the live ledger. The refresh loop runs inside the adaptor process every 300000ms, matching pool-cap-switch `poolPollIntervalMs`. Credentials stay in `~/.hermes/auth.json`. This module never writes `~/.paperclip/router-subscriptions.json`.
+The adaptor can refresh the x-ultra billing ledger in `pool-cap-state.json`. Three readers use that file: pool-share, the pool snapshot export, and mdr. mdr.service sets `POOL_LEDGER_PATH=/home/agent/.paperclip/pool-state/pool-cap-state.json`, the same file as this module's default `statePath`. From `ledgers.x-ultra`, mdr reads `billingPercent`, `billingSource`, `billingFetchedAt`, `billingPeriodStart`, `billingPeriodEnd`, and `prepaidUsd`. Pace reads `~/.paperclip/router-subscriptions.json`, which the snapshot export writes from pool-share. Shadow mode is the default: the module writes `pool-cap-state.shadow.json` beside the live file and logs field diffs, including those mdr fields. Set `POOL_USAGE_SHADOW=0` (or `"shadow": false` in `POOL_USAGE_CONFIG`) to write the live ledger. The refresh loop runs inside the adaptor process every 300000ms, matching pool-cap-switch `poolPollIntervalMs`. Credentials stay in `~/.hermes/auth.json`. This module never writes `~/.paperclip/router-subscriptions.json`.
 
 ## Dynamic Router Engine (`./router`)
 
