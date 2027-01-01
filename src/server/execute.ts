@@ -801,6 +801,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
             routeOutcome.decision.providerId === X_ULTRA_PROVIDER_ID &&
             (routeOutcome.decision.usedFallback ||
               routeOutcome.decision.profile.previousFailures > 0 ||
+              (routeOutcome.decision.profile.routingFailures ?? 0) > 0 ||
               routeOutcome.decision.reason.includes("cloud-fallback"));
         }
         if (routeOutcome.enforce) {

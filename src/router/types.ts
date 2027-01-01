@@ -60,6 +60,8 @@ export interface Job {
   sensitivity?: Sensitivity;
   piiCategories?: string[];
   previousFailures?: number;
+  /** Routing-only count from local timeouts and slow first tokens. */
+  routingFailures?: number;
   turnBudget?: number;
   retryCount?: number;
   extra?: Record<string, string | number>;
@@ -78,6 +80,7 @@ export interface ResolvedJobProfile {
   sensitivity: Sensitivity;
   piiCategories: string[];
   previousFailures: number;
+  routingFailures?: number;
   turnBudget: number;
   retryCount: number;
   source: string;

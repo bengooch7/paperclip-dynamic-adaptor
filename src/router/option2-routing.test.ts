@@ -131,7 +131,7 @@ function stubHosts(): void {
   );
 }
 
-async function route(issueId: string) {
+async function route(issueId: string, context: Record<string, unknown> = {}) {
   const outcome = await resolveDynamicRoute({
     config: {
       dynamicRouter: {
@@ -147,7 +147,7 @@ async function route(issueId: string) {
         ],
       },
     },
-    context: { issueId },
+    context: { issueId, ...context },
     agentId: "agent-1",
   });
   if (!outcome.active) throw new Error("router inactive");
@@ -210,7 +210,8 @@ describe("option 2: local timeout counts as a routing failure", () => {
       cooldownSeconds: 0,
     });
     const after = await route("issue-one-failure");
-    expect(after.profile.previousFailures).toBe(1);
+    expect(after.profile.routingFailures).toBe(1);
+    expect(after.profile.previousFailures).toBe(0);
     expect(after.kind === "run" && after.providerKind).not.toBe("local");
   });
 
@@ -234,7 +235,8 @@ describe("option 2: local timeout counts as a routing failure", () => {
     expect(readCooledDownHosts({ stateDir }).has(hostUsed)).toBe(true);
 
     const next = await route("issue-timeout");
-    expect(next.profile.previousFailures).toBe(1);
+    expect(next.profile.routingFailures).toBe(1);
+    expect(next.profile.previousFailures).toBe(0);
     expect(next.kind === "run" && next.providerKind).not.toBe("local");
   });
 
@@ -329,7 +331,8 @@ describe("option 2: local timeout counts as a routing failure", () => {
     await execute(await makeCtx("run-clear-timeout", "issue-timeout"));
     expect(readIssueRoutingFailures("issue-timeout", { stateDir })).toBe(1);
     const penalized = await route("issue-timeout");
-    expect(penalized.profile.previousFailures).toBe(1);
+    expect(penalized.profile.routingFailures).toBe(1);
+    expect(penalized.profile.previousFailures).toBe(0);
     expect(scores(penalized)).not.toEqual(scores(initial));
 
     let providerUsed = "";
@@ -347,6 +350,8 @@ describe("option 2: local timeout counts as a routing failure", () => {
     });
     const result = await execute(await makeCtx("run-clear-remote", "issue-timeout"));
     expect(providerUsed).toBe("x-ultra");
+    expect(result.resultJson?.fallbackProvider).toBe("x-ultra");
+    expect(result.resultJson?.countsAsApproval).toBe(false);
     expect(result.exitCode).toBe(0);
     expect(readIssueRoutingFailures("issue-timeout", { stateDir })).toBe(0);
 
@@ -356,6 +361,7 @@ describe("option 2: local timeout counts as a routing failure", () => {
     fs.writeFileSync(filePath, JSON.stringify(data));
 
     const next = await route("issue-timeout");
+    expect(next.profile.routingFailures ?? 0).toBe(0);
     expect(next.profile.previousFailures).toBe(0);
     expect(next.kind === "run" && next.providerKind).toBe("local");
     expect(scores(next)).toEqual(scores(initial));
@@ -441,5 +447,55 @@ describe("option 2: local timeout counts as a routing failure", () => {
     expect(localHost).not.toBe("");
     expect(readIssueRoutingFailures("issue-slow", { stateDir })).toBe(0);
   });
+
+  it.each([undefined, true])(
+    "a pool-gated subscription and one local timeout run locally instead of deferring (deferOnPoolGate=%s)",
+    async (deferOnPoolGate) => {
+      const policyPath = writePolicy();
+      const policy = JSON.parse(fs.readFileSync(policyPath, "utf8")) as Record<string, unknown>;
+      if (deferOnPoolGate === undefined) delete policy.deferOnPoolGate;
+      else policy.deferOnPoolGate = deferOnPoolGate;
+      fs.writeFileSync(policyPath, JSON.stringify(policy));
+      const now = new Date().toISOString();
+      fs.writeFileSync(
+        path.join(root, "subscriptions.json"),
+        JSON.stringify([{ id: "x-ultra", readAt: now, cycleStart: now, remainingPercent: 0, botUsedPercent: 100 }]),
+      );
+      stubHosts();
+
+      const initial = await route("issue-timeout");
+      expect(initial.kind).toBe("run");
+      expect(initial.evaluations.find((e) => e.id === "x-ultra")?.maskReason).toBe("exhausted");
+
+      let hostUsed = "";
+      mocks.runProcessMock.mockImplementation(async (_r, _t, _c, _a, options) => {
+        const opts = options as TestProcessOptions;
+        hostUsed = opts.env?.PAPERCLIP_DYNAMIC_ROUTER_HOST ?? "";
+        await opts.onSpawn?.(4247);
+        return { pid: 4247, exitCode: null, signal: "SIGTERM", timedOut: true, stdout: "", stderr: "" };
+      });
+      const result = await execute(await makeCtx("run-pool-timeout", "issue-timeout"));
+      expect(result.timedOut).toBe(true);
+      expect(hostUsed).not.toBe("");
+      expect(readIssueRoutingFailures("issue-timeout", { stateDir })).toBe(1);
+      expect(readCooledDownHosts({ stateDir }).has(hostUsed)).toBe(true);
+
+      const next = await route("issue-timeout");
+      expect(next.kind).toBe("run");
+      expect(next.reason).not.toContain("pool-gate-deferred");
+      if (next.kind !== "run") throw new Error("expected a run decision");
+      expect(next.providerKind).toBe("local");
+      expect(next.selectedHost?.id).toBe(hostUsed === "forge" ? "atlas" : "forge");
+      expect(next.evaluations.find((e) => e.id === "x-ultra")?.weightedAverage).toBe(88);
+      expect(next.profile.previousFailures).toBe(0);
+      expect(next.profile.routingFailures).toBe(1);
+
+      const breaker = await route("issue-timeout", { previousFailures: 1 });
+      expect(breaker.kind).toBe("wait");
+      expect(breaker.reason).toBe("pool-gate-deferred:exhausted");
+      expect(breaker.profile.previousFailures).toBe(1);
+    },
+  );
+
 
 });

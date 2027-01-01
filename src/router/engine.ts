@@ -130,6 +130,15 @@ function resolveVariableTriplet(
     return null;
   }
 
+  if (
+    variable.field === "previousFailures" &&
+    !variable.discrete &&
+    Array.isArray(variable.buckets) &&
+    profile.routingFailures !== undefined
+  ) {
+    raw = Math.max(profile.previousFailures, profile.routingFailures);
+  }
+
   if (variable.discrete) {
     const key = String(raw);
     return variable.discrete[key] ?? variable.discrete.default ?? null;
@@ -332,10 +341,17 @@ export function route(
     const bestPositive = positive[0] ?? null;
     const subPreferredOverWinner =
       !bestPositive || topBlockedSub.weightedAverage > bestPositive.weightedAverage;
-    if (
+    let deferForPoolGate =
       (policy.deferOnPoolGate === true && subPreferredOverWinner) ||
-      (profile.previousFailures >= 1 && policy.deferOnPoolGate !== false && subPreferredOverWinner)
-    ) {
+      (profile.previousFailures >= 1 && policy.deferOnPoolGate !== false && subPreferredOverWinner);
+    if (deferForPoolGate && (profile.routingFailures ?? 0) > profile.previousFailures) {
+      // A routing-only penalty must not make a pool-gated card wait. Keep the
+      // deferral only if the card would also have deferred without that penalty.
+      const unpenalized = route({ ...job, routingFailures: 0 }, snapshot, policy, now, classification);
+      deferForPoolGate =
+        unpenalized.kind === "wait" && unpenalized.reason.startsWith("pool-gate-deferred:");
+    }
+    if (deferForPoolGate) {
       return {
         kind: "wait",
         cooldownMs: deferCooldownMs,

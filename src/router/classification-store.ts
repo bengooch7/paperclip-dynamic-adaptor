@@ -268,6 +268,9 @@ export function resolveJobProfile(
     sensitivity,
     piiCategories,
     previousFailures: Math.max(0, Math.floor(Number(job.previousFailures) || 0)),
+    ...(job.routingFailures !== undefined
+      ? { routingFailures: Math.max(0, Math.floor(Number(job.routingFailures) || 0)) }
+      : {}),
     turnBudget,
     retryCount: Math.max(0, Math.floor(Number(job.retryCount) || 0)),
     source: classification ? `classification:${classification.source}` : "job-default",

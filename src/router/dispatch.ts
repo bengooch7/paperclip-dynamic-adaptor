@@ -534,13 +534,13 @@ export async function resolveDynamicRoute(input: {
     ctxPrevFailures ?? 0,
     inputPrevFailures ?? 0,
     retrySummary.cardFailures,
-    routingFailures,
   );
   const job = {
     id: jobId,
     mode: parsed.mode,
     retryCount,
     previousFailures,
+    ...(routingFailures > 0 ? { routingFailures } : {}),
     overrides: parsed.overrides,
   };
   const profile = resolveJobProfile(job, classification, {
