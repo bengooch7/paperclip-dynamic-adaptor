@@ -650,7 +650,7 @@ describe("circuit-breaker supervisor escalation", () => {
       { breakerEscalation: { errorCode: "loop_detected", count: 2, failedRunIds: ["run-prev", "run-now"] } },
     ]);
     expect(JSON.stringify(patches)).not.toContain("breakerTrip");
-    expect(result).toMatchObject({ blocked: true, escalated: true, breakerHold: false, reason: "breaker_escalated" });
+    expect(result).toMatchObject({ blocked: true, escalated: true, reason: "breaker_escalated" });
     expect(result.escalation).toMatchObject({ hop: "supervisor", toAgentId: "supervisor-1" });
     // The server posts the one evidence comment; the fenced run posts nothing more.
     expect(comments).toEqual([]);
@@ -714,7 +714,7 @@ describe("circuit-breaker supervisor escalation", () => {
       issue: { status: "in_progress", blockedBy: [{ status: "in_progress" }] },
     });
     expect(patches).toEqual([ordinary]);
-    expect(result).toMatchObject({ blocked: true, breakerHold: false, noBlockerCard: false });
+    expect(result).toMatchObject({ blocked: true, noBlockerCard: false });
     expect(result.escalated).toBeUndefined();
     expect(comments[0]).toContain("unblockDescriptor attached");
   });
@@ -725,7 +725,7 @@ describe("circuit-breaker supervisor escalation", () => {
     const legacy = await trip({ issue, breakerMode: "legacy" });
     expect(escalated.patches).toEqual([]);
     expect(legacy.patches).toEqual([]);
-    expect(escalated.result).toMatchObject({ blocked: false, patchStatus: null, breakerHold: false, noBlockerCard: true, commentPosted: true });
+    expect(escalated.result).toMatchObject({ blocked: false, patchStatus: null, noBlockerCard: true, commentPosted: true });
     expect(escalated.result.escalated).toBeUndefined();
     expect(escalated.comments).toHaveLength(1);
     expect(escalated.comments).toEqual(legacy.comments);
@@ -754,7 +754,7 @@ describe("circuit-breaker supervisor escalation", () => {
       const { result, patches, comments } = await trip({ okResponse });
       expect(patches).toHaveLength(1);
       expect(patches[0]).toHaveProperty("breakerEscalation");
-      expect(result).toMatchObject({ blocked: false, escalated: false, breakerHold: false, patchStatus: 200, reason: "breaker_escalation_rejected_http_200" });
+      expect(result).toMatchObject({ blocked: false, escalated: false, patchStatus: 200, reason: "breaker_escalation_rejected_http_200" });
       expect(result.escalation).toBeUndefined();
       expect(result.patchError).toContain("did not contain a breakerEscalation record");
       expect(comments).toHaveLength(1);
@@ -770,7 +770,7 @@ describe("circuit-breaker supervisor escalation", () => {
       const { result, patches, comments } = await trip({ reject: status });
       expect(patches).toHaveLength(1);
       expect(patches[0]).toHaveProperty("breakerEscalation");
-      expect(result).toMatchObject({ blocked: false, escalated: false, breakerHold: false, patchStatus: status });
+      expect(result).toMatchObject({ blocked: false, escalated: false, patchStatus: status });
       expect(result.reason).toBe("breaker_escalation_rejected_http_" + status);
       expect(comments).toHaveLength(1);
       expect(comments[0]).toContain("[lead-alert]");
@@ -784,7 +784,7 @@ describe("circuit-breaker supervisor escalation", () => {
     it("reports HTTP " + status + " from the escalation and does not retry", async () => {
       const { result, patches, comments } = await trip({ reject: status });
       expect(patches).toHaveLength(1);
-      expect(result).toMatchObject({ blocked: false, breakerHold: false, patchStatus: status, patchError: "escalation refused" });
+      expect(result).toMatchObject({ blocked: false, patchStatus: status, patchError: "escalation refused" });
       expect(comments[0]).toContain("HTTP " + status);
     });
   }
@@ -963,4 +963,121 @@ describe("escalation window and lead hop", () => {
     expect(comments).toEqual([]);
     expect(sequence).toEqual(["PATCH"]);
   });
+});
+
+describe("breaker reset at system escalation", () => {
+  const failed = (id: string, agentId: string, startedAt: string, finishedAt: string) => ({
+    runId: id,
+    contextIssueId: "issue-reset",
+    agentId,
+    status: "failed",
+    errorCode: "loop_detected",
+    createdAt: startedAt,
+    startedAt,
+    finishedAt,
+  });
+  // The worker's second run requests the escalation and only finishes afterwards.
+  const workerRuns = [
+    failed("worker-1", "worker", "2026-12-30T06:00:00Z", "2026-12-30T06:01:00Z"),
+    failed("worker-2", "worker", "2026-12-30T06:02:00Z", "2026-12-30T06:04:00Z"),
+  ];
+  const escalated = {
+    id: "act-escalated",
+    action: "issue.breaker_escalated",
+    actorType: "system",
+    entityType: "issue",
+    entityId: "issue-reset",
+    createdAt: "2026-12-30T06:03:00Z",
+    details: { hop: "supervisor" },
+  };
+  const evaluate = (runs: typeof workerRuns, activity: Array<Record<string, unknown>>) =>
+    evaluateIssueBreakerFromRuns({
+      runs,
+      activity,
+      issueId: "issue-reset",
+      excludeRunId: "supervisor-wake",
+    });
+
+  it("clears the latch and failure count for the supervisor's wake after the card is escalated", () => {
+    expect(evaluate(workerRuns, [])).toMatchObject({ latched: true, cardCount: 2 });
+    expect(evaluate(workerRuns, [escalated])).toEqual({
+      latched: false,
+      latchErrorCode: null,
+      latchCount: 0,
+      cardCount: 0,
+      agentCounts: {},
+    });
+  });
+
+  it("counts only supervisor failures that started after the escalation", () => {
+    const one = failed("supervisor-1", "supervisor", "2026-12-30T06:05:00Z", "2026-12-30T06:06:00Z");
+    const two = failed("supervisor-2", "supervisor", "2026-12-30T06:07:00Z", "2026-12-30T06:08:00Z");
+    expect(evaluate([...workerRuns, one], [escalated])).toMatchObject({
+      latched: false,
+      cardCount: 1,
+      agentCounts: { supervisor: 1 },
+    });
+    expect(evaluate([...workerRuns, one, two], [escalated])).toMatchObject({
+      latched: true,
+      cardCount: 2,
+      agentCounts: { supervisor: 2 },
+    });
+  });
+
+  it("does not reset for an agent-written, foreign, or pre-epoch escalation entry", () => {
+    for (const entry of [
+      { ...escalated, actorType: "agent" },
+      { ...escalated, entityId: "other-issue" },
+      { ...escalated, createdAt: "2026-12-01T00:00:00Z" },
+    ]) {
+      expect(evaluate(workerRuns, [entry])).toMatchObject({ latched: true, cardCount: 2 });
+    }
+  });
+});
+
+describe("lead-hop alert followed by a refused escalation", () => {
+  for (const status of [422, 200]) {
+    it("posts one follow-up refusal alert after the earlier lead-hop alert, HTTP " + status, async () => {
+      const comments: string[] = [];
+      const sequence: string[] = [];
+      const fetchImpl = async (url: string, init?: { method?: string; body?: string }) => {
+        if (init?.method === "POST" && url.endsWith("/comments")) {
+          comments.push(String(JSON.parse(init.body ?? "{}").body));
+          sequence.push("COMMENT");
+          return { ok: true, status: 201, json: async () => ({}) };
+        }
+        if (init?.method === "PATCH") {
+          sequence.push("PATCH");
+          return status === 200
+            ? { ok: true, status, json: async () => ({ status: "in_progress" }) }
+            : { ok: false, status, json: async () => ({ error: "escalation refused" }) };
+        }
+        if (url.endsWith("/runs") || url.endsWith("/activity")) {
+          return { ok: true, status: 200, json: async () => [] };
+        }
+        if (url.endsWith("/api/agents/me")) {
+          return { ok: true, status: 200, json: async () => ({ role: "ceo" }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ status: "in_progress", blockedBy: [] }) };
+      };
+      const result = await blockIssueAfterRetryCap({
+        apiBaseUrl: "http://127.0.0.1:3100",
+        authToken: "test-token",
+        issueId: "issue-esc",
+        agentId: RON,
+        agentName: "Ron",
+        errorCode: "loop_detected",
+        count: 2,
+        runId: "run-now",
+        breakerMode: "escalate",
+        fetchImpl,
+      });
+      expect(sequence).toEqual(["COMMENT", "PATCH", "COMMENT"]);
+      expect(comments[0]).toContain("Server breaker escalation reaches the lead hop");
+      expect(comments[1]).toContain("[lead-alert]");
+      expect(comments[1]).toContain("blocked=false");
+      expect(comments[1]).toContain("but Paperclip returned HTTP " + status);
+      expect(result).toMatchObject({ blocked: false, escalated: false, commentPosted: true });
+    });
+  }
 });
