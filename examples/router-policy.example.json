@@ -36,6 +36,8 @@
   "maxTurnBudget": 60,
   "maxRetries": 2,
   "cooldownMs": 60000,
+  "slowFirstTokenMs": 120000,
+  "localHostCooldownSeconds": 300,
   "variables": [
     {
       "id": "workType",
@@ -66,7 +68,7 @@
       "weight": 1.0,
       "buckets": [
         { "minInclusive": 0, "scores": { "local": 180, "subscription": 150, "credits": 90 } },
-        { "minInclusive": 2, "scores": { "local": 60, "subscription": 220, "credits": 180 } }
+        { "minInclusive": 1, "scores": { "local": 60, "subscription": 220, "credits": 180 } }
       ]
     }
   ],

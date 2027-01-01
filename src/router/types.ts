@@ -60,6 +60,8 @@ export interface Job {
   sensitivity?: Sensitivity;
   piiCategories?: string[];
   previousFailures?: number;
+  /** Routing-only count from local timeouts and slow first tokens. */
+  routingFailures?: number;
   turnBudget?: number;
   retryCount?: number;
   extra?: Record<string, string | number>;
@@ -78,6 +80,7 @@ export interface ResolvedJobProfile {
   sensitivity: Sensitivity;
   piiCategories: string[];
   previousFailures: number;
+  routingFailures?: number;
   turnBudget: number;
   retryCount: number;
   source: string;
@@ -189,6 +192,10 @@ export interface RouterPolicy {
   maxTurnBudget: number;
   maxRetries: number;
   cooldownMs: number;
+  /** Local run whose first model output takes longer than this counts as a routing failure (default 120000). */
+  slowFirstTokenMs?: number;
+  /** Seconds a local host is skipped after one of its runs timed out or was slow to first token (default 300; 0 disables). */
+  localHostCooldownSeconds?: number;
   effortRules: EffortRule[];
 }
 

@@ -384,7 +384,7 @@ export function logEscalationDecision(input: {
       selectedSeat: input.selectedSeat ?? null,
       model: input.model ?? null,
       reason: input.reason,
-      skipped: { unhealthy: [], drained: [], occupied: [], contextCap: [], unknownHost: [] },
+      skipped: { unhealthy: [], drained: [], cooldown: [], occupied: [], contextCap: [], unknownHost: [] },
       ...(input.extra ?? {}),
     });
   } catch (err) {

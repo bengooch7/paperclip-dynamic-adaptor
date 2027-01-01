@@ -1,6 +1,7 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { isHostDrained, readDrainState, type DrainReadResult } from "./drain.js";
+import { isHostCoolingDown, readCooledDownHosts } from "./local-routing-penalty.js";
 import {
   leasedSeatKeys,
   pruneLeases,
@@ -89,6 +90,7 @@ export function resetSeatStoreStartupLogForTests(): void {
 export interface SeatSkipSummary {
   unhealthy: string[];
   drained: string[];
+  cooldown: string[];
   occupied: string[];
   contextCap: string[];
   unknownHost: string[];
@@ -245,7 +247,7 @@ export function defaultHostsFromLadder(
 }
 
 function emptySkipSummary(): SeatSkipSummary {
-  return { unhealthy: [], drained: [], occupied: [], contextCap: [], unknownHost: [] };
+  return { unhealthy: [], drained: [], cooldown: [], occupied: [], contextCap: [], unknownHost: [] };
 }
 
 function pushUnique(list: string[], value: string): void {
@@ -301,6 +303,7 @@ function pickSeat(input: {
   leased: Set<string>;
   liveLeaseCounts: Map<string, number>;
   drain: DrainReadResult;
+  cooledDown?: Set<string>;
   now: Date;
   requiredTokens?: number;
 }): {
@@ -342,6 +345,11 @@ function pickSeat(input: {
       record(slot, "skip", "drained", host);
       continue;
     }
+    if (isHostCoolingDown(host.id, input.cooledDown)) {
+      pushUnique(skipped.cooldown, host.id);
+      record(slot, "skip", "cooldown", host);
+      continue;
+    }
     if (!hostFitsContext(host, input.requiredTokens)) {
       pushUnique(skipped.contextCap, host.id);
       record(slot, "skip", "context-cap", host);
@@ -373,11 +381,16 @@ function pickSeat(input: {
     skipped.drained.length > 0 &&
     skipped.occupied.length === 0 &&
     skipped.unhealthy.length === 0;
+  const cooldownOnly =
+    skipped.cooldown.length > 0 &&
+    skipped.drained.length === 0 &&
+    skipped.occupied.length === 0 &&
+    skipped.unhealthy.length === 0;
   return {
     slot: null,
     host: null,
     skipped,
-    reason: drainedOnly ? "all-drained" : "no-seat",
+    reason: drainedOnly ? "all-drained" : cooldownOnly ? "all-cooldown" : "no-seat",
     steps,
   };
 }
@@ -454,6 +467,7 @@ export async function selectLocalSeat(input: SelectLocalSeatInput = {}): Promise
         leased: leasedSeatKeys(kept),
         liveLeaseCounts: liveLeaseCountsByHost(kept),
         drain,
+        cooledDown: readCooledDownHosts({ stateDir, now, warn: input.warn }),
         now,
         requiredTokens: input.requiredTokens,
       });
@@ -549,6 +563,11 @@ export function applySeatAvailabilityToHosts<T extends { id: string; healthy: bo
 ): T[] {
   const leased = leasedSeatKeys(leases);
   const liveLeaseCounts = liveLeaseCountsByHost(leases);
+  const cooledDown = readCooledDownHosts({
+    stateDir: seatStore.stateDir ?? resolveInferenceStateDir(),
+    now,
+    warn: seatStore.log,
+  });
   const configById = new Map(hostConfigs.map((host) => [host.id, host]));
   const seatConfig = seatStore.seatConfig ?? readSeatConfig(seatStore.stateDir ?? resolveInferenceStateDir());
   return readings.map((reading) => {
@@ -567,6 +586,7 @@ export function applySeatAvailabilityToHosts<T extends { id: string; healthy: bo
     for (const slot of ladder) {
       if (!merged.healthy) break;
       if (isHostDrained(merged.id, drain, now)) break;
+      if (isHostCoolingDown(merged.id, cooledDown)) break;
       if (!hostFitsContext(merged, requiredTokens)) break;
       if (Number.isInteger(merged.totalSeats) && Number(merged.totalSeats) > 0 && slot.seat > Number(merged.totalSeats)) {
         continue;
@@ -579,7 +599,7 @@ export function applySeatAvailabilityToHosts<T extends { id: string; healthy: bo
     const probeOpen = Number.isFinite(reading.openSeats) ? Math.max(0, reading.openSeats) : 0;
     return {
       ...reading,
-      healthy: Boolean(merged.healthy) && !isHostDrained(merged.id, drain, now),
+      healthy: Boolean(merged.healthy) && !isHostDrained(merged.id, drain, now) && !isHostCoolingDown(merged.id, cooledDown),
       openSeats: merged.healthy ? Math.min(probeOpen, free) : 0,
     };
   });
