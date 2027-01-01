@@ -1081,6 +1081,81 @@ describe("resolveDynamicRoute", () => {
     }
   });
 
+  it("writes grok-pace.json under PAPERCLIP_INFERENCE_STATE_DIR when GROK_PACE_PATH is unset", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dispatch-pace-state-dir-"));
+    const previousPacePath = process.env.GROK_PACE_PATH;
+    delete process.env.GROK_PACE_PATH;
+    try {
+      const policyPath = path.join(dir, "policy.json");
+      const subscriptionsPath = path.join(dir, "subscriptions.json");
+      fs.writeFileSync(
+        policyPath,
+        JSON.stringify({
+          providers: [{ id: "x-ultra", kind: "subscription", botSharePercent: 30, safetyBufferPercent: 10 }],
+          fallbackPrecedence: ["x-ultra"],
+          maxReadingAgeMs: 900_000,
+          maxTokPerSecAgeMs: 300_000,
+          minHighPriorityTokPerSec: 0,
+          localTrajectoryFactor: 1.5,
+          localTurnOverheadTokens: 500,
+          sensitiveLocalBoost: 0,
+          useExtraCredits: true,
+          ignorePace: false,
+          ignoreReserve: false,
+          defaultBotSharePercent: 30,
+          defaultSafetyBufferPercent: 10,
+          defaultExtraCreditsMultiplier: 1,
+          maxTurnBudget: 60,
+          maxRetries: 2,
+          cooldownMs: 60_000,
+          variables: [],
+          effortRules: [],
+        }),
+        { mode: 0o600 },
+      );
+      fs.writeFileSync(
+        subscriptionsPath,
+        JSON.stringify([
+          {
+            id: "x-ultra",
+            readAt: "2026-12-22T19:58:00.000Z",
+            cycleStart: "2026-12-19T20:00:00.000Z",
+            remainingPercent: 80,
+            botUsedPercent: 10,
+          },
+        ]),
+        { mode: 0o600 },
+      );
+
+      const outcome = await resolveDynamicRoute({
+        config: {
+          dynamicRouter: {
+            enabled: true,
+            enforce: false,
+            mode: "smart",
+            policyPath,
+            subscriptionsPath,
+          },
+        },
+        context: { issueId: "issue-pace-state-dir" },
+        now: NOW,
+      });
+      expect(outcome.active).toBe(true);
+      const redirectedPacePath = path.join(stateDir, "grok-pace.json");
+      expect(fs.existsSync(redirectedPacePath)).toBe(true);
+      expect(path.resolve(redirectedPacePath).startsWith(path.resolve("/var/lib/paperclip-inference-state"))).toBe(
+        false,
+      );
+      const parsed = JSON.parse(fs.readFileSync(redirectedPacePath, "utf8")) as Record<string, unknown>;
+      expect(parsed.version).toBe(1);
+      expect(parsed.poolSnapshotReadAt).toBe("2026-12-22T19:58:00.000Z");
+    } finally {
+      if (previousPacePath === undefined) delete process.env.GROK_PACE_PATH;
+      else process.env.GROK_PACE_PATH = previousPacePath;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("skips grok-pace.json writes when a per-agent ignorePace override is active", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dispatch-pace-ignore-"));
     try {

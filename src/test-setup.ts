@@ -4,6 +4,7 @@ import path from "node:path";
 
 const SCRUB_ENV_EXACT = new Set([
   "PAPERCLIP_INFERENCE_STATE_DIR",
+  "GROK_PACE_PATH",
   "PAPERCLIP_ROUTING_POLICY_PATH",
   "PAPERCLIP_CLASSIFICATION_STORE_PATH",
   "PAPERCLIP_ROUTER_DECISION_LOG_PATH",
@@ -49,6 +50,10 @@ if (!process.env.PAPERCLIP_INFERENCE_STATE_DIR) {
     { mode: 0o640 },
   );
   process.env.PAPERCLIP_INFERENCE_STATE_DIR = dir;
+}
+
+if (!process.env.GROK_PACE_PATH && process.env.PAPERCLIP_INFERENCE_STATE_DIR) {
+  process.env.GROK_PACE_PATH = path.join(process.env.PAPERCLIP_INFERENCE_STATE_DIR, "grok-pace.json");
 }
 
 if (!process.env.PAPERCLIP_ROUTER_FLOW_TRACE_PATH) {
