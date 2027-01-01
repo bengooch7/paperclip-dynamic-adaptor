@@ -2061,6 +2061,150 @@ describe("grok_local execute", () => {
       expect(runProcessMock.mock.calls.length).toBe(beforeSpawns);
     });
 
+    describe("supervisor wake after a worker escalation", () => {
+      const issueId = "issue-supervisor-reset";
+      async function setup() {
+        const root = await makeTempRoot();
+        const policyPath = path.join(root, "router-policy.json");
+        await fs.writeFile(policyPath, JSON.stringify({ providers: [], breakerMode: "escalate" }), { mode: 0o600 });
+        const calls: Array<{ url: string; method?: string; body?: string }> = [];
+        const run = (id: string, agentId: string, minute: number): Record<string, unknown> => ({
+          runId: id,
+          contextIssueId: issueId,
+          agentId,
+          status: "failed",
+          errorCode: "empty_success",
+          createdAt: "2026-12-30T06:0" + minute + ":00Z",
+          startedAt: "2026-12-30T06:0" + minute + ":00Z",
+          finishedAt: "2026-12-30T06:0" + minute + ":30Z",
+        });
+        // Two consecutive failures by one worker hit its agent cap.
+        const serverRuns: Array<Record<string, unknown>> = [
+          run("worker-1", "agent-1", 0),
+          run("worker-2", "agent-1", 1),
+        ];
+        // The escalating run finishes after requesting the escalation.
+        serverRuns[1].finishedAt = "2026-12-30T06:04:00Z";
+        const activity: Array<Record<string, unknown>> = [];
+        vi.stubGlobal(
+          "fetch",
+          vi.fn(async (url: string, init?: { method?: string; body?: string }) => {
+            calls.push({ url: String(url), method: init?.method, body: init?.body });
+            if (String(url).endsWith("/runs")) return { ok: true, status: 200, json: async () => serverRuns };
+            if (String(url).includes("/activity")) return { ok: true, status: 200, json: async () => activity };
+            if (String(url).endsWith("/comments") && !init?.method) return { ok: true, status: 200, json: async () => [] };
+            if (String(url).endsWith("/documents") || String(url).endsWith("/interactions")) {
+              return { ok: true, status: 200, json: async () => [] };
+            }
+            if (init?.method === "PATCH") {
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  status: "blocked",
+                  breakerEscalation: { hop: "root", fromAgentId: "supervisor-1", toAgentId: "root-1" },
+                }),
+              };
+            }
+            if (init?.method === "POST") return { ok: true, status: 200, json: async () => ({}) };
+            return { ok: true, status: 200, json: async () => ({ status: "in_progress", executionState: null }) };
+          }),
+        );
+        runProcessMock.mockImplementation(async () => makeSuccessfulRunResult());
+        const escalate = () => {
+          activity.push({
+            id: "escalation-1",
+            action: "issue.breaker_escalated",
+            actorType: "system",
+            entityType: "issue",
+            entityId: issueId,
+            createdAt: "2026-12-30T06:03:00Z",
+            details: { hop: "supervisor", fromAgentId: "agent-1", toAgentId: "supervisor-1" },
+          });
+        };
+        const ctx = async (runId: string, agentId = "supervisor-1") => {
+          const c = await makeCtx(runId, root);
+          c.agent.id = agentId;
+          c.context = { issueId };
+          c.config = {
+            cwd: root,
+            dynamicRouter: {
+              enabled: true,
+              enforce: false,
+              policyPath,
+              classificationsPath: path.join(root, "classifications.json"),
+            },
+            guardrails: {
+              enabled: true,
+              emptySuccessEnabled: true,
+              maxAutomaticRetries: 2,
+              maxCardAutomaticRetries: 4,
+              retryStatePath: path.join(root, "retries"),
+              apiBaseUrl: "http://127.0.0.1:3100",
+            },
+          };
+          return c;
+        };
+        return { calls, serverRuns, escalate, ctx, run };
+      }
+
+      it("spawns grok for the supervisor instead of returning breakerLatched", async () => {
+        const t = await setup();
+        const before = await execute(await t.ctx("supervisor-before"));
+        expect(before.resultJson).toMatchObject({ breakerLatched: true, skippedBeforeSpawn: true });
+        expect(runProcessMock).not.toHaveBeenCalled();
+
+        t.escalate();
+        t.calls.length = 0;
+        const after = await execute(await t.ctx("supervisor-after"));
+        expect(t.calls.some((c) => c.url.includes("/activity"))).toBe(true);
+        expect(runProcessMock).toHaveBeenCalledTimes(1);
+        expect(runProcessMock.mock.calls[0][2]).toBe("grok");
+        expect(after.resultJson?.breakerLatched).not.toBe(true);
+        expect(after.resultJson?.skippedBeforeSpawn).not.toBe(true);
+      });
+
+      it("does not trip the card cap on one supervisor failure after the escalation", async () => {
+        const t = await setup();
+        // Latch the card at its cap with failures from several agents.
+        t.serverRuns.push(
+          t.run("worker-3", "agent-2", 0),
+          t.run("worker-4", "agent-3", 0),
+        );
+        t.escalate();
+
+        // The server may already list the current run; excludeRunId keeps it from counting twice.
+        t.serverRuns.push(t.run("supervisor-run-1", "supervisor-1", 5));
+        const first = await execute(await t.ctx("supervisor-run-1"));
+        expect(runProcessMock).toHaveBeenCalledTimes(1);
+        expect(first.exitCode).toBe(1);
+        expect(first.errorCode).toBe("empty_success");
+        expect(t.calls.some((c) => c.method === "PATCH")).toBe(false);
+        expect(t.calls.some((c) => c.method === "POST" && c.url.endsWith("/comments"))).toBe(false);
+
+        // The supervisor's next wake still spawns, and the third and fourth failures reach the cap.
+        const second = await execute(await t.ctx("supervisor-run-2", "supervisor-2"));
+        expect(second.errorCode).toBe("empty_success");
+        expect(t.calls.some((c) => c.method === "PATCH")).toBe(false);
+        t.serverRuns.push(t.run("supervisor-run-2", "supervisor-2", 6));
+        const third = await execute(await t.ctx("supervisor-run-3", "supervisor-3"));
+        expect(third.errorCode).toBe("empty_success");
+        expect(t.calls.some((c) => c.method === "PATCH")).toBe(false);
+        t.serverRuns.push(t.run("supervisor-run-3", "supervisor-3", 7));
+        await execute(await t.ctx("supervisor-run-4", "supervisor-4"));
+
+        const patches = t.calls.filter((c) => c.method === "PATCH");
+        expect(patches).toHaveLength(1);
+        expect(JSON.parse(String(patches[0].body))).toMatchObject({
+          breakerEscalation: {
+            errorCode: "empty_success",
+            count: 4,
+            failedRunIds: ["supervisor-run-1", "supervisor-run-2", "supervisor-run-3", "supervisor-run-4"],
+          },
+        });
+      });
+    });
+
     it("tags real Grok 1.0.41 max_turns_reached exits and counts them toward retry-cap blocking", async () => {
       const root = await makeTempRoot();
       const retryDir = path.join(root, "retries-mt");

@@ -148,6 +148,7 @@ import {
   hasMaxTurnsReachedEvent,
   TRACKED_BREAKER_ERROR_CODES,
   blockIssueAfterRetryCap,
+  resolveBreakerMode,
   clearIssueLatch,
   createCardProgressTracker,
   createCompactionMonitor,
@@ -1761,6 +1762,13 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
             currentStatus: beforeSnapshot?.status ?? null,
             executionStateStatus: beforeSnapshot?.executionStateStatus ?? null,
             ...(hasServerCredentials ? {} : { statePath: guardrailsConfig.retryStatePath }),
+            breakerMode: resolveBreakerMode({
+              policy: readRouterPolicy(
+                parsedDynamicRouter?.policyPath || path.join(os.homedir(), ".paperclip", "router-policy.json"),
+              ),
+              guardrailsBreakerMode: (config.guardrails as Record<string, unknown> | undefined)?.breakerMode,
+            }),
+            breakerEpochAt: guardrailsConfig.breakerEpochAt,
           }).catch(() => ({
             blocked: false,
             patchStatus: null,
@@ -1769,7 +1777,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
           }));
           await onLog(
             "stderr",
-            `[guardrails] circuit-breaker-blocked issueId=${guardrailIssueId} errorCode=${finalResult.errorCode} count=${count} cardCount=${cardCount} latched=${blockRes.latched ?? false} blocked=${blockRes.blocked} patchStatus=${blockRes.patchStatus ?? "none"}\n`,
+            `[guardrails] circuit-breaker-blocked issueId=${guardrailIssueId} errorCode=${finalResult.errorCode} count=${count} cardCount=${cardCount} latched=${blockRes.latched ?? false} blocked=${blockRes.blocked} patchStatus=${blockRes.patchStatus ?? "none"}${("reason" in blockRes && blockRes.reason) ? ` reason=${blockRes.reason}` : ""}\n`,
           );
         }
         return;

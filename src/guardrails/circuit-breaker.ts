@@ -146,6 +146,8 @@ export interface BlockIssueResult {
   preservedInReview?: boolean;
   preservedPendingStage?: boolean;
   noBlockerCard?: boolean;
+  escalated?: boolean;
+  escalation?: Record<string, unknown>;
   latched?: boolean;
   commentPosted?: boolean;
   reason?: string;
@@ -691,6 +693,22 @@ export function evaluateIssueBreakerFromRuns(input: {
     | { kind: "reset"; ts: number; sortKey: string };
 
   const events: TimelineEvent[] = [];
+  let latestEscalationMs = -Infinity;
+
+  for (const act of Array.isArray(input.activity) ? input.activity : []) {
+    const escalatedByServer =
+      Boolean(act) &&
+      typeof act === "object" &&
+      act.action === "issue.breaker_escalated" &&
+      act.actorType === "system" &&
+      !(expectedIssueId && typeof act.entityId === "string" && act.entityId !== expectedIssueId);
+    if (!escalatedByServer && !isHumanUiReleaseActivity(act, expectedIssueId)) continue;
+    const ts = Date.parse(String(act.createdAt ?? ""));
+    if (!Number.isFinite(ts)) continue;
+    if (hasEpoch && ts < epochMs) continue;
+    events.push({ kind: "reset", ts, sortKey: `a:${String(act.id ?? "")}` });
+    if (escalatedByServer) latestEscalationMs = Math.max(latestEscalationMs, ts);
+  }
 
   for (const run of Array.isArray(input.runs) ? input.runs : []) {
     if (!run || typeof run !== "object") continue;
@@ -706,19 +724,25 @@ export function evaluateIssueBreakerFromRuns(input: {
       continue;
     }
 
+    // The run that requests an escalation finishes after it. Use the start time, as the server
+    // (routes/issues.js:5186-5188) and collectBreakerFailedRunIds do, so that failure is cleared too.
+    const failure = typeof run.errorCode === "string" ? run.errorCode.trim() : "";
+    const started = Date.parse(String(run.startedAt ?? run.createdAt ?? ""));
+    if (
+      !(input.excludeRunId && rid === input.excludeRunId) &&
+      isTerminalRunStatus(run.status) &&
+      TRACKED_BREAKER_ERROR_CODES.has(failure) &&
+      Number.isFinite(started) &&
+      started < latestEscalationMs
+    ) {
+      continue;
+    }
+
     if (isTerminalRunStatus(run.status)) {
       events.push({ kind: "run", ts, sortKey: String(rid ?? ""), run });
     } else if (run.retriedBy?.kind === "person") {
       events.push({ kind: "reset", ts, sortKey: `p:${String(rid ?? "")}` });
     }
-  }
-
-  for (const act of Array.isArray(input.activity) ? input.activity : []) {
-    if (!isHumanUiReleaseActivity(act, expectedIssueId)) continue;
-    const ts = Date.parse(String(act.createdAt ?? ""));
-    if (!Number.isFinite(ts)) continue;
-    if (hasEpoch && ts < epochMs) continue;
-    events.push({ kind: "reset", ts, sortKey: `a:${String(act.id ?? "")}` });
   }
 
   events.sort((a, b) => {
@@ -945,9 +969,174 @@ function issueHasRealBlockerCard(issue: Record<string, unknown> | null | undefin
 }
 
 /**
- * After hitting the retry cap, record the local breaker latch, optionally block the
- * issue only when it already has a real unresolved blocker card (never setting blocked
- * without a blocker card), and post a [lead-alert] comment.
+ * breakerMode gate (S6 build, adaptor-completion-spec.md): "legacy" keeps the pre-#29 trip
+ * behavior, "escalate" sends the server breakerEscalation handoff. Default "legacy".
+ * The router policy sets a fleet-wide breakerMode. S6 reads guardrails.breakerMode from each
+ * agent's adapter config. Precedence: policy breakerMode, then guardrails.breakerMode,
+ * then "legacy".
+ */
+export type BreakerMode = "legacy" | "escalate";
+export const DEFAULT_BREAKER_MODE: BreakerMode = "legacy";
+
+function asMode(value: unknown): BreakerMode | null {
+  return value === "escalate" || value === "legacy" ? value : null;
+}
+
+export function resolveBreakerMode(input: {
+  policy?: unknown;
+  guardrailsBreakerMode?: unknown;
+}): BreakerMode {
+  const policy =
+    input.policy && typeof input.policy === "object" && !Array.isArray(input.policy)
+      ? (input.policy as Record<string, unknown>)
+      : null;
+  return asMode(policy?.breakerMode) ?? asMode(input.guardrailsBreakerMode) ?? DEFAULT_BREAKER_MODE;
+}
+
+function activityMs(value: unknown): number {
+  const ms = Date.parse(String(value ?? ""));
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+/** Mirror of the server's isHumanCycleReleaseActivity (services/routable-blocked.js:79). */
+function isServerHumanCycleRelease(act: ServerIssueActivityRecord, issueId: string): boolean {
+  if (!act || typeof act !== "object" || act.actorType !== "user") return false;
+  if (typeof act.entityId === "string" && act.entityId !== issueId) return false;
+  if (act.action === "issue.comment_added" || act.action === "issue.gf_breaker_hold_released") return true;
+  if (act.action === "issue.updated") {
+    const details = act.details && typeof act.details === "object" ? act.details : null;
+    const changes =
+      details?.changes && typeof details.changes === "object" ? (details.changes as Record<string, unknown>) : null;
+    return Boolean(changes?.status !== undefined || changes?.assigneeAgentId !== undefined);
+  }
+  return false;
+}
+
+function cycleBounds(
+  activity: ServerIssueActivityRecord[] | null,
+  runs: ServerIssueRunRecord[] | null,
+  issueId: string,
+  epochMs: number,
+): { cycleStartMs: number; hops: string[] } {
+  let lastHumanMs = 0;
+  for (const act of Array.isArray(activity) ? activity : []) {
+    if (isServerHumanCycleRelease(act, issueId)) lastHumanMs = Math.max(lastHumanMs, activityMs(act.createdAt));
+  }
+  for (const run of Array.isArray(runs) ? runs : []) {
+    if (run?.retriedBy?.kind === "person") {
+      lastHumanMs = Math.max(lastHumanMs, activityMs(run.createdAt ?? run.startedAt));
+    }
+  }
+  const cycleStartMs = Math.max(Number.isFinite(epochMs) ? epochMs : 0, lastHumanMs);
+  const hops = (Array.isArray(activity) ? activity : [])
+    .filter(
+      (act) =>
+        act?.action === "issue.breaker_escalated" &&
+        act.actorType === "system" &&
+        activityMs(act.createdAt) >= cycleStartMs,
+    )
+    .sort((a, b) => activityMs(a.createdAt) - activityMs(b.createdAt))
+    .map((act) => String((act.details && typeof act.details === "object" ? act.details.hop : "") ?? ""));
+  return { cycleStartMs, hops };
+}
+
+/**
+ * Start of the server's current counting window: max(cycle start, latest issue.breaker_escalated
+ * in the cycle). routes/issues.js:5099-5108.
+ */
+function breakerCountWindowStartMs(cycleStartMs: number, activity: ServerIssueActivityRecord[] | null, issueId: string): number {
+  let lastEscalationMs = 0;
+  for (const act of Array.isArray(activity) ? activity : []) {
+    if (act?.action !== "issue.breaker_escalated" || act.actorType !== "system") continue;
+    if (typeof act.entityId === "string" && act.entityId !== issueId) continue;
+    const ms = activityMs(act.createdAt);
+    if (ms >= cycleStartMs) lastEscalationMs = Math.max(lastEscalationMs, ms);
+  }
+  return Math.max(cycleStartMs, lastEscalationMs);
+}
+
+/**
+ * Collect the failed run ids the server recounts for breakerEscalation.
+ * The server requires every id to belong to this issue, fall in the current cycle, and carry a
+ * tracked breaker errorCode (the in-flight calling run excepted). Agent cap: every id is the
+ * caller's and there are at least 2 of them. Card cap: at least 4 ids. Prefer the caller's own
+ * failures; widen to the whole card only when the caller alone is under the agent cap.
+ * The window starts at the latest issue.breaker_escalated (routes/issues.js:5108), so a run
+ * from before the last escalation is never sent (routes/issues.js:5187-5188, 422 stale_failed_run).
+ */
+async function collectBreakerFailedRunIds(input: {
+  issueId: string;
+  agentId: string | null;
+  runId: string | null;
+  runs: ServerIssueRunRecord[] | null;
+  windowStartMs: number;
+}): Promise<string[]> {
+  const { issueId, agentId, runId, runs } = input;
+  const own: string[] = [];
+  const card: string[] = [];
+  for (const run of Array.isArray(runs) ? runs : []) {
+    if (!run || typeof run !== "object") continue;
+    const rid = run.runId ?? run.id ?? null;
+    if (!rid || rid === runId) continue;
+    if (run.contextIssueId && run.contextIssueId !== issueId) continue;
+    const err = typeof run.errorCode === "string" ? run.errorCode.trim() : "";
+    if (!err || !TRACKED_BREAKER_ERROR_CODES.has(err)) continue;
+    const ts = Date.parse(String(run.startedAt ?? run.createdAt ?? ""));
+    if (Number.isFinite(ts) && ts < input.windowStartMs) continue;
+    if (!card.includes(rid)) card.push(rid);
+    if (agentId && run.agentId === agentId && !own.includes(rid)) own.push(rid);
+  }
+  if (runId) {
+    own.push(runId);
+    card.push(runId);
+  }
+  if (own.length >= 2) return own;
+  if (card.length >= 4) return card;
+  return own.length > 0 ? own : card;
+}
+
+async function fetchFullIssueActivity(input: {
+  fetchImpl: FetchLike;
+  base: string;
+  authToken: string;
+  issueId: string;
+}): Promise<ServerIssueActivityRecord[] | null> {
+  // No view=recent: that view returns only the latest 50 entries (routes/activity.js:321).
+  try {
+    const res = await input.fetchImpl(input.base + "/api/issues/" + encodeURIComponent(input.issueId) + "/activity", {
+      headers: { Authorization: "Bearer " + input.authToken },
+      signal: AbortSignal.timeout(PAPERCLIP_FETCH_TIMEOUT_MS),
+    });
+    if (!res?.ok || typeof res.json !== "function") return null;
+    const raw = (await res.json()) as unknown;
+    return Array.isArray(raw) ? (raw as ServerIssueActivityRecord[]) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function callerIsRootAgent(input: { fetchImpl: FetchLike; base: string; authToken: string }): Promise<boolean> {
+  try {
+    const res = await input.fetchImpl(input.base + "/api/agents/me", {
+      headers: { Authorization: "Bearer " + input.authToken },
+      signal: AbortSignal.timeout(PAPERCLIP_FETCH_TIMEOUT_MS),
+    });
+    if (!res?.ok || typeof res.json !== "function") return false;
+    const me = (await res.json()) as Record<string, unknown> | null;
+    return String(me?.role ?? "").toLowerCase() === "ceo";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * After hitting the retry cap, record the local breaker latch and post a [lead-alert] comment.
+ * breakerMode "legacy" (default): identical to main 96456ba4. A card with a real blocker is set
+ * to blocked with an unblockDescriptor; a card without one is latched and alerted, not blocked.
+ * breakerMode "escalate": a card without an open blocker (and not a chat conversation) is handed
+ * to the failing agent's supervisor through the server's breakerEscalation route (Handbook
+ * section 7.2). When that handoff is the lead hop, the server wakes nobody, so the [lead-alert]
+ * comment is posted before the PATCH, while this run can still write to the card.
  */
 export async function blockIssueAfterRetryCap(input: {
   apiBaseUrl: string;
@@ -962,6 +1151,8 @@ export async function blockIssueAfterRetryCap(input: {
   executionStateStatus?: string | null;
   statePath?: string;
   hasRealBlocker?: boolean;
+  breakerMode?: BreakerMode;
+  breakerEpochAt?: string | null;
   fetchImpl?: FetchLike;
 }): Promise<BlockIssueResult> {
   const {
@@ -978,6 +1169,7 @@ export async function blockIssueAfterRetryCap(input: {
     statePath,
     hasRealBlocker,
   } = input;
+  const escalateMode = input.breakerMode === "escalate";
   const fetchImpl = input.fetchImpl ?? (globalThis.fetch as FetchLike | undefined);
   let latched = false;
   if (statePath) {
@@ -1010,6 +1202,7 @@ export async function blockIssueAfterRetryCap(input: {
     let status = currentStatus;
     let execStateStatus = executionStateStatus;
     let hasBlockerCard = hasRealBlocker;
+    let isConversation = false;
     if (!status || hasBlockerCard === undefined) {
       const getRes = await fetchImpl(`${base}/api/issues/${encodeURIComponent(issueId)}`, {
         headers: { Authorization: `Bearer ${authToken}` },
@@ -1026,18 +1219,134 @@ export async function blockIssueAfterRetryCap(input: {
         if (hasBlockerCard === undefined) {
           hasBlockerCard = issueHasRealBlockerCard(issue);
         }
+        isConversation = Boolean(issue?.conversationAgentId);
       }
     }
 
     const isInReview = String(status || "").toLowerCase() === "in_review";
     const hasPendingStage = String(execStateStatus || "").toLowerCase() === "pending";
     const noBlockerCard = hasBlockerCard !== true;
-    const skipPatch = isInReview || hasPendingStage || noBlockerCard;
+    const skipPatch = escalateMode
+      ? isInReview || hasPendingStage
+      : isInReview || hasPendingStage || noBlockerCard;
     let blocked = false;
+    let escalated = false;
+    let escalationRecord: Record<string, unknown> | null = null;
+    let escalationTrace: string | undefined;
     let patchStatus: number | null = null;
     let patchError: string | null = null;
+    let leadHopAlertPosted = false;
+    const escalate = escalateMode && !skipPatch && noBlockerCard && !isConversation;
 
-    if (!skipPatch) {
+    const readError = async (res: { json?: () => Promise<unknown>; text?: () => Promise<string> } | null | undefined) => {
+      let extracted = "";
+      try {
+        if (typeof res?.json === "function") {
+          const errBody = (await res.json()) as Record<string, unknown> | null;
+          extracted =
+            typeof errBody?.error === "string"
+              ? errBody.error
+              : typeof errBody?.message === "string"
+                ? errBody.message
+                : errBody != null
+                  ? JSON.stringify(errBody)
+                  : "";
+        } else if (typeof res?.text === "function") {
+          extracted = await res.text();
+        }
+      } catch {
+        try {
+          if (typeof res?.text === "function") extracted = await res.text();
+        } catch {
+          extracted = "";
+        }
+      }
+      const trimmed = String(extracted || "").trim();
+      return trimmed ? trimmed.slice(0, 240) : null;
+    };
+
+    const postComment = async (body: string) =>
+      fetchImpl(`${base}/api/issues/${encodeURIComponent(issueId)}/comments`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ body }),
+        signal: AbortSignal.timeout(PAPERCLIP_FETCH_TIMEOUT_MS),
+      });
+
+    const metaPartsFor = (isBlocked: boolean) =>
+      [
+        `agentId=${agentId ?? "unknown"}`,
+        `errorCode=${errorCode}`,
+        `count=${count}`,
+        `blocked=${isBlocked}`,
+        `latched=${latched}`,
+        ...(runId ? [`runId=${runId}`] : []),
+      ].join(" ");
+
+    if (escalate) {
+      const activity = await fetchFullIssueActivity({ fetchImpl, base, authToken, issueId });
+      const runs = await fetchIssueRunsSnapshot({ apiBaseUrl: base, authToken, issueId, fetchImpl }).catch(() => null);
+      const epochRaw = input.breakerEpochAt === undefined ? DEFAULT_BREAKER_EPOCH_AT : input.breakerEpochAt;
+      const parsedEpoch = typeof epochRaw === "string" ? Date.parse(epochRaw) : NaN;
+      const epochMs = Number.isFinite(parsedEpoch) ? parsedEpoch : 0;
+      const { cycleStartMs, hops } = cycleBounds(activity, runs, issueId, epochMs);
+      const isRoot = await callerIsRootAgent({ fetchImpl, base, authToken });
+      // resolveBreakerEscalationPlan (services/routable-blocked.js:118-119): the lead hop is
+      // taken when the failing agent is the root, or when the cycle already had a root or lead hop.
+      const leadHop = isRoot || hops.includes("root") || hops.includes("lead");
+      if (leadHop) {
+        // Posted before the PATCH: after a successful escalation the outgoing run is fenced
+        // from comments (routes/issues.js:3944-3945 -> :5009, 403 issue_breaker_escalated).
+        const alertRes = await postComment(
+          "[lead-alert] Circuit breaker tripped for " + (agentName || "agent") + " (" + metaPartsFor(true) + "): " + count + " automatic failures with errorCode=" + errorCode + ". Server breaker escalation reaches the lead hop; the card stays with the root agent and no agent is woken; lead intervention required.",
+        ).catch(() => null);
+        leadHopAlertPosted = Boolean(alertRes?.ok);
+      }
+      const failedRunIds = await collectBreakerFailedRunIds({
+        issueId,
+        agentId,
+        runId,
+        runs,
+        windowStartMs: breakerCountWindowStartMs(cycleStartMs, activity, issueId),
+      });
+      const patchRes = await fetchImpl(`${base}/api/issues/${encodeURIComponent(issueId)}`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          breakerEscalation: {
+            errorCode,
+            count: Number.isInteger(count) && count >= 1 ? count : 1,
+            failedRunIds,
+          },
+        }),
+        signal: AbortSignal.timeout(PAPERCLIP_FETCH_TIMEOUT_MS),
+      });
+      patchStatus = typeof patchRes?.status === "number" ? patchRes.status : null;
+      if (patchRes?.ok) {
+        try {
+          const okBody = typeof patchRes?.json === "function" ? ((await patchRes.json()) as Record<string, unknown> | null) : null;
+          const rec = okBody?.breakerEscalation;
+          escalationRecord = rec && typeof rec === "object" && !Array.isArray(rec) ? (rec as Record<string, unknown>) : null;
+        } catch {
+          escalationRecord = null;
+        }
+        // Paperclip 2026.1202.0 returns the applied escalation record in breakerEscalation
+        // (routes/issues.js:5330; repeats at :5029 and :5312). A 200 without it is not an escalation.
+        escalated = escalationRecord !== null;
+        if (escalated) {
+          escalationTrace = "breaker_escalated";
+        } else {
+          escalationTrace = "breaker_escalation_rejected_http_" + String(patchStatus ?? "unknown");
+          patchError = "response did not contain a breakerEscalation record";
+        }
+      } else {
+        escalationTrace = "breaker_escalation_rejected_http_" + String(patchStatus ?? "unknown");
+        patchError = await readError(patchRes);
+      }
+      blocked = escalated;
+    } else if (!skipPatch && !noBlockerCard) {
+      // Only a card with an open blocker gets the ordinary blocked PATCH. A card without one,
+      // including a chat conversation, keeps the legacy latch and [lead-alert] in both modes.
       const action =
         `Circuit breaker tripped for ${agentName || "agent"} after ${count} automatic failures (${errorCode}). Wait for lead review and remediation before resuming.`.slice(
           0,
@@ -1054,59 +1363,29 @@ export async function blockIssueAfterRetryCap(input: {
       });
       patchStatus = typeof patchRes?.status === "number" ? patchRes.status : null;
       blocked = Boolean(patchRes?.ok);
-      if (!blocked) {
-        let extracted = "";
-        try {
-          if (typeof patchRes?.json === "function") {
-            const errBody = (await patchRes.json()) as Record<string, unknown> | null;
-            extracted =
-              typeof errBody?.error === "string"
-                ? errBody.error
-                : typeof errBody?.message === "string"
-                  ? errBody.message
-                  : errBody != null
-                    ? JSON.stringify(errBody)
-                    : "";
-          } else if (typeof patchRes?.text === "function") {
-            extracted = await patchRes.text();
-          }
-        } catch {
-          try {
-            if (typeof patchRes?.text === "function") extracted = await patchRes.text();
-          } catch {
-            extracted = "";
-          }
-        }
-        const trimmed = String(extracted || "").trim();
-        patchError = trimmed ? trimmed.slice(0, 240) : null;
-      }
+      if (!blocked) patchError = await readError(patchRes);
     }
 
-    const metaParts = [
-      `agentId=${agentId ?? "unknown"}`,
-      `errorCode=${errorCode}`,
-      `count=${count}`,
-      `blocked=${blocked}`,
-      `latched=${latched}`,
-      ...(runId ? [`runId=${runId}`] : []),
-    ].join(" ");
+    const metaParts = metaPartsFor(blocked);
 
     const body = isInReview
       ? `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Card remains in_review; lead intervention required.`
       : hasPendingStage
         ? `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Card has an active pending execution stage (status=${status}); skipping PATCH blocked to avoid stage conflict; lead intervention required.`
-        : noBlockerCard
+        : noBlockerCard && (!escalateMode || isConversation)
           ? `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Card latched against automatic wakes without setting status=blocked (no real blocker card). To release and run the agent from the Paperclip UI: post a comment on this card (or reassign / change status, or click Retry if shown); automatic wakes stay suppressed until a human board action clears the latch.`
+            : noBlockerCard
+              ? escalated
+                ? ""
+                : "[lead-alert] Circuit breaker tripped for " + (agentName || "agent") + " (" + metaParts + "): " + count + " automatic failures with errorCode=" + errorCode + ". Attempted the server breaker escalation to the failing agent's supervisor (no real blocker card) but Paperclip returned HTTP " + (patchStatus ?? "unknown") + (patchError ? " (detail: " + patchError + ")" : "") + "; the card was not blocked or held; automatic wakes are still skipped by the adaptor latch; lead intervention required immediately."
           : blocked
             ? `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Card set to blocked (unblockDescriptor attached) so it is not re-woken; lead review required.`
             : `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Attempted to set card to blocked but Paperclip returned HTTP ${patchStatus ?? "unknown"}${patchError ? ` (detail: ${patchError})` : ""}; lead intervention required immediately.`;
 
-    const commentRes = await fetchImpl(`${base}/api/issues/${encodeURIComponent(issueId)}/comments`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ body }),
-      signal: AbortSignal.timeout(PAPERCLIP_FETCH_TIMEOUT_MS),
-    });
+    // A successful escalation already posts the server's one evidence comment, and the
+    // outgoing run is fenced from further writes on the card (403 issue_breaker_escalated).
+    // The lead-hop alert, when needed, was posted before the PATCH.
+    const commentRes = body === "" ? (leadHopAlertPosted ? { ok: true } : null) : await postComment(body);
 
     return {
       blocked,
@@ -1116,6 +1395,9 @@ export async function blockIssueAfterRetryCap(input: {
       preservedPendingStage: hasPendingStage,
       noBlockerCard,
       latched,
+      ...(escalate ? { escalated } : {}),
+      ...(escalationRecord ? { escalation: escalationRecord } : {}),
+      ...(escalationTrace ? { reason: escalationTrace } : {}),
       commentPosted: Boolean(commentRes?.ok),
     };
   } catch (err) {
