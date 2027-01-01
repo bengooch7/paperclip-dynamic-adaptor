@@ -18,6 +18,7 @@ import {
 } from "./flow-trace.js";
 import { resolveInferenceStateDir } from "./inference-state.js";
 import { readSeatConfig, seatCountFor } from "./seat-config.js";
+import { checkSeatDrift } from "../pool-usage/seat-drift.js";
 import {
   applySeatAvailabilityToHosts,
   logResolvedSeatStoreOnce,
@@ -798,6 +799,14 @@ export async function resolveDynamicRoute(input: {
         tier: resolveHostTier(lease.host, rankedHost?.contextCap ?? target?.contextCap),
       };
       emitSeatLeaseTrace({ ...leaseTrace, action: "acquire", reason: "ranked-ladder" });
+      if (target?.endpoint) {
+        void checkSeatDrift({
+          baseUrl: target.endpoint,
+          fetchImpl: input.fetchImpl as
+            | ((url: string, init?: { headers?: Record<string, string>; signal?: AbortSignal }) => Promise<{ ok: boolean; status: number }>)
+            | undefined,
+        }).catch(() => {});
+      }
       const releaseLease = async () => {
         await releaseSeatLease({
           host: lease.host,

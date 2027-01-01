@@ -193,6 +193,7 @@ import {
   releaseHeldSeatLease,
 } from "../router/context-escalation.js";
 import { resolveInferenceStateDir } from "../router/inference-state.js";
+import { checkSeatDrift } from "../pool-usage/index.js";
 import type { ProviderEvaluation } from "../router/types.js";
 import { releaseSeatLease, releaseSeatLeaseSync, type SeatLease } from "../router/occupancy.js";
 import { createLeaseSignalGuard } from "./lease-signal.js";
@@ -535,6 +536,12 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
   const permissionMode = asString(config.permissionMode, "").trim();
   let reasoningEffort = asString(config.reasoningEffort, "").trim();
   let maxTurns = asNumber(config.maxTurns, 0);
+  await checkSeatDrift({
+    config: {
+      alwaysApprove: config.alwaysApprove,
+      disableWebSearch: config.disableWebSearch,
+    },
+  });
   const alwaysApprove = asBoolean(config.alwaysApprove, true);
   const disableWebSearch = asBoolean(config.disableWebSearch, true);
   const guardrailsConfig = parseGuardrailsConfig(config.guardrails);

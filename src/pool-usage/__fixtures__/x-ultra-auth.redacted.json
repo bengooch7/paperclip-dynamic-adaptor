@@ -1,0 +1,12 @@
+{
+  "credential_pool": {
+    "xai-oauth": [
+      {
+        "id": "fixture-login",
+        "label": "bengooch7-grok-oauth",
+        "access_token": "REDACTED_ACCESS_TOKEN",
+        "refresh_token": "REDACTED_REFRESH_TOKEN"
+      }
+    ]
+  }
+}
