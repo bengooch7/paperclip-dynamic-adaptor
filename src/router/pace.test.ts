@@ -126,6 +126,19 @@ describe("grok-pace.json export", () => {
     expect(JSON.parse(fs.readFileSync(pacePath, "utf8")).readAt).toBe("2026-12-26T12:00:08.000Z");
   });
 
+  it("throws when Vitest tries to write the live grok-pace path", () => {
+    expect(process.env.VITEST).toBeTruthy();
+    expect(() =>
+      exportGrokPaceSnapshot({
+        paceMultiplier: 1,
+        reason: "ignore-pace",
+        readAt: "2026-12-26T12:00:00.000Z",
+        poolSnapshotReadAt: "2026-12-26T11:59:00.000Z",
+        filePath: "/var/lib/paperclip-inference-state/grok-pace.json",
+      }),
+    ).toThrow(/live inference state/);
+  });
+
   it("honors GROK_PACE_PATH override", () => {
     const override = path.join(dir, "custom-pace.json");
     process.env.GROK_PACE_PATH = override;

@@ -46,7 +46,27 @@ export function drainHostsPath(stateDir = resolveInferenceStateDir()): string {
 
 export function resolveGrokPacePath(env: NodeJS.ProcessEnv = process.env): string {
   const override = typeof env.GROK_PACE_PATH === "string" ? env.GROK_PACE_PATH.trim() : "";
-  return override || DEFAULT_GROK_PACE_PATH;
+  if (override) return override;
+  // Follow PAPERCLIP_INFERENCE_STATE_DIR so tests/e2e that redirect the state dir
+  // cannot fall through to the live /var/lib/paperclip-inference-state/grok-pace.json.
+  return path.join(resolveInferenceStateDir(env), GROK_PACE_FILE_NAME);
+}
+
+function isSameOrChildPath(parentDir: string, candidatePath: string): boolean {
+  const parent = path.resolve(parentDir);
+  const candidate = path.resolve(candidatePath);
+  const rel = path.relative(parent, candidate);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+/** When Vitest is running, refuse any write under the live inference-state directory. */
+export function assertVitestDoesNotWriteLiveInferenceState(targetPath: string): void {
+  if (!process.env.VITEST) return;
+  if (isSameOrChildPath(DEFAULT_INFERENCE_STATE_DIR, targetPath)) {
+    throw new Error(
+      `Refusing to write live inference state from tests: ${path.resolve(targetPath)}`,
+    );
+  }
 }
 
 export function tryChmod(targetPath: string, mode: number): void {
@@ -58,6 +78,7 @@ export function tryChmod(targetPath: string, mode: number): void {
 }
 
 export function ensureStateDir(stateDir: string): void {
+  assertVitestDoesNotWriteLiveInferenceState(stateDir);
   // Create missing directories only. Never chmod an existing stateDir: provisioning
   // owns setgid bits and default ACLs on /var/lib/paperclip-inference-state.
   mkdirSync(stateDir, { recursive: true });
