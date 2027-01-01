@@ -387,6 +387,44 @@ describe("refresh loop, atomic write, and shadow switch", () => {
     expect(written.ledgers["x-ultra"].billingPercent).toBe(15);
   });
 
+  it("live mode leaves an unparsable state file unchanged", async () => {
+    const dir = scratch();
+    const statePath = path.join(dir, "pool-cap-state.json");
+    const shadowPath = path.join(dir, "pool-cap-state.shadow.json");
+    fs.writeFileSync(statePath, "{not json");
+    const before = fs.readFileSync(statePath);
+    const loop = createRefreshLoop({
+      config: loadPoolUsageConfig({}, { shadow: false, statePath, shadowPath }),
+      providers: [okProvider(15)],
+      log: () => {},
+    });
+    const result = await loop.tick();
+    expect(result.reason).toBe("state-unreadable");
+    expect(result.wrotePath).toBeNull();
+    expect(fs.readFileSync(statePath).equals(before)).toBe(true);
+  });
+
+  it("shadow mode writes nothing and logs no diffs when the live state file is unparsable", async () => {
+    const dir = scratch();
+    const statePath = path.join(dir, "pool-cap-state.json");
+    const shadowPath = path.join(dir, "pool-cap-state.shadow.json");
+    fs.writeFileSync(statePath, "{not json");
+    const before = fs.readFileSync(statePath);
+    const logs: string[] = [];
+    const loop = createRefreshLoop({
+      config: loadPoolUsageConfig({}, { shadow: true, statePath, shadowPath }),
+      providers: [okProvider(15)],
+      log: (message) => logs.push(message),
+    });
+    const result = await loop.tick();
+    expect(result.reason).toBe("state-unreadable");
+    expect(result.wrotePath).toBeNull();
+    expect(result.diffs).toEqual([]);
+    expect(fs.existsSync(shadowPath)).toBe(false);
+    expect(fs.readFileSync(statePath).equals(before)).toBe(true);
+    expect(logs.some((line) => line.includes("pool-usage shadow diff"))).toBe(false);
+  });
+
   it("read-modify-write keeps lastGood fields from the ledger, not the legacy top-level pair", () => {
     const saved = {
       billingLastGoodPercent: 99,

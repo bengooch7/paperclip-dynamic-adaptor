@@ -15,6 +15,7 @@ import {
   mergeOwnedBillingFields,
   readLastGoodFromState,
   readStateFile,
+  readStateFileResult,
   writeOwnedBillingState,
 } from "./state.js";
 import type { PoolUsageConfig, PoolUsageFetchResult, PoolUsageProvider } from "./types.js";
@@ -131,7 +132,20 @@ export function createRefreshLoop(options: RefreshLoopOptions = {}): RefreshLoop
         };
       }
 
-      const live = readStateFile(config.statePath);
+      const liveRead = readStateFileResult(config.statePath);
+      if (liveRead.status === "unreadable") {
+        consecutiveFailures += 1;
+        log(`pool-usage refresh skipped: ${config.statePath} exists but cannot be parsed`);
+        return {
+          skipped: false,
+          reason: "state-unreadable",
+          results,
+          wrotePath: null,
+          diffs: [],
+          nextDelayMs: nextBackoffMs(consecutiveFailures, config.intervalMs, config.backoffCapMs),
+        };
+      }
+      const live = liveRead.status === "ok" ? liveRead.value : null;
       const fields = billingFieldsFromFetch(primary, live, DEFAULT_BILLING_POOL, now().toISOString());
       const merged = mergeOwnedBillingFields(live, fields, DEFAULT_BILLING_POOL);
       const target = outputPathFor(config);

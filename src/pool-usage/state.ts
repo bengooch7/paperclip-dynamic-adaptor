@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { grokBuildProductPercent } from "./parse-billing.js";
-import { tryReadJson, writeFileAtomic } from "./atomic-write.js";
+import { readJsonFile, tryReadJson, type JsonReadResult, writeFileAtomic } from "./atomic-write.js";
 import type { PoolUsageFetchResult, PoolUsageLastGood, PoolUsageProduct } from "./types.js";
 
 export const DEFAULT_BILLING_POOL = "x-ultra";
@@ -264,4 +264,8 @@ export function writeOwnedBillingState(filePath: string, merged: Record<string, 
 
 export function readStateFile(filePath: string): unknown | null {
   return tryReadJson(filePath);
+}
+
+export function readStateFileResult(filePath: string): JsonReadResult {
+  return readJsonFile(filePath);
 }

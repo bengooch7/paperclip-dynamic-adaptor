@@ -100,11 +100,28 @@ export function writeFileAtomic(targetPath: string, data: string, mode = 0o600):
   return realTarget;
 }
 
-export function tryReadJson(filePath: string): unknown | null {
+export type JsonReadResult =
+  | { status: "missing" }
+  | { status: "unreadable" }
+  | { status: "ok"; value: unknown };
+
+/** Distinguish a missing state file from one that exists but cannot be parsed. */
+export function readJsonFile(filePath: string): JsonReadResult {
+  let raw: string;
   try {
-    return JSON.parse(readFileSync(resolveWriteTarget(filePath), "utf8"));
+    raw = readFileSync(resolveWriteTarget(filePath), "utf8");
   } catch (err) {
-    if (errnoCode(err) === "ENOENT") return null;
-    return null;
+    if (errnoCode(err) === "ENOENT") return { status: "missing" };
+    return { status: "unreadable" };
   }
+  try {
+    return { status: "ok", value: JSON.parse(raw) };
+  } catch {
+    return { status: "unreadable" };
+  }
+}
+
+export function tryReadJson(filePath: string): unknown | null {
+  const read = readJsonFile(filePath);
+  return read.status === "ok" ? read.value : null;
 }
