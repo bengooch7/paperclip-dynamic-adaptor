@@ -29,6 +29,7 @@ import {
   type SeatSlot,
 } from "./local-seat.js";
 import { extractIssueMetadataFromContext } from "./issue-metadata.js";
+import { hostMeetsContextFloor, matchPlanningModeRule } from "./planning-mode.js";
 import { readOccupancy, releaseSeatLease, type SeatLease } from "./occupancy.js";
 import { exportGrokPaceSnapshot } from "./pace.js";
 import { collectSnapshot, readPrivateFile, readRouterPolicy, type LocalHostTarget } from "./probes.js";
@@ -90,6 +91,8 @@ export type DynamicRouteOutcome =
       commandOverride?: string;
       modelOverride?: string;
       turnBudgetOverride?: number;
+      /** True when turnBudgetOverride is an exact planning-mode budget that may raise config.maxTurns. */
+      turnBudgetExact?: boolean;
       effortOverride?: EffortLevel;
       envOverrides?: Record<string, string>;
       secretEnvOverrides?: Record<string, string>;
@@ -535,12 +538,16 @@ export async function resolveDynamicRoute(input: {
     inputPrevFailures ?? 0,
     retrySummary.cardFailures,
   );
+  const planningRule = matchPlanningModeRule(policy, input.agentId, safeContext);
+  const planningTurnBudget = planningRule?.turnBudget;
+  const planningContextFloor = planningRule?.minLocalContextTokens;
   const job = {
     id: jobId,
     mode: parsed.mode,
     retryCount,
     previousFailures,
     ...(routingFailures > 0 ? { routingFailures } : {}),
+    ...(planningTurnBudget !== undefined ? { turnBudget: planningTurnBudget } : {}),
     overrides: parsed.overrides,
   };
   const profile = resolveJobProfile(job, classification, {
@@ -564,6 +571,22 @@ export async function resolveDynamicRoute(input: {
   }
 
   let decision = route(job, snapshot, policy, now, classification);
+  const planningUnfilteredWasLocal = decision.kind === "run" && decision.providerKind === "local";
+  const seatRequiredTokens =
+    planningContextFloor !== undefined ? Math.max(requiredTokens, planningContextFloor) : requiredTokens;
+  if (planningContextFloor !== undefined) {
+    // Planning rule: a local route may only use seats at or above the context floor.
+    const belowFloor = (host: { id: string; contextCap?: number }) => {
+      const configured = parsed.localHosts?.find((h) => h.id === host.id);
+      return !hostMeetsContextFloor({ id: host.id, contextCap: configured?.contextCap ?? host.contextCap }, planningContextFloor);
+    };
+    snapshot.localHosts = snapshot.localHosts.map((host) =>
+      belowFloor(host) ? { ...host, openSeats: 0 } : host,
+    );
+    if (planningUnfilteredWasLocal) {
+      decision = route(job, snapshot, policy, now, classification);
+    }
+  }
   exportPrimaryGrokPaceSnapshot({
     decision,
     snapshot,
@@ -587,7 +610,11 @@ export async function resolveDynamicRoute(input: {
       id: reading.id,
       healthy: reading.healthy && configured?.healthy !== false,
       seats: seatsByHost.get(reading.id) ?? seatCountFor(seatConfig, reading.id, { log: logSeatFallbackOnce }),
-      contextCap: configured?.contextCap ?? reading.contextCap,
+      contextCap:
+        planningContextFloor !== undefined &&
+        hostMeetsContextFloor({ id: reading.id, contextCap: configured?.contextCap ?? reading.contextCap }, planningContextFloor)
+          ? Math.max(Number(configured?.contextCap ?? reading.contextCap) || 0, planningContextFloor)
+          : configured?.contextCap ?? reading.contextCap,
       totalSeats: reading.totalSeats,
       openSeats: reading.openSeats,
       model: reading.model,
@@ -610,7 +637,7 @@ export async function resolveDynamicRoute(input: {
       issueTitle: issueMetadata.issueTitle,
       projectName: issueMetadata.projectName,
       model: decision.selectedModel,
-      requiredTokens,
+      requiredTokens: seatRequiredTokens,
       now,
       stateDir,
     });
@@ -632,6 +659,30 @@ export async function resolveDynamicRoute(input: {
         fallbackPrecedence,
       });
     }
+  }
+
+  if (
+    planningContextFloor !== undefined &&
+    planningUnfilteredWasLocal &&
+    decision.kind === "run" &&
+    decision.providerKind !== "local" &&
+    (localOnly || decision.profile.sensitivity !== "no")
+  ) {
+    decision = {
+      kind: "wait",
+      cooldownMs,
+      reason: "planning-128k-no-seat",
+      evaluations: decision.evaluations,
+      pace: decision.pace,
+      profile: decision.profile,
+    };
+  } else if (
+    planningContextFloor !== undefined &&
+    planningUnfilteredWasLocal &&
+    decision.kind === "run" &&
+    decision.providerKind !== "local"
+  ) {
+    decision = { ...decision, reason: `${decision.reason};planning-128k-no-seat` };
   }
 
   const logLine = formatLogLine(parsed.enforce, decision);
@@ -704,7 +755,7 @@ export async function resolveDynamicRoute(input: {
         apiBaseUrl: input.apiBaseUrl,
         authToken: input.authToken,
         model: decision.selectedModel,
-        requiredTokens,
+        requiredTokens: seatRequiredTokens,
         now,
         stateDir,
       });
@@ -749,6 +800,7 @@ export async function resolveDynamicRoute(input: {
             ...(commandOverride ? { commandOverride } : {}),
             ...(modelOverride ? { modelOverride } : {}),
             turnBudgetOverride: missed.turnBudget,
+            ...(planningTurnBudget !== undefined ? { turnBudgetExact: true } : {}),
             effortOverride: missed.effort,
             envOverrides: {
               PAPERCLIP_DYNAMIC_ROUTER_PROVIDER: missed.providerId,
@@ -933,6 +985,7 @@ export async function resolveDynamicRoute(input: {
         ...(target.command ? { commandOverride: target.command } : {}),
         modelOverride: selectedModel,
         turnBudgetOverride: decision.turnBudget,
+        ...(planningTurnBudget !== undefined ? { turnBudgetExact: true } : {}),
         effortOverride: decision.effort,
         envOverrides,
         ...(secretEnvOverrides ? { secretEnvOverrides } : {}),
@@ -974,6 +1027,7 @@ export async function resolveDynamicRoute(input: {
       ...(commandOverride ? { commandOverride } : {}),
       ...(modelOverride ? { modelOverride } : {}),
       turnBudgetOverride: decision.turnBudget,
+        ...(planningTurnBudget !== undefined ? { turnBudgetExact: true } : {}),
       effortOverride: decision.effort,
       envOverrides,
       logLine,

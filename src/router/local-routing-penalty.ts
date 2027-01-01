@@ -32,7 +32,14 @@ export const DEFAULT_SLOW_FIRST_TOKEN_MS = 120_000;
 /** Default: a host that timed out or was slow to first token is skipped for 300 s. */
 export const DEFAULT_LOCAL_HOST_COOLDOWN_SECONDS = 300;
 
-export type LocalRoutingPenaltyReason = "timeout" | "slow_first_token";
+export type LocalRoutingPenaltyReason =
+  | "timeout"
+  | "slow_first_token"
+  | "max_turns_exhausted"
+  | "mid_run_stall";
+
+/** Default: a gap longer than 120 s between a finished tool call and the next model output is a mid-run stall. */
+export const DEFAULT_MID_RUN_STALL_MS = 120_000;
 
 interface HostCooldownEntry {
   cooldownUntil: string;
@@ -107,6 +114,14 @@ function positiveNumber(value: unknown): number | null {
 
 export function resolveSlowFirstTokenMs(policy: Partial<RouterPolicy> | null | undefined): number {
   return positiveNumber(policy?.slowFirstTokenMs) ?? DEFAULT_SLOW_FIRST_TOKEN_MS;
+}
+
+export function resolveMidRunStallMs(policy: Partial<RouterPolicy> | null | undefined): number {
+  const raw = (policy as { midRunStallMs?: unknown } | null | undefined)?.midRunStallMs;
+  if (raw !== undefined && raw !== null && Number.isFinite(Number(raw)) && Number(raw) >= 0) {
+    return Number(raw);
+  }
+  return DEFAULT_MID_RUN_STALL_MS;
 }
 
 export function resolveLocalHostCooldownSeconds(policy: Partial<RouterPolicy> | null | undefined): number {
@@ -255,3 +270,68 @@ export function classifyLocalAttemptForRouting(input: {
   return input.endedAtMs - input.startedAtMs > limit ? "slow_first_token" : null;
 }
 
+
+const MODEL_OUTPUT_TYPES = new Set(["thought", "text", "tool_call"]);
+
+/**
+ * Watches streamed Grok stdout JSONL for mid-run stalls: a gap longer than
+ * thresholdMs between a finished tool call (tool_call_update completed/failed)
+ * and the next model output (thought, text, or the next tool_call).
+ * Time the tool itself spends running is not counted.
+ */
+export class MidRunStallTracker {
+  private pending = "";
+  private toolFinishedAtMs: number | null = null;
+  stalled = false;
+  maxGapMs = 0;
+
+  constructor(private readonly thresholdMs: number) {}
+
+  feed(chunk: unknown, atMs: number = Date.now()): void {
+    if (typeof chunk !== "string" || !(this.thresholdMs > 0)) return;
+    this.pending += chunk;
+    let idx = this.pending.indexOf("\n");
+    while (idx !== -1) {
+      this.observe(this.pending.slice(0, idx), atMs);
+      this.pending = this.pending.slice(idx + 1);
+      idx = this.pending.indexOf("\n");
+    }
+  }
+
+  /** Close the stream. A tool that finished and never got a next model output counts up to endMs. */
+  finish(endMs: number = Date.now()): void {
+    if (this.pending) {
+      this.observe(this.pending, endMs);
+      this.pending = "";
+    }
+    if (this.toolFinishedAtMs !== null) {
+      this.noteGap(endMs - this.toolFinishedAtMs);
+      this.toolFinishedAtMs = null;
+    }
+  }
+
+  private noteGap(gap: number): void {
+    if (gap > this.maxGapMs) this.maxGapMs = gap;
+    if (gap > this.thresholdMs) this.stalled = true;
+  }
+
+  private observe(line: string, atMs: number): void {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) return;
+    let ev: { type?: unknown; status?: unknown } | null = null;
+    try {
+      ev = JSON.parse(trimmed) as { type?: unknown; status?: unknown };
+    } catch {
+      return;
+    }
+    if (!ev || typeof ev !== "object") return;
+    if (ev.type === "tool_call_update" && (ev.status === "completed" || ev.status === "failed")) {
+      this.toolFinishedAtMs = atMs;
+      return;
+    }
+    if (typeof ev.type === "string" && MODEL_OUTPUT_TYPES.has(ev.type) && this.toolFinishedAtMs !== null) {
+      this.noteGap(atMs - this.toolFinishedAtMs);
+      this.toolFinishedAtMs = null;
+    }
+  }
+}
