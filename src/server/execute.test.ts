@@ -2039,8 +2039,13 @@ describe("grok_local execute", () => {
       const r2 = await execute(await makeRunCtx("run-cb-2"));
       expect(r2.exitCode).toBe(1);
       expect(r2.errorCode).toBe("empty_success");
-      // No real blocker card on issue-cb-1: never PATCH status=blocked, post [lead-alert], and enforce via server /runs.
-      expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+      // No real blocker card on issue-cb-1: still PATCH status=blocked with breakerTrip so the
+      // server hold stops further wakes (GOO-4457), and post [lead-alert].
+      const holdPatch1 = calls.find((c) => c.method === "PATCH");
+      expect(JSON.parse(String(holdPatch1?.body ?? "{}"))).toEqual({
+        status: "blocked",
+        breakerTrip: { errorCode: "empty_success", count: 2 },
+      });
       const commentCall = calls.find((c) => c.method === "POST" && c.url.endsWith("/comments"));
       expect(commentCall?.body).toContain("[lead-alert]");
       serverRuns.push({
@@ -2132,7 +2137,11 @@ describe("grok_local execute", () => {
       const r2 = await execute(await makeRunCtx("run-mt-2"));
       expect(r2.exitCode).toBe(1);
       expect(r2.errorCode).toBe("max_turns_exhausted");
-      expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+      const holdPatch2 = calls.find((c) => c.method === "PATCH");
+      expect(JSON.parse(String(holdPatch2?.body ?? "{}"))).toEqual({
+        status: "blocked",
+        breakerTrip: { errorCode: "max_turns_exhausted", count: 2 },
+      });
       const commentCall = calls.find((c) => c.method === "POST" && c.url.endsWith("/comments"));
       expect(commentCall?.body).toContain("[lead-alert]");
       serverRuns.push({

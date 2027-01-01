@@ -215,11 +215,22 @@ describe("circuit-breaker", () => {
         statePath: dir,
         fetchImpl: fetchOk,
       });
-      expect(noBlocker.blocked).toBe(false);
       expect(noBlocker.noBlockerCard).toBe(true);
       expect(noBlocker.latched).toBe(true);
       expect(noBlocker.commentPosted).toBe(true);
-      expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+      // GOO-4457: a trip with no blocker card must still set the server breaker hold,
+      // otherwise Paperclip keeps dispatching wakes that exit before spawn.
+      const holdPatch = calls.find((c) => c.method === "PATCH");
+      expect(holdPatch, "trip without a blocker card must PATCH breakerTrip").toBeTruthy();
+      expect(JSON.parse(holdPatch?.body ?? "{}")).toEqual({
+        status: "blocked",
+        breakerTrip: { errorCode: "loop_detected", count: 2 },
+      });
+      expect(noBlocker.blocked).toBe(true);
+      expect(noBlocker.breakerHold).toBe(true);
+      const holdComment = calls.find((c) => c.method === "POST" && c.url.endsWith("/comments"));
+      expect(holdComment?.body).toContain("circuit-breaker hold");
+      expect(holdComment?.body).not.toContain("post a comment on this card");
       expect(isIssueLatched({ statePath: dir, issueId: "issue-no-blocker" })?.latched).toBe(true);
 
       calls.length = 0;

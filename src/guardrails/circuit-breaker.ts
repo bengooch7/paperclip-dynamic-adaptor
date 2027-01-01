@@ -146,6 +146,7 @@ export interface BlockIssueResult {
   preservedInReview?: boolean;
   preservedPendingStage?: boolean;
   noBlockerCard?: boolean;
+  breakerHold?: boolean;
   latched?: boolean;
   commentPosted?: boolean;
   reason?: string;
@@ -1032,8 +1033,13 @@ export async function blockIssueAfterRetryCap(input: {
     const isInReview = String(status || "").toLowerCase() === "in_review";
     const hasPendingStage = String(execStateStatus || "").toLowerCase() === "pending";
     const noBlockerCard = hasBlockerCard !== true;
-    const skipPatch = isInReview || hasPendingStage || noBlockerCard;
+    // GOO-4457: every trip outside review sets the server breaker hold (gfBreakerHold) via
+    // breakerTrip, including cards with no blocker card. The hold makes Paperclip skip queued
+    // and dispatched wakes for the card, and a comment cannot reopen it; only an explicit
+    // status change from an authenticated human board session clears it.
+    const skipPatch = isInReview || hasPendingStage;
     let blocked = false;
+    let breakerHold = false;
     let patchStatus: number | null = null;
     let patchError: string | null = null;
 
@@ -1043,9 +1049,13 @@ export async function blockIssueAfterRetryCap(input: {
           0,
           2000,
         );
-      const patchPayload = agentId
-        ? { status: "blocked", unblockDescriptor: { owner: { agentId }, action } }
-        : { status: "blocked" };
+      const patchPayload: Record<string, unknown> = {
+        status: "blocked",
+        breakerTrip: { errorCode, count: Number.isInteger(count) && count >= 1 ? count : 1 },
+      };
+      if (!noBlockerCard && agentId) {
+        patchPayload.unblockDescriptor = { owner: { agentId }, action };
+      }
       const patchRes = await fetchImpl(`${base}/api/issues/${encodeURIComponent(issueId)}`, {
         method: "PATCH",
         headers,
@@ -1054,6 +1064,7 @@ export async function blockIssueAfterRetryCap(input: {
       });
       patchStatus = typeof patchRes?.status === "number" ? patchRes.status : null;
       blocked = Boolean(patchRes?.ok);
+      breakerHold = blocked;
       if (!blocked) {
         let extracted = "";
         try {
@@ -1096,7 +1107,9 @@ export async function blockIssueAfterRetryCap(input: {
       : hasPendingStage
         ? `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Card has an active pending execution stage (status=${status}); skipping PATCH blocked to avoid stage conflict; lead intervention required.`
         : noBlockerCard
-          ? `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Card latched against automatic wakes without setting status=blocked (no real blocker card). To release and run the agent from the Paperclip UI: post a comment on this card (or reassign / change status, or click Retry if shown); automatic wakes stay suppressed until a human board action clears the latch.`
+          ? blocked
+            ? `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Card set to blocked under a circuit-breaker hold (no real blocker card), so Paperclip stops dispatching wakes for it. A comment does not release the hold; a person must change the status from the Paperclip UI.`
+            : `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Attempted to set a circuit-breaker hold (no real blocker card) but Paperclip returned HTTP ${patchStatus ?? "unknown"}${patchError ? ` (detail: ${patchError})` : ""}; automatic wakes may still be dispatched and skipped by the adaptor latch; lead intervention required immediately.`
           : blocked
             ? `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Card set to blocked (unblockDescriptor attached) so it is not re-woken; lead review required.`
             : `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Attempted to set card to blocked but Paperclip returned HTTP ${patchStatus ?? "unknown"}${patchError ? ` (detail: ${patchError})` : ""}; lead intervention required immediately.`;
@@ -1116,6 +1129,7 @@ export async function blockIssueAfterRetryCap(input: {
       preservedPendingStage: hasPendingStage,
       noBlockerCard,
       latched,
+      breakerHold,
       commentPosted: Boolean(commentRes?.ok),
     };
   } catch (err) {
