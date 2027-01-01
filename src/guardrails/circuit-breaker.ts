@@ -971,10 +971,9 @@ function issueHasRealBlockerCard(issue: Record<string, unknown> | null | undefin
 /**
  * breakerMode gate (S6 build, adaptor-completion-spec.md): "legacy" keeps the pre-#29 trip
  * behavior, "escalate" sends the server breakerEscalation handoff. Default "legacy".
- * S6 reads guardrails.breakerMode from each agent's adapter config. The router policy adds a
- * fleet-wide breakerMode and per-agent breakerModeRules so one file can enable escalate for
- * one agent. Precedence: matching breakerModeRules entry, then policy breakerMode, then
- * guardrails.breakerMode, then "legacy".
+ * The router policy sets a fleet-wide breakerMode. S6 reads guardrails.breakerMode from each
+ * agent's adapter config. Precedence: policy breakerMode, then guardrails.breakerMode,
+ * then "legacy".
  */
 export type BreakerMode = "legacy" | "escalate";
 export const DEFAULT_BREAKER_MODE: BreakerMode = "legacy";
@@ -985,26 +984,12 @@ function asMode(value: unknown): BreakerMode | null {
 
 export function resolveBreakerMode(input: {
   policy?: unknown;
-  agentId?: string | null;
   guardrailsBreakerMode?: unknown;
 }): BreakerMode {
   const policy =
     input.policy && typeof input.policy === "object" && !Array.isArray(input.policy)
       ? (input.policy as Record<string, unknown>)
       : null;
-  const agentId = typeof input.agentId === "string" ? input.agentId.trim() : "";
-  const rules = policy?.breakerModeRules;
-  if (Array.isArray(rules) && agentId) {
-    for (const raw of rules) {
-      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
-      const rule = raw as Record<string, unknown>;
-      const ids = Array.isArray(rule.agentIds)
-        ? rule.agentIds.filter((id): id is string => typeof id === "string").map((id) => id.trim())
-        : [];
-      const mode = asMode(rule.mode);
-      if (mode && ids.includes(agentId)) return mode;
-    }
-  }
   return asMode(policy?.breakerMode) ?? asMode(input.guardrailsBreakerMode) ?? DEFAULT_BREAKER_MODE;
 }
 

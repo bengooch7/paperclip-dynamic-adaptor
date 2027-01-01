@@ -790,26 +790,15 @@ describe("circuit-breaker supervisor escalation", () => {
   }
 });
 
-const ISA = "2b9dc387-7ec9-4f83-b364-eeda79bd0469";
-
 describe("breakerMode gate", () => {
-  it("defaults to legacy and lets a per-agent rule or the global setting choose escalate", () => {
+  it("defaults to legacy and lets the global setting or guardrails fallback choose escalate", () => {
     expect(resolveBreakerMode({})).toBe("legacy");
-    expect(resolveBreakerMode({ policy: {}, agentId: ISA })).toBe("legacy");
-    expect(resolveBreakerMode({ policy: { breakerMode: "escalate" }, agentId: "agent-1" })).toBe("escalate");
-    expect(resolveBreakerMode({ policy: { breakerMode: "nonsense" }, agentId: "agent-1" })).toBe("legacy");
-    const policy = { breakerModeRules: [{ agentIds: [ISA], mode: "escalate" }] };
-    expect(resolveBreakerMode({ policy, agentId: ISA })).toBe("escalate");
-    expect(resolveBreakerMode({ policy, agentId: "agent-1" })).toBe("legacy");
-    expect(
-      resolveBreakerMode({
-        policy: { breakerMode: "escalate", breakerModeRules: [{ agentIds: [ISA], mode: "legacy" }] },
-        agentId: ISA,
-      }),
-    ).toBe("legacy");
+    expect(resolveBreakerMode({ policy: {} })).toBe("legacy");
+    expect(resolveBreakerMode({ policy: { breakerMode: "escalate" } })).toBe("escalate");
+    expect(resolveBreakerMode({ policy: { breakerMode: "nonsense" } })).toBe("legacy");
     // S6 reads guardrails.breakerMode; honor it when the policy says nothing.
-    expect(resolveBreakerMode({ policy: {}, agentId: ISA, guardrailsBreakerMode: "escalate" })).toBe("escalate");
-    expect(resolveBreakerMode({ policy: { breakerMode: "legacy" }, agentId: ISA, guardrailsBreakerMode: "escalate" })).toBe("legacy");
+    expect(resolveBreakerMode({ policy: {}, guardrailsBreakerMode: "escalate" })).toBe("escalate");
+    expect(resolveBreakerMode({ policy: { breakerMode: "legacy" }, guardrailsBreakerMode: "escalate" })).toBe("legacy");
   });
 
   it("keeps the legacy no-blocker trip byte-for-byte when breakerMode is legacy", async () => {
