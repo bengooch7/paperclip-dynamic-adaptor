@@ -182,6 +182,12 @@ async function makeCtx(runId: string, issueId: string): Promise<AdapterExecution
   } as unknown as AdapterExecutionContext;
 }
 
+interface TestProcessOptions {
+  env?: Record<string, string>;
+  onSpawn?: (pid: number) => Promise<void>;
+  onLog?: (stream: string, chunk: string) => Promise<void>;
+}
+
 describe("option 2: local timeout counts as a routing failure", () => {
   it("repo default policy switches to the second previousFailures bucket at 1", () => {
     const variable = examplePolicy.variables.find((v) => v.id === "previousFailures");
@@ -309,4 +315,131 @@ describe("option 2: local timeout counts as a routing failure", () => {
     expect(classifyLocalAttemptForRouting({ timedOut: false, startedAtMs: 0, firstOutputAtMs: 5000, endedAtMs: 900000, slowFirstTokenMs: 120000 })).toBe(null);
     expect(classifyLocalAttemptForRouting({ timedOut: false, startedAtMs: 0, firstOutputAtMs: null, endedAtMs: 900000, slowFirstTokenMs: 120000, streamedStdout: false })).toBe(null);
   });
+
+  it("a successful non-local run clears a local timeout and restores the first bucket", async () => {
+    writePolicy();
+    stubHosts();
+    const initial = await route("issue-timeout");
+    const scores = (decision: typeof initial) => decision.evaluations.map((e) => [e.id, e.finalScore]);
+
+    mocks.runProcessMock.mockImplementation(async (_r, _t, _c, _a, options) => {
+      await (options as TestProcessOptions).onSpawn?.(4242);
+      return { pid: 4242, exitCode: null, signal: "SIGTERM", timedOut: true, stdout: "", stderr: "" };
+    });
+    await execute(await makeCtx("run-clear-timeout", "issue-timeout"));
+    expect(readIssueRoutingFailures("issue-timeout", { stateDir })).toBe(1);
+    const penalized = await route("issue-timeout");
+    expect(penalized.profile.previousFailures).toBe(1);
+    expect(scores(penalized)).not.toEqual(scores(initial));
+
+    let providerUsed = "";
+    mocks.runProcessMock.mockImplementation(async (_r, _t, _c, _a, options) => {
+      const opts = options as TestProcessOptions;
+      providerUsed = opts.env?.PAPERCLIP_DYNAMIC_ROUTER_PROVIDER ?? "";
+      await opts.onSpawn?.(4244);
+      const stdout = JSON.stringify({ type: "text", data: "done" }) + "\n";
+      await opts.onLog?.("stdout", stdout);
+      return {
+        pid: 4244, exitCode: 0, signal: null, timedOut: false,
+        stdout: stdout + JSON.stringify({ type: "end", stopReason: "EndTurn", sessionId: "s" }),
+        stderr: "",
+      };
+    });
+    const result = await execute(await makeCtx("run-clear-remote", "issue-timeout"));
+    expect(providerUsed).toBe("x-ultra");
+    expect(result.exitCode).toBe(0);
+    expect(readIssueRoutingFailures("issue-timeout", { stateDir })).toBe(0);
+
+    const filePath = localRoutingPenaltiesPath(stateDir);
+    const data = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    data.hosts = {};
+    fs.writeFileSync(filePath, JSON.stringify(data));
+
+    const next = await route("issue-timeout");
+    expect(next.profile.previousFailures).toBe(0);
+    expect(next.kind === "run" && next.providerKind).toBe("local");
+    expect(scores(next)).toEqual(scores(initial));
+  });
+
+  it("a failed non-local run and an unenforced success keep the existing routing failure count", async () => {
+    writePolicy();
+    stubHosts();
+    recordLocalRoutingPenalty({
+      stateDir, issueId: "issue-timeout", hostId: null, reason: "timeout", cooldownSeconds: 0,
+    });
+    let calls = 0;
+    mocks.runProcessMock.mockImplementation(async () => {
+      calls++;
+      return { pid: 4245, exitCode: null, signal: "SIGTERM", timedOut: true, stdout: "", stderr: "" };
+    });
+    await execute(await makeCtx("run-remote-timeout", "issue-timeout"));
+    expect(calls).toBeGreaterThan(0);
+    expect(readIssueRoutingFailures("issue-timeout", { stateDir })).toBe(1);
+
+    mocks.runProcessMock.mockImplementation(async () => ({
+      pid: 4245, exitCode: 0, signal: null, timedOut: false,
+      stdout: JSON.stringify({ type: "end", stopReason: "EndTurn", sessionId: "s" }),
+      stderr: "",
+    }));
+    const ctx = await makeCtx("run-shadow-success", "issue-timeout");
+    (ctx.config as { dynamicRouter: { enforce: boolean } }).dynamicRouter.enforce = false;
+    await execute(ctx);
+    expect(readIssueRoutingFailures("issue-timeout", { stateDir })).toBe(1);
+  });
+
+  it("prunes issue entries older than 7 days when recording a penalty", () => {
+    const now = new Date("2026-12-31T20:00:00.000Z");
+    const day = 24 * 60 * 60 * 1000;
+    const record = (issueId: string, ageMs: number) => recordLocalRoutingPenalty({
+      stateDir, issueId, hostId: "forge", reason: "timeout", cooldownSeconds: 300,
+      now: new Date(now.getTime() - ageMs),
+    });
+    record("stale", 7 * day + 1);
+    record("stale-current", 8 * day);
+    record("boundary", 7 * day);
+    record("recent", 6 * day);
+
+    const recorded = record("stale-current", 0);
+    const data = JSON.parse(fs.readFileSync(localRoutingPenaltiesPath(stateDir), "utf8"));
+    expect(Object.keys(data.issues).sort()).toEqual(["boundary", "recent", "stale-current"]);
+    expect(recorded.issueCount).toBe(1);
+    expect(readIssueRoutingFailures("stale", { stateDir })).toBe(0);
+    expect(readIssueRoutingFailures("recent", { stateDir })).toBe(1);
+    expect(readCooledDownHosts({ stateDir, now }).has("forge")).toBe(true);
+  });
+
+  it("detects first model output split across stdout chunks", async () => {
+    const policyPath = writePolicy();
+    const policy = JSON.parse(fs.readFileSync(policyPath, "utf8"));
+    policy.slowFirstTokenMs = 1000;
+    fs.writeFileSync(policyPath, JSON.stringify(policy));
+    stubHosts();
+
+    let clock = Date.now();
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => clock);
+    let localHost = "";
+    try {
+      mocks.runProcessMock.mockImplementation(async (_r, _t, _c, _a, options) => {
+        const opts = options as TestProcessOptions;
+        localHost = opts.env?.PAPERCLIP_DYNAMIC_ROUTER_HOST ?? "";
+        await opts.onSpawn?.(4246);
+        const chunks = ['{"type":"session"}\n{"ty', 'pe":"te', 'xt","data":"hello"}\n'];
+        clock += 500;
+        for (const chunk of chunks) await opts.onLog?.("stdout", chunk);
+        clock += 5000;
+        await opts.onLog?.("stdout", '{"type":"end","stopReason":"EndTurn","sessionId":"s"}\n');
+        return {
+          pid: 4246, exitCode: 0, signal: null, timedOut: false,
+          stdout: chunks.join("") + JSON.stringify({ type: "end", stopReason: "EndTurn", sessionId: "s" }),
+          stderr: "",
+        };
+      });
+      await execute(await makeCtx("run-split", "issue-slow"));
+    } finally {
+      nowSpy.mockRestore();
+    }
+    expect(localHost).not.toBe("");
+    expect(readIssueRoutingFailures("issue-slow", { stateDir })).toBe(0);
+  });
+
 });

@@ -1366,6 +1366,8 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       let spawnedPid: number | null = null;
       let spawnedAtMs: number | null = null;
       let firstOutputAtMs: number | null = null;
+      let pendingOutputLine = "";
+      let pendingOutputAtMs: number | null = null;
       let killedForGuardrail = false;
       let sawStdoutLogChunks = false;
       let sawStderrLogChunks = false;
@@ -1420,7 +1422,23 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         if ((stream === "stdout" || stream === "stderr") && typeof chunk === "string") {
           if (stream === "stdout") {
             sawStdoutLogChunks = true;
-            if (firstOutputAtMs === null && chunkHasModelOutput(chunk)) firstOutputAtMs = Date.now();
+            if (firstOutputAtMs === null) {
+              const newline = chunk.lastIndexOf("\n");
+              if (newline !== -1) {
+                const completed = pendingOutputLine + chunk.slice(0, newline);
+                if (chunkHasModelOutput(completed)) {
+                  firstOutputAtMs = Date.now();
+                }
+                pendingOutputLine = chunk.slice(newline + 1);
+              } else {
+                pendingOutputLine += chunk;
+              }
+              if (firstOutputAtMs !== null) {
+                pendingOutputLine = "";
+              } else if (pendingOutputLine) {
+                pendingOutputAtMs = Date.now();
+              }
+            }
             stuckDetector?.feed(chunk);
             compactionMonitor?.feed(chunk);
             cardProgressTracker?.feed(chunk);
@@ -1480,6 +1498,10 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         );
       }
 
+      if (firstOutputAtMs === null && chunkHasModelOutput(pendingOutputLine)) {
+        firstOutputAtMs = pendingOutputAtMs;
+      }
+      pendingOutputLine = "";
       const parsed = parseGrokJsonl(proc.stdout);
       const attemptEndedAtMs = Date.now();
       if (parsed.model) lastResolvedModel = parsed.model;
@@ -1758,39 +1780,40 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       if (!parsedDynamicRouter?.policyPath || parsedDynamicRouter.enforce !== true) return;
       const hostId = localSeatLease?.host ?? env.PAPERCLIP_DYNAMIC_ROUTER_HOST ?? null;
       const ranLocal = routedProviderKind === "local" || Boolean(localSeatLease);
-      if (!ranLocal) return;
       if (ctx.signal?.aborted || baseResult.errorCode === "cancelled") return;
       const issueId = guardrailIssueId ?? flowIssueId ?? null;
-      const policy = readRouterPolicy(parsedDynamicRouter.policyPath);
-      const reason = classifyLocalAttemptForRouting({
-        timedOut: Boolean(attempt.proc.timedOut),
-        startedAtMs: attempt.timing.startedAtMs,
-        firstOutputAtMs: attempt.timing.firstOutputAtMs,
-        endedAtMs: attempt.timing.endedAtMs,
-        streamedStdout: attempt.timing.streamedStdout,
-        slowFirstTokenMs: resolveSlowFirstTokenMs(policy),
-      });
       const warn = (message: string) => {
         void onLog("stderr", "[dynamic-router] " + message + "\n").catch(() => undefined);
       };
-      if (reason) {
-        const recorded = recordLocalRoutingPenalty({
-          stateDir: resolveInferenceStateDir(),
-          issueId,
-          hostId,
-          reason,
-          cooldownSeconds: resolveLocalHostCooldownSeconds(policy),
-          warn,
+      if (ranLocal) {
+        const policy = readRouterPolicy(parsedDynamicRouter.policyPath);
+        const reason = classifyLocalAttemptForRouting({
+          timedOut: Boolean(attempt.proc.timedOut),
+          startedAtMs: attempt.timing.startedAtMs,
+          firstOutputAtMs: attempt.timing.firstOutputAtMs,
+          endedAtMs: attempt.timing.endedAtMs,
+          streamedStdout: attempt.timing.streamedStdout,
+          slowFirstTokenMs: resolveSlowFirstTokenMs(policy),
         });
-        await onLog(
-          "stderr",
-          "[dynamic-router] local-routing-penalty reason=" + reason +
-            " host=" + (hostId ?? "unknown") +
-            " issueId=" + (issueId ?? "none") +
-            " routingFailures=" + recorded.issueCount +
-            " cooldownUntil=" + (recorded.cooldownUntil ?? "none") + "\n",
-        ).catch(() => undefined);
-        return;
+        if (reason) {
+          const recorded = recordLocalRoutingPenalty({
+            stateDir: resolveInferenceStateDir(),
+            issueId,
+            hostId,
+            reason,
+            cooldownSeconds: resolveLocalHostCooldownSeconds(policy),
+            warn,
+          });
+          await onLog(
+            "stderr",
+            "[dynamic-router] local-routing-penalty reason=" + reason +
+              " host=" + (hostId ?? "unknown") +
+              " issueId=" + (issueId ?? "none") +
+              " routingFailures=" + recorded.issueCount +
+              " cooldownUntil=" + (recorded.cooldownUntil ?? "none") + "\n",
+          ).catch(() => undefined);
+          return;
+        }
       }
       const succeeded =
         !attempt.proc.timedOut &&

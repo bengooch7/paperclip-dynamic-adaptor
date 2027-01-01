@@ -163,6 +163,11 @@ export function recordLocalRoutingPenalty(input: {
     ensureStateDir(stateDir);
     return withExclusiveFileLockSync(lockPath(stateDir), () => {
       const data = readPenaltyFile(stateDir, input.warn);
+      const cutoff = now.getTime() - 7 * 24 * 60 * 60 * 1000;
+      for (const [id, entry] of Object.entries(data.issues)) {
+        const updated = Date.parse(String(entry?.updatedAt ?? ""));
+        if (Number.isFinite(updated) && updated < cutoff) delete data.issues[id];
+      }
       let issueCount = 0;
       const issueId = typeof input.issueId === "string" ? input.issueId.trim() : "";
       if (issueId) {
