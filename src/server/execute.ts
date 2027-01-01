@@ -213,6 +213,7 @@ import { createLeaseSignalGuard } from "./lease-signal.js";
 import { resolveExecutionBiller, resolveExecutionProvider } from "./execution-provider.js";
 import { copyBackGrokAuth } from "./grok-auth-copyback.js";
 import { grokHomeHasSession, grokHomeHasUsableAuth, resolveManagedGrokHomeDir, stageGrokHomeForSync } from "./grok-home.js";
+import { refreshStagedWrapperInstructions } from "./grok-local-wrapper-instructions.js";
 import { isGrokUnknownSessionError, parseGrokJsonl } from "./parse.js";
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
@@ -1166,6 +1167,17 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         env.GROK_HOME =
           preparedExecutionTargetRuntime.assetDirs.home ??
           path.posix.join(effectiveExecutionCwd, ".paperclip-runtime", "grok", "home");
+      }
+    }
+
+    // Refresh the staged wrapper instructions copy from this run's managed
+    // bundle before Grok starts, exactly as grok-local does. The staged copy
+    // lives in $GROK_HOME/paperclip-wrapper-instructions/<agentId>/AGENTS.md.
+    // Remote runs keep the sandbox home; there is no host directory to refresh.
+    if (!executionTargetIsRemote) {
+      const staging = await refreshStagedWrapperInstructions(ctx, config, env);
+      if (staging?.stagedPath) {
+        onLog("stdout", `[paperclip] Refreshed staged wrapper instructions at ${staging.stagedPath} for agent ${staging.agentId}.\n`);
       }
     }
 
