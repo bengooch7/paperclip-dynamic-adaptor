@@ -147,6 +147,8 @@ export interface BlockIssueResult {
   preservedPendingStage?: boolean;
   noBlockerCard?: boolean;
   breakerHold?: boolean;
+  escalated?: boolean;
+  escalation?: Record<string, unknown>;
   latched?: boolean;
   commentPosted?: boolean;
   reason?: string;
@@ -946,9 +948,53 @@ function issueHasRealBlockerCard(issue: Record<string, unknown> | null | undefin
 }
 
 /**
- * After hitting the retry cap, record the local breaker latch, optionally block the
- * issue only when it already has a real unresolved blocker card (never setting blocked
- * without a blocker card), and post a [lead-alert] comment.
+ * Collect the failed run ids the server recounts for breakerEscalation.
+ * The server requires every id to belong to this issue, fall in the current cycle, and carry a
+ * tracked breaker errorCode (the in-flight calling run excepted). Agent cap: every id is the
+ * caller's and there are at least 2 of them. Card cap: at least 4 ids. Prefer the caller's own
+ * failures; widen to the whole card only when the caller alone is under the agent cap.
+ */
+async function collectBreakerFailedRunIds(input: {
+  fetchImpl: FetchLike;
+  base: string;
+  authToken: string;
+  issueId: string;
+  agentId: string | null;
+  runId: string | null;
+}): Promise<string[]> {
+  const { fetchImpl, base, authToken, issueId, agentId, runId } = input;
+  const own: string[] = [];
+  const card: string[] = [];
+  const runs = await fetchIssueRunsSnapshot({ apiBaseUrl: base, authToken, issueId, fetchImpl }).catch(() => null);
+  const epochMs = Date.parse(DEFAULT_BREAKER_EPOCH_AT);
+  for (const run of Array.isArray(runs) ? runs : []) {
+    if (!run || typeof run !== "object") continue;
+    const rid = run.runId ?? run.id ?? null;
+    if (!rid || rid === runId) continue;
+    if (run.contextIssueId && run.contextIssueId !== issueId) continue;
+    const err = typeof run.errorCode === "string" ? run.errorCode.trim() : "";
+    if (!err || !TRACKED_BREAKER_ERROR_CODES.has(err)) continue;
+    const ts = Date.parse(String(run.startedAt ?? run.createdAt ?? ""));
+    if (Number.isFinite(ts) && Number.isFinite(epochMs) && ts < epochMs) continue;
+    if (!card.includes(rid)) card.push(rid);
+    if (agentId && run.agentId === agentId && !own.includes(rid)) own.push(rid);
+  }
+  if (runId) {
+    own.push(runId);
+    card.push(runId);
+  }
+  if (own.length >= 2) return own;
+  if (card.length >= 4) return card;
+  return own.length > 0 ? own : card;
+}
+
+/**
+ * After hitting the retry cap, record the local breaker latch and post a [lead-alert] comment.
+ * A card with an open blocker card is set to blocked with an unblockDescriptor, as before.
+ * A card without an open blocker (and not a chat conversation) is handed to the failing
+ * agent's supervisor through the server's breakerEscalation route (Handbook section 7.2):
+ * the server reassigns it, sets blocked, names the supervisor in unblockDescriptor, posts
+ * one evidence comment, and wakes the supervisor once. No breakerTrip hold is set.
  */
 export async function blockIssueAfterRetryCap(input: {
   apiBaseUrl: string;
@@ -1035,76 +1081,98 @@ export async function blockIssueAfterRetryCap(input: {
     const isInReview = String(status || "").toLowerCase() === "in_review";
     const hasPendingStage = String(execStateStatus || "").toLowerCase() === "pending";
     const noBlockerCard = hasBlockerCard !== true;
-    // GOO-4457: a trip outside review on a card without open blockers sets gfBreakerHold.
+    // GOO-4457 / Handbook 7.2: a trip outside review on a card without open blockers is
+    // escalated by the server to the failing agent's supervisor. A gfBreakerHold (breakerTrip)
+    // is not set: it skips every wake on the card, the supervisor's included, and the server
+    // refuses breakerEscalation with 409 while a hold is set.
     // Cards with open blockers keep the ordinary payload so closing the blocker still wakes the builder.
     const skipPatch = isInReview || hasPendingStage;
     let blocked = false;
     let breakerHold = false;
+    let escalated = false;
+    let escalationRecord: Record<string, unknown> | null = null;
     let holdTrace: string | undefined;
     let patchStatus: number | null = null;
     let patchError: string | null = null;
+    const escalate = !skipPatch && noBlockerCard && !isConversation;
 
-    if (!skipPatch) {
+    const readError = async (res: { json?: () => Promise<unknown>; text?: () => Promise<string> } | null | undefined) => {
+      let extracted = "";
+      try {
+        if (typeof res?.json === "function") {
+          const errBody = (await res.json()) as Record<string, unknown> | null;
+          extracted =
+            typeof errBody?.error === "string"
+              ? errBody.error
+              : typeof errBody?.message === "string"
+                ? errBody.message
+                : errBody != null
+                  ? JSON.stringify(errBody)
+                  : "";
+        } else if (typeof res?.text === "function") {
+          extracted = await res.text();
+        }
+      } catch {
+        try {
+          if (typeof res?.text === "function") extracted = await res.text();
+        } catch {
+          extracted = "";
+        }
+      }
+      const trimmed = String(extracted || "").trim();
+      return trimmed ? trimmed.slice(0, 240) : null;
+    };
+
+    if (escalate) {
+      const failedRunIds = await collectBreakerFailedRunIds({ fetchImpl, base, authToken, issueId, agentId, runId });
+      const patchRes = await fetchImpl(base + "/api/issues/" + encodeURIComponent(issueId), {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          breakerEscalation: {
+            errorCode,
+            count: Number.isInteger(count) && count >= 1 ? count : 1,
+            failedRunIds,
+          },
+        }),
+        signal: AbortSignal.timeout(PAPERCLIP_FETCH_TIMEOUT_MS),
+      });
+      patchStatus = typeof patchRes?.status === "number" ? patchRes.status : null;
+      escalated = Boolean(patchRes?.ok);
+      blocked = escalated;
+      if (escalated) {
+        try {
+          const okBody = typeof patchRes?.json === "function" ? ((await patchRes.json()) as Record<string, unknown> | null) : null;
+          const rec = okBody?.breakerEscalation;
+          escalationRecord = rec && typeof rec === "object" ? (rec as Record<string, unknown>) : null;
+        } catch {
+          escalationRecord = null;
+        }
+        holdTrace = "breaker_escalated";
+      } else {
+        // No fallback to blocked: a plain blocked PATCH needs a descriptor the agent may only
+        // own itself, which would wake the failing agent again, and breakerTrip is a board-only hold.
+        holdTrace = "breaker_escalation_rejected_http_" + String(patchStatus ?? "unknown");
+        patchError = await readError(patchRes);
+      }
+    } else if (!skipPatch) {
       const action =
-        `Circuit breaker tripped for ${agentName || "agent"} after ${count} automatic failures (${errorCode}). Wait for lead review and remediation before resuming.`.slice(
+        ("Circuit breaker tripped for " + (agentName || "agent") + " after " + count + " automatic failures (" + errorCode + "). Wait for lead review and remediation before resuming.").slice(
           0,
           2000,
         );
       const patchPayload: Record<string, unknown> = { status: "blocked" };
-      const setUnblockDescriptor = () => {
-        if (agentId) patchPayload.unblockDescriptor = { owner: { agentId }, action };
-      };
-      if (!noBlockerCard) {
-        setUnblockDescriptor();
-      } else if (isConversation) {
-        holdTrace = "breaker_hold_skipped_conversation";
-        setUnblockDescriptor();
-      } else {
-        patchPayload.breakerTrip = { errorCode, count: Number.isInteger(count) && count >= 1 ? count : 1 };
-      }
-      const sendPatch = () => fetchImpl(`${base}/api/issues/${encodeURIComponent(issueId)}`, {
+      if (agentId) patchPayload.unblockDescriptor = { owner: { agentId }, action };
+      if (noBlockerCard && isConversation) holdTrace = "breaker_hold_skipped_conversation";
+      const patchRes = await fetchImpl(base + "/api/issues/" + encodeURIComponent(issueId), {
         method: "PATCH",
         headers,
         body: JSON.stringify(patchPayload),
         signal: AbortSignal.timeout(PAPERCLIP_FETCH_TIMEOUT_MS),
       });
-      let patchRes = await sendPatch();
-      if ("breakerTrip" in patchPayload && !patchRes?.ok && (patchRes?.status === 403 || patchRes?.status === 422)) {
-        holdTrace = `breaker_hold_rejected_http_${patchRes.status}`;
-        delete patchPayload.breakerTrip;
-        // Paperclip rejects plain blocked when the card has no open blocker.
-        setUnblockDescriptor();
-        patchRes = await sendPatch();
-      }
       patchStatus = typeof patchRes?.status === "number" ? patchRes.status : null;
       blocked = Boolean(patchRes?.ok);
-      breakerHold = blocked && "breakerTrip" in patchPayload;
-      if (!blocked) {
-        let extracted = "";
-        try {
-          if (typeof patchRes?.json === "function") {
-            const errBody = (await patchRes.json()) as Record<string, unknown> | null;
-            extracted =
-              typeof errBody?.error === "string"
-                ? errBody.error
-                : typeof errBody?.message === "string"
-                  ? errBody.message
-                  : errBody != null
-                    ? JSON.stringify(errBody)
-                    : "";
-          } else if (typeof patchRes?.text === "function") {
-            extracted = await patchRes.text();
-          }
-        } catch {
-          try {
-            if (typeof patchRes?.text === "function") extracted = await patchRes.text();
-          } catch {
-            extracted = "";
-          }
-        }
-        const trimmed = String(extracted || "").trim();
-        patchError = trimmed ? trimmed.slice(0, 240) : null;
-      }
+      if (!blocked) patchError = await readError(patchRes);
     }
 
     const metaParts = [
@@ -1120,17 +1188,23 @@ export async function blockIssueAfterRetryCap(input: {
       ? `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Card remains in_review; lead intervention required.`
       : hasPendingStage
         ? `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Card has an active pending execution stage (status=${status}); skipping PATCH blocked to avoid stage conflict; lead intervention required.`
-        : noBlockerCard
+        : noBlockerCard && isConversation
           ? blocked
-            ? breakerHold
-              ? `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Card set to blocked under a circuit-breaker hold (no real blocker card), so Paperclip stops dispatching wakes for it. A comment does not release the hold; a person must change the status from the Paperclip UI.`
-              : `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Card set to blocked without a server circuit-breaker hold (no real blocker card; ${holdTrace}); lead intervention required.`
-            : `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Attempted to set a circuit-breaker hold (no real blocker card) but Paperclip returned HTTP ${patchStatus ?? "unknown"}${patchError ? ` (detail: ${patchError})` : ""}; automatic wakes may still be dispatched and skipped by the adaptor latch; lead intervention required immediately.`
+            ? "[lead-alert] Circuit breaker tripped for " + (agentName || "agent") + " (" + metaParts + "): " + count + " automatic failures with errorCode=" + errorCode + ". Chat-conversation card set to blocked (unblockDescriptor attached); breaker escalation is not permitted on conversation cards; lead review required."
+            : "[lead-alert] Circuit breaker tripped for " + (agentName || "agent") + " (" + metaParts + "): " + count + " automatic failures with errorCode=" + errorCode + ". Attempted to set chat-conversation card to blocked but Paperclip returned HTTP " + (patchStatus ?? "unknown") + (patchError ? " (detail: " + patchError + ")" : "") + "; lead intervention required immediately."
+          : noBlockerCard
+          ? escalated
+            ? ""
+            : "[lead-alert] Circuit breaker tripped for " + (agentName || "agent") + " (" + metaParts + "): " + count + " automatic failures with errorCode=" + errorCode + ". Attempted the server breaker escalation to the failing agent's supervisor (no real blocker card) but Paperclip returned HTTP " + (patchStatus ?? "unknown") + (patchError ? " (detail: " + patchError + ")" : "") + "; the card was not blocked or held; automatic wakes are still skipped by the adaptor latch; lead intervention required immediately."
           : blocked
             ? `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Card set to blocked (unblockDescriptor attached) so it is not re-woken; lead review required.`
             : `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Attempted to set card to blocked but Paperclip returned HTTP ${patchStatus ?? "unknown"}${patchError ? ` (detail: ${patchError})` : ""}; lead intervention required immediately.`;
 
-    const commentRes = await fetchImpl(`${base}/api/issues/${encodeURIComponent(issueId)}/comments`, {
+    // A successful escalation already posts the server's one evidence comment, and the
+    // outgoing run is fenced from further writes on the card (403 issue_breaker_escalated).
+    const commentRes = escalated
+      ? null
+      : await fetchImpl(`${base}/api/issues/${encodeURIComponent(issueId)}/comments`, {
       method: "POST",
       headers,
       body: JSON.stringify({ body }),
@@ -1146,6 +1220,8 @@ export async function blockIssueAfterRetryCap(input: {
       noBlockerCard,
       latched,
       breakerHold,
+      ...(escalate ? { escalated } : {}),
+      ...(escalationRecord ? { escalation: escalationRecord } : {}),
       ...(holdTrace ? { reason: holdTrace } : {}),
       commentPosted: Boolean(commentRes?.ok),
     };

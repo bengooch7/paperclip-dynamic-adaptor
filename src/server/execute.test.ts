@@ -2039,15 +2039,14 @@ describe("grok_local execute", () => {
       const r2 = await execute(await makeRunCtx("run-cb-2"));
       expect(r2.exitCode).toBe(1);
       expect(r2.errorCode).toBe("empty_success");
-      // No real blocker card on issue-cb-1: still PATCH status=blocked with breakerTrip so the
-      // server hold stops further wakes (GOO-4457), and post [lead-alert].
-      const holdPatch1 = calls.find((c) => c.method === "PATCH");
-      expect(JSON.parse(String(holdPatch1?.body ?? "{}"))).toEqual({
-        status: "blocked",
-        breakerTrip: { errorCode: "empty_success", count: 2 },
+      // No real blocker card on issue-cb-1: hand the card to the server breaker escalation,
+      // which reassigns it to the failing agent's supervisor (Handbook 7.2). No hold, and no
+      // adaptor comment, because the server posts the evidence comment.
+      const escPatch1 = calls.find((c) => c.method === "PATCH");
+      expect(JSON.parse(String(escPatch1?.body ?? "{}"))).toEqual({
+        breakerEscalation: { errorCode: "empty_success", count: 2, failedRunIds: ["run-cb-1", "run-cb-2"] },
       });
-      const commentCall = calls.find((c) => c.method === "POST" && c.url.endsWith("/comments"));
-      expect(commentCall?.body).toContain("[lead-alert]");
+      expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/comments"))).toBe(false);
       serverRuns.push({
         runId: "run-cb-2",
         contextIssueId: "issue-cb-1",
@@ -2137,13 +2136,11 @@ describe("grok_local execute", () => {
       const r2 = await execute(await makeRunCtx("run-mt-2"));
       expect(r2.exitCode).toBe(1);
       expect(r2.errorCode).toBe("max_turns_exhausted");
-      const holdPatch2 = calls.find((c) => c.method === "PATCH");
-      expect(JSON.parse(String(holdPatch2?.body ?? "{}"))).toEqual({
-        status: "blocked",
-        breakerTrip: { errorCode: "max_turns_exhausted", count: 2 },
+      const escPatch2 = calls.find((c) => c.method === "PATCH");
+      expect(JSON.parse(String(escPatch2?.body ?? "{}"))).toEqual({
+        breakerEscalation: { errorCode: "max_turns_exhausted", count: 2, failedRunIds: ["run-mt-1", "run-mt-2"] },
       });
-      const commentCall = calls.find((c) => c.method === "POST" && c.url.endsWith("/comments"));
-      expect(commentCall?.body).toContain("[lead-alert]");
+      expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/comments"))).toBe(false);
       serverRuns.push({
         runId: "run-mt-2",
         contextIssueId: "issue-real-id",

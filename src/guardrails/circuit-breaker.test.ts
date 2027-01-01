@@ -217,20 +217,18 @@ describe("circuit-breaker", () => {
       });
       expect(noBlocker.noBlockerCard).toBe(true);
       expect(noBlocker.latched).toBe(true);
-      expect(noBlocker.commentPosted).toBe(true);
-      // GOO-4457: a trip with no blocker card must still set the server breaker hold,
-      // otherwise Paperclip keeps dispatching wakes that exit before spawn.
-      const holdPatch = calls.find((c) => c.method === "PATCH");
-      expect(holdPatch, "trip without a blocker card must PATCH breakerTrip").toBeTruthy();
-      expect(JSON.parse(holdPatch?.body ?? "{}")).toEqual({
-        status: "blocked",
-        breakerTrip: { errorCode: "loop_detected", count: 2 },
-      });
+      expect(noBlocker.commentPosted).toBe(false);
+      // GOO-4457 / Handbook 7.2: a trip with no blocker card goes to the server's
+      // breakerEscalation handoff, which reassigns it to the failing agent's supervisor.
+      const escPatch = calls.find((c) => c.method === "PATCH");
+      expect(escPatch, "trip without a blocker card must PATCH breakerEscalation").toBeTruthy();
+      const escBody = JSON.parse(escPatch?.body ?? "{}");
+      expect(Object.keys(escBody)).toEqual(["breakerEscalation"]);
+      expect(escBody.breakerEscalation).toMatchObject({ errorCode: "loop_detected", count: 2 });
       expect(noBlocker.blocked).toBe(true);
-      expect(noBlocker.breakerHold).toBe(true);
-      const holdComment = calls.find((c) => c.method === "POST" && c.url.endsWith("/comments"));
-      expect(holdComment?.body).toContain("circuit-breaker hold");
-      expect(holdComment?.body).not.toContain("post a comment on this card");
+      expect(noBlocker.breakerHold).toBe(false);
+      expect(noBlocker.escalated).toBe(true);
+      expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/comments"))).toBe(false);
       expect(isIssueLatched({ statePath: dir, issueId: "issue-no-blocker" })?.latched).toBe(true);
 
       calls.length = 0;
@@ -567,117 +565,171 @@ describe("circuit-breaker", () => {
   });
 });
 
-describe("circuit-breaker server hold", () => {
+const RON = "b9c839a0-af62-441a-9b94-87d1ef650be5";
+
+describe("circuit-breaker supervisor escalation", () => {
+  const priorRun = (id: string, agentId = "agent-1") => ({
+    runId: id,
+    contextIssueId: "issue-esc",
+    agentId,
+    status: "failed",
+    errorCode: "loop_detected",
+    createdAt: "2026-12-30T06:00:00Z",
+  });
+
   async function trip(options: {
     issue?: Record<string, unknown>;
-    rejectHold?: number;
-    failFallback?: number;
+    runs?: Array<Record<string, unknown>>;
+    record?: Record<string, unknown>;
+    reject?: number;
+    agentId?: string | null;
+    runId?: string | null;
+    hasRealBlocker?: boolean;
   } = {}) {
     const patches: Array<Record<string, unknown>> = [];
     const comments: string[] = [];
     const issue = options.issue ?? { status: "in_progress", blockedBy: [] };
+    const runs = options.runs ?? [priorRun("run-prev")];
     const fetchImpl = async (url: string, init?: { method?: string; body?: string }) => {
       if (init?.method === "PATCH") {
         const body = JSON.parse(init.body ?? "{}") as Record<string, unknown>;
         patches.push(body);
-        if (body.breakerTrip && options.rejectHold) {
-          return { ok: false, status: options.rejectHold, json: async () => ({ error: "initial patch failure" }) };
+        if (body.breakerEscalation && options.reject) {
+          return { ok: false, status: options.reject, json: async () => ({ error: "escalation refused" }) };
         }
-        if (!body.breakerTrip && options.failFallback) {
-          return { ok: false, status: options.failFallback, json: async () => ({ error: "fallback patch failure" }) };
-        }
-        // Paperclip requires a blocker, pending interaction/approval, descriptor, or breakerTrip.
-        const open = Array.isArray(issue.blockedBy) &&
-          (issue.blockedBy as Array<{ status?: string }>).some((b) => b.status !== "done" && b.status !== "cancelled");
-        if (!body.breakerTrip && !body.unblockDescriptor && !open) {
-          return {
-            ok: false,
-            status: 422,
-            json: async () => ({ error: "Entering blocked requires unresolved blockers, a pending interaction/approval, or unblockDescriptor" }),
-          };
+        if (body.breakerEscalation) {
+          return { ok: true, status: 200, json: async () => ({ ...issue, status: "blocked", breakerEscalation: options.record ?? {} }) };
         }
         return { ok: true, status: 200, json: async () => ({}) };
       }
       if (init?.method === "POST" && url.endsWith("/comments")) {
         comments.push(String(JSON.parse(init.body ?? "{}").body));
+        return { ok: true, status: 201, json: async () => ({}) };
       }
+      if (url.endsWith("/runs")) return { ok: true, status: 200, json: async () => runs };
       return { ok: true, status: 200, json: async () => issue };
     };
     const result = await blockIssueAfterRetryCap({
       apiBaseUrl: "http://127.0.0.1:3100",
       authToken: "test-token",
-      issueId: "issue-hold",
-      agentId: "agent-1",
+      issueId: "issue-esc",
+      agentId: options.agentId === undefined ? "agent-1" : options.agentId,
       agentName: "Worker",
       errorCode: "loop_detected",
       count: 2,
+      runId: options.runId === undefined ? "run-now" : options.runId,
       currentStatus: "in_progress",
+      ...(options.hasRealBlocker === undefined ? {} : { hasRealBlocker: options.hasRealBlocker }),
       fetchImpl,
     });
     return { result, patches, comments };
   }
 
-  const hold = { status: "blocked", breakerTrip: { errorCode: "loop_detected", count: 2 } };
-  const fallback = {
+  const ordinary = {
     status: "blocked",
     unblockDescriptor: { owner: { agentId: "agent-1" }, action: expect.stringContaining("Circuit breaker tripped") },
   };
 
-  it("sets the server hold when the card has only resolved blockers", async () => {
+  it("hands a no-blocker trip to the server escalation, which reassigns it to the supervisor", async () => {
+    const record = { hop: "supervisor", fromAgentId: "agent-1", toAgentId: "supervisor-1", status: "blocked" };
+    const { result, patches, comments } = await trip({ record });
+    expect(patches).toEqual([
+      { breakerEscalation: { errorCode: "loop_detected", count: 2, failedRunIds: ["run-prev", "run-now"] } },
+    ]);
+    expect(JSON.stringify(patches)).not.toContain("breakerTrip");
+    expect(result).toMatchObject({ blocked: true, escalated: true, breakerHold: false, reason: "breaker_escalated" });
+    expect(result.escalation).toMatchObject({ hop: "supervisor", toAgentId: "supervisor-1" });
+    // The server posts the one evidence comment; the fenced run posts nothing more.
+    expect(comments).toEqual([]);
+    expect(result.commentPosted).toBe(false);
+  });
+
+  it("reports the root hop when the failing agent has no supervisor and the server falls back to Ron", async () => {
+    const record = { hop: "root", fromAgentId: "agent-1", toAgentId: RON, status: "blocked" };
+    const { result, patches } = await trip({ record });
+    expect(patches).toHaveLength(1);
+    expect(patches[0]).toHaveProperty("breakerEscalation");
+    expect(result.escalation).toMatchObject({ hop: "root", toAgentId: RON });
+  });
+
+  it("reports the lead hop when the failing agent is Ron", async () => {
+    const record = { hop: "lead", fromAgentId: RON, toAgentId: RON, lead: "richard", status: "blocked" };
     const { result, patches, comments } = await trip({
-      issue: { status: "in_progress", blockedBy: [{ status: "done" }, { status: "cancelled" }] },
+      agentId: RON,
+      runs: [priorRun("run-prev", RON)],
+      record,
     });
-    expect(patches).toEqual([hold]);
-    expect(result).toMatchObject({ blocked: true, breakerHold: true });
-    expect(comments[0]).toContain("under a circuit-breaker hold");
+    expect(patches[0]).toEqual({
+      breakerEscalation: { errorCode: "loop_detected", count: 2, failedRunIds: ["run-prev", "run-now"] },
+    });
+    expect(result.escalation).toMatchObject({ hop: "lead", lead: "richard" });
+    expect(comments).toEqual([]);
+  });
+
+  it("widens to the card's failures when the caller alone is under the agent cap", async () => {
+    const { patches } = await trip({
+      runs: [priorRun("run-a", "agent-2"), priorRun("run-b", "agent-3"), priorRun("run-c", "agent-4")],
+    });
+    expect((patches[0].breakerEscalation as { failedRunIds: string[] }).failedRunIds).toEqual([
+      "run-a",
+      "run-b",
+      "run-c",
+      "run-now",
+    ]);
+  });
+
+  it("ignores untracked, foreign, and pre-epoch runs when collecting failed run ids", async () => {
+    const { patches } = await trip({
+      runs: [
+        priorRun("run-prev"),
+        { ...priorRun("run-ok"), errorCode: null, status: "succeeded" },
+        { ...priorRun("run-foreign"), contextIssueId: "other-issue" },
+        { ...priorRun("run-old"), createdAt: "2026-12-01T00:00:00Z" },
+      ],
+    });
+    expect((patches[0].breakerEscalation as { failedRunIds: string[] }).failedRunIds).toEqual(["run-prev", "run-now"]);
   });
 
   it("keeps the ordinary blocked payload for a card with an open blocker", async () => {
     const { result, patches, comments } = await trip({
       issue: { status: "in_progress", blockedBy: [{ status: "in_progress" }] },
-      rejectHold: 422,
     });
-    expect(patches).toEqual([fallback]);
+    expect(patches).toEqual([ordinary]);
     expect(result).toMatchObject({ blocked: true, breakerHold: false, noBlockerCard: false });
+    expect(result.escalated).toBeUndefined();
     expect(comments[0]).toContain("unblockDescriptor attached");
   });
 
-  for (const status of [403, 422]) {
-    it(`retries once without breakerTrip when Paperclip returns ${status} and blocks the card`, async () => {
-      const { result, patches, comments } = await trip({ rejectHold: status });
-      expect(patches).toEqual([hold, fallback]);
-      expect(result).toMatchObject({ blocked: true, breakerHold: false, patchStatus: 200, patchError: null });
-      expect(result.reason).toContain(String(status));
-      expect(comments[0]).toContain("without a server circuit-breaker hold");
-      expect(comments[0]).not.toContain("under a circuit-breaker hold");
-    });
-  }
-
-  it("blocks a known conversation issue directly without breakerTrip", async () => {
+  it("blocks a known conversation issue directly without escalating", async () => {
     const { result, patches } = await trip({
       issue: { status: "in_progress", conversationAgentId: "agent-1" },
-      rejectHold: 422,
     });
-    expect(patches).toEqual([fallback]);
+    expect(patches).toEqual([ordinary]);
     expect(result).toMatchObject({ blocked: true, breakerHold: false });
     expect(result.reason).toContain("conversation");
   });
 
-  for (const status of [400, 401, 404, 409, 500]) {
-    it(`does not retry HTTP ${status} and reports the failure`, async () => {
-      const { result, patches, comments } = await trip({ rejectHold: status });
-      expect(patches).toEqual([hold]);
-      expect(result).toMatchObject({ blocked: false, breakerHold: false, patchStatus: status, patchError: "initial patch failure" });
-      expect(comments[0]).toContain(`HTTP ${status}`);
-      expect(comments[0]).toContain("initial patch failure");
+  for (const status of [403, 422]) {
+    it("does not fall back to blocked or a hold when the escalation is refused with " + status, async () => {
+      const { result, patches, comments } = await trip({ reject: status });
+      expect(patches).toHaveLength(1);
+      expect(patches[0]).toHaveProperty("breakerEscalation");
+      expect(result).toMatchObject({ blocked: false, escalated: false, breakerHold: false, patchStatus: status });
+      expect(result.reason).toBe("breaker_escalation_rejected_http_" + status);
+      expect(comments).toHaveLength(1);
+      expect(comments[0]).toContain("[lead-alert]");
+      expect(comments[0]).toContain("HTTP " + status);
+      expect(comments[0]).toContain("escalation refused");
+      expect(comments[0]).not.toContain("circuit-breaker hold");
     });
   }
 
-  it("reports a failed fallback and does not retry again", async () => {
-    const { result, patches, comments } = await trip({ rejectHold: 403, failFallback: 409 });
-    expect(patches).toEqual([hold, fallback]);
-    expect(result).toMatchObject({ blocked: false, breakerHold: false, patchStatus: 409, patchError: "fallback patch failure" });
-    expect(comments[0]).toContain("HTTP 409");
-    expect(comments[0]).toContain("fallback patch failure");
-  });
+  for (const status of [400, 401, 404, 409, 500]) {
+    it("reports HTTP " + status + " from the escalation and does not retry", async () => {
+      const { result, patches, comments } = await trip({ reject: status });
+      expect(patches).toHaveLength(1);
+      expect(result).toMatchObject({ blocked: false, breakerHold: false, patchStatus: status, patchError: "escalation refused" });
+      expect(comments[0]).toContain("HTTP " + status);
+    });
+  }
 });
