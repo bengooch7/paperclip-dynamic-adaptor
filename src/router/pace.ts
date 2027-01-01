@@ -9,7 +9,12 @@ import {
   writeSync,
 } from "node:fs";
 import path from "node:path";
-import { resolveGrokPacePath, STATE_FILE_MODE, tryChmod } from "./inference-state.js";
+import {
+  assertVitestDoesNotWriteLiveInferenceState,
+  resolveGrokPacePath,
+  STATE_FILE_MODE,
+  tryChmod,
+} from "./inference-state.js";
 import type {
   AgentRoutingOverrides,
   PaceEvaluation,
@@ -56,6 +61,7 @@ export function resetGrokPaceExportState(): void {
 }
 
 function atomicWriteGrokPace(filePath: string, snapshot: GrokPaceSnapshot): void {
+  assertVitestDoesNotWriteLiveInferenceState(filePath);
   const dir = path.dirname(filePath);
   const tmpPath = path.join(
     dir,
@@ -95,7 +101,8 @@ function atomicWriteGrokPace(filePath: string, snapshot: GrokPaceSnapshot): void
 
 /**
  * Best-effort, non-secret Grok pace snapshot for MDR's usage speedometer.
- * Never throws. Never chown/chgrp. Coalesces unchanged writes within 5s.
+ * Never throws in production. Never chown/chgrp. Coalesces unchanged writes within 5s.
+ * Under Vitest, a write targeting the live inference-state directory throws.
  */
 export function exportGrokPaceSnapshot(input: {
   paceMultiplier: number;
@@ -105,8 +112,10 @@ export function exportGrokPaceSnapshot(input: {
   nowMs?: number;
   filePath?: string;
 }): boolean {
+  const filePath = input.filePath ?? resolveGrokPacePath();
+  // Guard runs outside the best-effort catch so a live-path write fails the test.
+  assertVitestDoesNotWriteLiveInferenceState(filePath);
   try {
-    const filePath = input.filePath ?? resolveGrokPacePath();
     const snapshot: GrokPaceSnapshot = {
       version: GROK_PACE_SNAPSHOT_VERSION,
       paceMultiplier: clampPaceMultiplier(input.paceMultiplier),

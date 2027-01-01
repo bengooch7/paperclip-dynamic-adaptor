@@ -296,6 +296,7 @@ export async function startThrowawayPaperclip(options = {}) {
       PAPERCLIP_HOME: paperclipHome,
       PAPERCLIP_CONFIG: configPath,
       PAPERCLIP_INFERENCE_STATE_DIR: stateDir,
+      GROK_PACE_PATH: path.join(stateDir, "grok-pace.json"),
       PAPERCLIP_DEPLOYMENT_MODE: "authenticated",
       PAPERCLIP_DEPLOYMENT_EXPOSURE: "private",
       HOST: "127.0.0.1",
