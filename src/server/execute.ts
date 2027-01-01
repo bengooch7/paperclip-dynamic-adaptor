@@ -193,6 +193,15 @@ import {
   releaseHeldSeatLease,
 } from "../router/context-escalation.js";
 import { resolveInferenceStateDir } from "../router/inference-state.js";
+import {
+  chunkHasModelOutput,
+  classifyLocalAttemptForRouting,
+  clearIssueRoutingFailures,
+  recordLocalRoutingPenalty,
+  resolveLocalHostCooldownSeconds,
+  resolveSlowFirstTokenMs,
+} from "../router/local-routing-penalty.js";
+import { readRouterPolicy } from "../router/probes.js";
 import { checkSeatDrift } from "../pool-usage/index.js";
 import type { ProviderEvaluation } from "../router/types.js";
 import { releaseSeatLease, releaseSeatLeaseSync, type SeatLease } from "../router/occupancy.js";
@@ -1355,6 +1364,8 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
           ? createCardProgressTracker()
           : null;
       let spawnedPid: number | null = null;
+      let spawnedAtMs: number | null = null;
+      let firstOutputAtMs: number | null = null;
       let killedForGuardrail = false;
       let sawStdoutLogChunks = false;
       let sawStderrLogChunks = false;
@@ -1390,6 +1401,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
               ? (pidOrMeta as { pid?: unknown }).pid
               : null;
         spawnedPid = typeof rawPid === "number" && Number.isInteger(rawPid) && rawPid > 1 ? rawPid : null;
+        if (spawnedAtMs === null) spawnedAtMs = Date.now();
         lastSpawnedPid = spawnedPid;
         lastChildExited = spawnedPid == null;
         if (
@@ -1408,6 +1420,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         if ((stream === "stdout" || stream === "stderr") && typeof chunk === "string") {
           if (stream === "stdout") {
             sawStdoutLogChunks = true;
+            if (firstOutputAtMs === null && chunkHasModelOutput(chunk)) firstOutputAtMs = Date.now();
             stuckDetector?.feed(chunk);
             compactionMonitor?.feed(chunk);
             cardProgressTracker?.feed(chunk);
@@ -1420,6 +1433,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       };
 
       let proc: Awaited<ReturnType<typeof runAdapterExecutionTargetProcess>>;
+      const attemptStartedAtMs = Date.now();
       try {
         proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
           onProcessStopped: providerStop.beginInvocation(),
@@ -1467,11 +1481,18 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       }
 
       const parsed = parseGrokJsonl(proc.stdout);
+      const attemptEndedAtMs = Date.now();
       if (parsed.model) lastResolvedModel = parsed.model;
       const escalationState = escalationMonitor?.getState();
       return {
         proc,
         parsed,
+        timing: {
+          startedAtMs: spawnedAtMs ?? attemptStartedAtMs,
+          firstOutputAtMs,
+          endedAtMs: attemptEndedAtMs,
+          streamedStdout: sawStdoutLogChunks,
+        },
         guardrails: { stuckTrip, compactionTrip, compactionCount, lastUsageTokens, streamCardProgress },
         escalation: {
           tripped: Boolean(escalationState?.tripped),
@@ -1730,10 +1751,61 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       }
     };
 
+    const applyLocalRoutingPenalty = async (
+      attempt: Awaited<ReturnType<typeof runAttempt>>,
+      baseResult: AdapterExecutionResult,
+    ): Promise<void> => {
+      if (!parsedDynamicRouter?.policyPath || parsedDynamicRouter.enforce !== true) return;
+      const hostId = localSeatLease?.host ?? env.PAPERCLIP_DYNAMIC_ROUTER_HOST ?? null;
+      const ranLocal = routedProviderKind === "local" || Boolean(localSeatLease);
+      if (!ranLocal) return;
+      if (ctx.signal?.aborted || baseResult.errorCode === "cancelled") return;
+      const issueId = guardrailIssueId ?? flowIssueId ?? null;
+      const policy = readRouterPolicy(parsedDynamicRouter.policyPath);
+      const reason = classifyLocalAttemptForRouting({
+        timedOut: Boolean(attempt.proc.timedOut),
+        startedAtMs: attempt.timing.startedAtMs,
+        firstOutputAtMs: attempt.timing.firstOutputAtMs,
+        endedAtMs: attempt.timing.endedAtMs,
+        streamedStdout: attempt.timing.streamedStdout,
+        slowFirstTokenMs: resolveSlowFirstTokenMs(policy),
+      });
+      const warn = (message: string) => {
+        void onLog("stderr", "[dynamic-router] " + message + "\n").catch(() => undefined);
+      };
+      if (reason) {
+        const recorded = recordLocalRoutingPenalty({
+          stateDir: resolveInferenceStateDir(),
+          issueId,
+          hostId,
+          reason,
+          cooldownSeconds: resolveLocalHostCooldownSeconds(policy),
+          warn,
+        });
+        await onLog(
+          "stderr",
+          "[dynamic-router] local-routing-penalty reason=" + reason +
+            " host=" + (hostId ?? "unknown") +
+            " issueId=" + (issueId ?? "none") +
+            " routingFailures=" + recorded.issueCount +
+            " cooldownUntil=" + (recorded.cooldownUntil ?? "none") + "\n",
+        ).catch(() => undefined);
+        return;
+      }
+      const succeeded =
+        !attempt.proc.timedOut &&
+        (baseResult.exitCode ?? 0) === 0 &&
+        !baseResult.errorCode;
+      if (succeeded && issueId) {
+        clearIssueRoutingFailures(issueId, { stateDir: resolveInferenceStateDir(), warn });
+      }
+    };
+
     const finalizeWithGuardrails = async (
       attempt: Awaited<ReturnType<typeof runAttempt>>,
       baseResult: AdapterExecutionResult,
     ): Promise<AdapterExecutionResult> => {
+      await applyLocalRoutingPenalty(attempt, baseResult);
       if (!guardrailsConfig) {
         return isXUltraFallbackRun ? applyXUltraFallbackReporting(baseResult, model) : baseResult;
       }

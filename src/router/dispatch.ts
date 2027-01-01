@@ -3,6 +3,7 @@ import { isLocalOnlyTask } from "./context-escalation.js";
 import { DEFAULT_RETRY_STATE_PATH, readIssueRetrySummary } from "../guardrails/circuit-breaker.js";
 import { appendDecisionLog } from "./decision-log.js";
 import { readDrainState } from "./drain.js";
+import { readIssueRoutingFailures } from "./local-routing-penalty.js";
 import { route } from "./engine.js";
 import {
   buildProviderEvalSteps,
@@ -526,7 +527,15 @@ export async function resolveDynamicRoute(input: {
 
   const ctxPrevFailures = parseNonNegInt(safeContext.previousFailures);
   const inputPrevFailures = parseNonNegInt(input.previousFailures);
-  const previousFailures = Math.max(ctxPrevFailures ?? 0, inputPrevFailures ?? 0, retrySummary.cardFailures);
+  // Separate routing-only count: local timeouts and slow first tokens (option 2).
+  // Never part of the circuit breaker counts.
+  const routingFailures = issueId ? readIssueRoutingFailures(issueId, { stateDir }) : 0;
+  const previousFailures = Math.max(
+    ctxPrevFailures ?? 0,
+    inputPrevFailures ?? 0,
+    retrySummary.cardFailures,
+    routingFailures,
+  );
   const job = {
     id: jobId,
     mode: parsed.mode,
