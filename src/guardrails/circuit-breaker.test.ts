@@ -7,6 +7,7 @@ import {
   EMPTY_SUCCESS_ERROR_CODE,
   MAX_TURNS_ERROR_CODE,
   blockIssueAfterRetryCap,
+  resolveBreakerMode,
   clearIssueLatch,
   detectEmptySuccess,
   evaluateIssueBreakerFromRuns,
@@ -217,18 +218,9 @@ describe("circuit-breaker", () => {
       });
       expect(noBlocker.noBlockerCard).toBe(true);
       expect(noBlocker.latched).toBe(true);
-      expect(noBlocker.commentPosted).toBe(false);
-      // GOO-4457 / Handbook 7.2: a trip with no blocker card goes to the server's
-      // breakerEscalation handoff, which reassigns it to the failing agent's supervisor.
-      const escPatch = calls.find((c) => c.method === "PATCH");
-      expect(escPatch, "trip without a blocker card must PATCH breakerEscalation").toBeTruthy();
-      const escBody = JSON.parse(escPatch?.body ?? "{}");
-      expect(Object.keys(escBody)).toEqual(["breakerEscalation"]);
-      expect(escBody.breakerEscalation).toMatchObject({ errorCode: "loop_detected", count: 2 });
-      expect(noBlocker.blocked).toBe(true);
-      expect(noBlocker.breakerHold).toBe(false);
-      expect(noBlocker.escalated).toBe(true);
-      expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/comments"))).toBe(false);
+      expect(noBlocker.blocked).toBe(false);
+      expect(noBlocker.commentPosted).toBe(true);
+      expect(calls.some((c) => c.method === "PATCH")).toBe(false);
       expect(isIssueLatched({ statePath: dir, issueId: "issue-no-blocker" })?.latched).toBe(true);
 
       calls.length = 0;
@@ -585,15 +577,20 @@ describe("circuit-breaker supervisor escalation", () => {
     agentId?: string | null;
     runId?: string | null;
     hasRealBlocker?: boolean;
+    breakerMode?: "legacy" | "escalate";
+    activity?: Array<Record<string, unknown>>;
+    me?: Record<string, unknown>;
   } = {}) {
     const patches: Array<Record<string, unknown>> = [];
     const comments: string[] = [];
+    const sequence: string[] = [];
     const issue = options.issue ?? { status: "in_progress", blockedBy: [] };
     const runs = options.runs ?? [priorRun("run-prev")];
     const fetchImpl = async (url: string, init?: { method?: string; body?: string }) => {
       if (init?.method === "PATCH") {
         const body = JSON.parse(init.body ?? "{}") as Record<string, unknown>;
         patches.push(body);
+        sequence.push("PATCH");
         if (body.breakerEscalation && options.reject) {
           return { ok: false, status: options.reject, json: async () => ({ error: "escalation refused" }) };
         }
@@ -604,9 +601,12 @@ describe("circuit-breaker supervisor escalation", () => {
       }
       if (init?.method === "POST" && url.endsWith("/comments")) {
         comments.push(String(JSON.parse(init.body ?? "{}").body));
+        sequence.push("COMMENT");
         return { ok: true, status: 201, json: async () => ({}) };
       }
       if (url.endsWith("/runs")) return { ok: true, status: 200, json: async () => runs };
+      if (url.includes("/activity")) return { ok: true, status: 200, json: async () => options.activity ?? [] };
+      if (url.endsWith("/api/agents/me")) return { ok: true, status: 200, json: async () => options.me ?? { role: "engineer" } };
       return { ok: true, status: 200, json: async () => issue };
     };
     const result = await blockIssueAfterRetryCap({
@@ -620,9 +620,10 @@ describe("circuit-breaker supervisor escalation", () => {
       runId: options.runId === undefined ? "run-now" : options.runId,
       currentStatus: "in_progress",
       ...(options.hasRealBlocker === undefined ? {} : { hasRealBlocker: options.hasRealBlocker }),
+      breakerMode: options.breakerMode ?? "escalate",
       fetchImpl,
     });
-    return { result, patches, comments };
+    return { result, patches, comments, sequence };
   }
 
   const ordinary = {
@@ -654,16 +655,22 @@ describe("circuit-breaker supervisor escalation", () => {
 
   it("reports the lead hop when the failing agent is Ron", async () => {
     const record = { hop: "lead", fromAgentId: RON, toAgentId: RON, lead: "richard", status: "blocked" };
-    const { result, patches, comments } = await trip({
+    const { result, patches, comments, sequence } = await trip({
       agentId: RON,
       runs: [priorRun("run-prev", RON)],
       record,
+      me: { role: "ceo" },
     });
     expect(patches[0]).toEqual({
       breakerEscalation: { errorCode: "loop_detected", count: 2, failedRunIds: ["run-prev", "run-now"] },
     });
     expect(result.escalation).toMatchObject({ hop: "lead", lead: "richard" });
-    expect(comments).toEqual([]);
+    // The lead hop wakes nobody, so the existing [lead-alert] comment path fires once,
+    // before the PATCH, because the run is fenced from comments afterwards.
+    expect(comments).toHaveLength(1);
+    expect(comments[0]).toContain("[lead-alert]");
+    expect(comments[0]).toContain("lead intervention required");
+    expect(sequence).toEqual(["COMMENT", "PATCH"]);
   });
 
   it("widens to the card's failures when the caller alone is under the agent cap", async () => {
@@ -732,4 +739,179 @@ describe("circuit-breaker supervisor escalation", () => {
       expect(comments[0]).toContain("HTTP " + status);
     });
   }
+});
+
+const ISA = "2b9dc387-7ec9-4f83-b364-eeda79bd0469";
+
+describe("breakerMode gate", () => {
+  it("defaults to legacy and lets a per-agent rule or the global setting choose escalate", () => {
+    expect(resolveBreakerMode({})).toBe("legacy");
+    expect(resolveBreakerMode({ policy: {}, agentId: ISA })).toBe("legacy");
+    expect(resolveBreakerMode({ policy: { breakerMode: "escalate" }, agentId: "agent-1" })).toBe("escalate");
+    expect(resolveBreakerMode({ policy: { breakerMode: "nonsense" }, agentId: "agent-1" })).toBe("legacy");
+    const policy = { breakerModeRules: [{ agentIds: [ISA], mode: "escalate" }] };
+    expect(resolveBreakerMode({ policy, agentId: ISA })).toBe("escalate");
+    expect(resolveBreakerMode({ policy, agentId: "agent-1" })).toBe("legacy");
+    expect(
+      resolveBreakerMode({
+        policy: { breakerMode: "escalate", breakerModeRules: [{ agentIds: [ISA], mode: "legacy" }] },
+        agentId: ISA,
+      }),
+    ).toBe("legacy");
+    // S6 reads guardrails.breakerMode; honor it when the policy says nothing.
+    expect(resolveBreakerMode({ policy: {}, agentId: ISA, guardrailsBreakerMode: "escalate" })).toBe("escalate");
+    expect(resolveBreakerMode({ policy: { breakerMode: "legacy" }, agentId: ISA, guardrailsBreakerMode: "escalate" })).toBe("legacy");
+  });
+
+  it("keeps the legacy no-blocker trip byte-for-byte when breakerMode is legacy", async () => {
+    const calls: Array<{ method?: string; body?: string }> = [];
+    const fetchImpl = async (_url: string, init?: { method?: string; body?: string }) => {
+      calls.push({ method: init?.method, body: init?.body });
+      return { ok: true, status: 200, json: async () => ({ status: "in_progress", blockedBy: [] }) };
+    };
+    const result = await blockIssueAfterRetryCap({
+      apiBaseUrl: "http://127.0.0.1:3100",
+      authToken: "test-token",
+      issueId: "issue-legacy",
+      agentId: "agent-1",
+      agentName: "Worker",
+      errorCode: "loop_detected",
+      count: 2,
+      runId: "run-now",
+      currentStatus: "in_progress",
+      breakerMode: "legacy",
+      fetchImpl,
+    });
+    expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+    const comment = calls.find((c) => c.method === "POST");
+    expect(JSON.parse(comment?.body ?? "{}").body).toBe(
+      "[lead-alert] Circuit breaker tripped for Worker (agentId=agent-1 errorCode=loop_detected count=2 blocked=false latched=false runId=run-now): 2 automatic failures with errorCode=loop_detected. Card latched against automatic wakes without setting status=blocked (no real blocker card). To release and run the agent from the Paperclip UI: post a comment on this card (or reassign / change status, or click Retry if shown); automatic wakes stay suppressed until a human board action clears the latch.",
+    );
+    expect(result).toEqual({
+      blocked: false,
+      patchStatus: null,
+      patchError: null,
+      preservedInReview: false,
+      preservedPendingStage: false,
+      noBlockerCard: true,
+      latched: false,
+      commentPosted: true,
+    });
+  });
+});
+
+describe("escalation window and lead hop", () => {
+  const priorRun = (id: string, agentId: string, createdAt: string) => ({
+    runId: id,
+    contextIssueId: "issue-esc",
+    agentId,
+    status: "failed",
+    errorCode: "loop_detected",
+    createdAt,
+  });
+
+  async function trip(options: {
+    runs: Array<Record<string, unknown>>;
+    activity?: Array<Record<string, unknown>>;
+    me?: Record<string, unknown>;
+    record?: Record<string, unknown>;
+    agentId?: string;
+  }) {
+    const patches: Array<Record<string, unknown>> = [];
+    const comments: string[] = [];
+    const sequence: string[] = [];
+    const issue = { status: "in_progress", blockedBy: [] };
+    const fetchImpl = async (url: string, init?: { method?: string; body?: string }) => {
+      if (init?.method === "PATCH") {
+        patches.push(JSON.parse(init.body ?? "{}") as Record<string, unknown>);
+        sequence.push("PATCH");
+        return { ok: true, status: 200, json: async () => ({ ...issue, status: "blocked", breakerEscalation: options.record ?? {} }) };
+      }
+      if (init?.method === "POST" && url.endsWith("/comments")) {
+        comments.push(String(JSON.parse(init.body ?? "{}").body));
+        sequence.push("COMMENT");
+        return { ok: true, status: 201, json: async () => ({}) };
+      }
+      if (url.endsWith("/runs")) return { ok: true, status: 200, json: async () => options.runs };
+      if (url.includes("/activity")) return { ok: true, status: 200, json: async () => options.activity ?? [] };
+      if (url.endsWith("/api/agents/me")) return { ok: true, status: 200, json: async () => options.me ?? { role: "engineer" } };
+      return { ok: true, status: 200, json: async () => issue };
+    };
+    const result = await blockIssueAfterRetryCap({
+      apiBaseUrl: "http://127.0.0.1:3100",
+      authToken: "test-token",
+      issueId: "issue-esc",
+      agentId: options.agentId ?? "supervisor-1",
+      agentName: "Supervisor",
+      errorCode: "loop_detected",
+      count: 2,
+      runId: "run-now",
+      currentStatus: "in_progress",
+      breakerMode: "escalate",
+      fetchImpl,
+    });
+    return { result, patches, comments, sequence };
+  }
+
+  it("drops failures from before the latest issue.breaker_escalated", async () => {
+    const { patches } = await trip({
+      runs: [
+        priorRun("run-worker-1", "agent-1", "2026-12-30T06:00:00Z"),
+        priorRun("run-worker-2", "agent-1", "2026-12-30T06:05:00Z"),
+        priorRun("run-sup-1", "supervisor-1", "2026-12-30T07:00:00Z"),
+      ],
+      activity: [
+        {
+          action: "issue.breaker_escalated",
+          actorType: "system",
+          createdAt: "2026-12-30T06:10:00Z",
+          details: { hop: "supervisor" },
+        },
+      ],
+      record: { hop: "root", fromAgentId: "supervisor-1", toAgentId: RON },
+    });
+    const ids = (patches[0].breakerEscalation as { failedRunIds: string[] }).failedRunIds;
+    expect(ids).toEqual(["run-sup-1", "run-now"]);
+    expect(ids).not.toContain("run-worker-1");
+  });
+
+  it("alerts once before the PATCH when the failing agent is the root", async () => {
+    const { comments, sequence, patches } = await trip({
+      agentId: RON,
+      me: { role: "ceo" },
+      runs: [priorRun("run-prev", RON, "2026-12-30T06:00:00Z")],
+      record: { hop: "lead", fromAgentId: RON, toAgentId: RON, lead: "richard" },
+    });
+    expect(patches).toHaveLength(1);
+    expect(comments).toHaveLength(1);
+    expect(comments[0]).toContain("[lead-alert]");
+    expect(sequence).toEqual(["COMMENT", "PATCH"]);
+  });
+
+  it("alerts once when a prior root hop makes this trip the lead hop", async () => {
+    const { comments, sequence } = await trip({
+      runs: [priorRun("run-ron", RON, "2026-12-30T08:00:00Z")],
+      activity: [
+        {
+          action: "issue.breaker_escalated",
+          actorType: "system",
+          createdAt: "2026-12-30T07:00:00Z",
+          details: { hop: "root" },
+        },
+      ],
+      record: { hop: "lead", lead: "richard" },
+    });
+    expect(comments.filter((c) => c.includes("[lead-alert]"))).toHaveLength(1);
+    expect(sequence).toEqual(["COMMENT", "PATCH"]);
+  });
+
+  it("does not alert before a supervisor hop", async () => {
+    const { comments, sequence } = await trip({
+      agentId: "agent-1",
+      runs: [priorRun("run-prev", "agent-1", "2026-12-30T06:00:00Z")],
+      record: { hop: "supervisor", toAgentId: "supervisor-1" },
+    });
+    expect(comments).toEqual([]);
+    expect(sequence).toEqual(["PATCH"]);
+  });
 });

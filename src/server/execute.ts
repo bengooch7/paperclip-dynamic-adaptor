@@ -148,6 +148,7 @@ import {
   hasMaxTurnsReachedEvent,
   TRACKED_BREAKER_ERROR_CODES,
   blockIssueAfterRetryCap,
+  resolveBreakerMode,
   clearIssueLatch,
   createCardProgressTracker,
   createCompactionMonitor,
@@ -1761,6 +1762,14 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
             currentStatus: beforeSnapshot?.status ?? null,
             executionStateStatus: beforeSnapshot?.executionStateStatus ?? null,
             ...(hasServerCredentials ? {} : { statePath: guardrailsConfig.retryStatePath }),
+            breakerMode: resolveBreakerMode({
+              policy: readRouterPolicy(
+                parsedDynamicRouter?.policyPath || path.join(os.homedir(), ".paperclip", "router-policy.json"),
+              ),
+              agentId: agent.id ?? null,
+              guardrailsBreakerMode: (config.guardrails as Record<string, unknown> | undefined)?.breakerMode,
+            }),
+            breakerEpochAt: guardrailsConfig.breakerEpochAt,
           }).catch(() => ({
             blocked: false,
             patchStatus: null,
