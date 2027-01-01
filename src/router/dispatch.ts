@@ -30,6 +30,7 @@ import {
 } from "./local-seat.js";
 import { extractIssueMetadataFromContext } from "./issue-metadata.js";
 import { hostMeetsContextFloor, matchPlanningModeRule } from "./planning-mode.js";
+import { applyAgentTurnBudgetRule, matchAgentTurnBudgetRule } from "./agent-turn-budget.js";
 import { readOccupancy, releaseSeatLease, type SeatLease } from "./occupancy.js";
 import { exportGrokPaceSnapshot } from "./pace.js";
 import { collectSnapshot, readPrivateFile, readRouterPolicy, type LocalHostTarget } from "./probes.js";
@@ -548,7 +549,13 @@ export async function resolveDynamicRoute(input: {
     previousFailures,
     ...(routingFailures > 0 ? { routingFailures } : {}),
     ...(planningTurnBudget !== undefined ? { turnBudget: planningTurnBudget } : {}),
-    overrides: parsed.overrides,
+    // GOO-4335: policy agentTurnBudgetRules for this agent, unless a planning-mode
+    // budget or a valid adapter-config turn override takes precedence.
+    overrides: applyAgentTurnBudgetRule(
+      parsed.overrides,
+      matchAgentTurnBudgetRule(policy, input.agentId),
+      planningTurnBudget,
+    ),
   };
   const profile = resolveJobProfile(job, classification, {
     trajectoryFactor: policy.localTrajectoryFactor,
