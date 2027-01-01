@@ -566,3 +566,118 @@ describe("circuit-breaker", () => {
     ).toBe(exitNullNoError);
   });
 });
+
+describe("circuit-breaker server hold", () => {
+  async function trip(options: {
+    issue?: Record<string, unknown>;
+    rejectHold?: number;
+    failFallback?: number;
+  } = {}) {
+    const patches: Array<Record<string, unknown>> = [];
+    const comments: string[] = [];
+    const issue = options.issue ?? { status: "in_progress", blockedBy: [] };
+    const fetchImpl = async (url: string, init?: { method?: string; body?: string }) => {
+      if (init?.method === "PATCH") {
+        const body = JSON.parse(init.body ?? "{}") as Record<string, unknown>;
+        patches.push(body);
+        if (body.breakerTrip && options.rejectHold) {
+          return { ok: false, status: options.rejectHold, json: async () => ({ error: "initial patch failure" }) };
+        }
+        if (!body.breakerTrip && options.failFallback) {
+          return { ok: false, status: options.failFallback, json: async () => ({ error: "fallback patch failure" }) };
+        }
+        // Paperclip requires a blocker, pending interaction/approval, descriptor, or breakerTrip.
+        const open = Array.isArray(issue.blockedBy) &&
+          (issue.blockedBy as Array<{ status?: string }>).some((b) => b.status !== "done" && b.status !== "cancelled");
+        if (!body.breakerTrip && !body.unblockDescriptor && !open) {
+          return {
+            ok: false,
+            status: 422,
+            json: async () => ({ error: "Entering blocked requires unresolved blockers, a pending interaction/approval, or unblockDescriptor" }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+      }
+      if (init?.method === "POST" && url.endsWith("/comments")) {
+        comments.push(String(JSON.parse(init.body ?? "{}").body));
+      }
+      return { ok: true, status: 200, json: async () => issue };
+    };
+    const result = await blockIssueAfterRetryCap({
+      apiBaseUrl: "http://127.0.0.1:3100",
+      authToken: "test-token",
+      issueId: "issue-hold",
+      agentId: "agent-1",
+      agentName: "Worker",
+      errorCode: "loop_detected",
+      count: 2,
+      currentStatus: "in_progress",
+      fetchImpl,
+    });
+    return { result, patches, comments };
+  }
+
+  const hold = { status: "blocked", breakerTrip: { errorCode: "loop_detected", count: 2 } };
+  const fallback = {
+    status: "blocked",
+    unblockDescriptor: { owner: { agentId: "agent-1" }, action: expect.stringContaining("Circuit breaker tripped") },
+  };
+
+  it("sets the server hold when the card has only resolved blockers", async () => {
+    const { result, patches, comments } = await trip({
+      issue: { status: "in_progress", blockedBy: [{ status: "done" }, { status: "cancelled" }] },
+    });
+    expect(patches).toEqual([hold]);
+    expect(result).toMatchObject({ blocked: true, breakerHold: true });
+    expect(comments[0]).toContain("under a circuit-breaker hold");
+  });
+
+  it("keeps the ordinary blocked payload for a card with an open blocker", async () => {
+    const { result, patches, comments } = await trip({
+      issue: { status: "in_progress", blockedBy: [{ status: "in_progress" }] },
+      rejectHold: 422,
+    });
+    expect(patches).toEqual([fallback]);
+    expect(result).toMatchObject({ blocked: true, breakerHold: false, noBlockerCard: false });
+    expect(comments[0]).toContain("unblockDescriptor attached");
+  });
+
+  for (const status of [403, 422]) {
+    it(`retries once without breakerTrip when Paperclip returns ${status} and blocks the card`, async () => {
+      const { result, patches, comments } = await trip({ rejectHold: status });
+      expect(patches).toEqual([hold, fallback]);
+      expect(result).toMatchObject({ blocked: true, breakerHold: false, patchStatus: 200, patchError: null });
+      expect(result.reason).toContain(String(status));
+      expect(comments[0]).toContain("without a server circuit-breaker hold");
+      expect(comments[0]).not.toContain("under a circuit-breaker hold");
+    });
+  }
+
+  it("blocks a known conversation issue directly without breakerTrip", async () => {
+    const { result, patches } = await trip({
+      issue: { status: "in_progress", conversationAgentId: "agent-1" },
+      rejectHold: 422,
+    });
+    expect(patches).toEqual([fallback]);
+    expect(result).toMatchObject({ blocked: true, breakerHold: false });
+    expect(result.reason).toContain("conversation");
+  });
+
+  for (const status of [400, 401, 404, 409, 500]) {
+    it(`does not retry HTTP ${status} and reports the failure`, async () => {
+      const { result, patches, comments } = await trip({ rejectHold: status });
+      expect(patches).toEqual([hold]);
+      expect(result).toMatchObject({ blocked: false, breakerHold: false, patchStatus: status, patchError: "initial patch failure" });
+      expect(comments[0]).toContain(`HTTP ${status}`);
+      expect(comments[0]).toContain("initial patch failure");
+    });
+  }
+
+  it("reports a failed fallback and does not retry again", async () => {
+    const { result, patches, comments } = await trip({ rejectHold: 403, failFallback: 409 });
+    expect(patches).toEqual([hold, fallback]);
+    expect(result).toMatchObject({ blocked: false, breakerHold: false, patchStatus: 409, patchError: "fallback patch failure" });
+    expect(comments[0]).toContain("HTTP 409");
+    expect(comments[0]).toContain("fallback patch failure");
+  });
+});

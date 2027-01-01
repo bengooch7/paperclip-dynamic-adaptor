@@ -1011,6 +1011,7 @@ export async function blockIssueAfterRetryCap(input: {
     let status = currentStatus;
     let execStateStatus = executionStateStatus;
     let hasBlockerCard = hasRealBlocker;
+    let isConversation = false;
     if (!status || hasBlockerCard === undefined) {
       const getRes = await fetchImpl(`${base}/api/issues/${encodeURIComponent(issueId)}`, {
         headers: { Authorization: `Bearer ${authToken}` },
@@ -1027,19 +1028,19 @@ export async function blockIssueAfterRetryCap(input: {
         if (hasBlockerCard === undefined) {
           hasBlockerCard = issueHasRealBlockerCard(issue);
         }
+        isConversation = Boolean(issue?.conversationAgentId);
       }
     }
 
     const isInReview = String(status || "").toLowerCase() === "in_review";
     const hasPendingStage = String(execStateStatus || "").toLowerCase() === "pending";
     const noBlockerCard = hasBlockerCard !== true;
-    // GOO-4457: every trip outside review sets the server breaker hold (gfBreakerHold) via
-    // breakerTrip, including cards with no blocker card. The hold makes Paperclip skip queued
-    // and dispatched wakes for the card, and a comment cannot reopen it; only an explicit
-    // status change from an authenticated human board session clears it.
+    // GOO-4457: a trip outside review on a card without open blockers sets gfBreakerHold.
+    // Cards with open blockers keep the ordinary payload so closing the blocker still wakes the builder.
     const skipPatch = isInReview || hasPendingStage;
     let blocked = false;
     let breakerHold = false;
+    let holdTrace: string | undefined;
     let patchStatus: number | null = null;
     let patchError: string | null = null;
 
@@ -1049,22 +1050,35 @@ export async function blockIssueAfterRetryCap(input: {
           0,
           2000,
         );
-      const patchPayload: Record<string, unknown> = {
-        status: "blocked",
-        breakerTrip: { errorCode, count: Number.isInteger(count) && count >= 1 ? count : 1 },
+      const patchPayload: Record<string, unknown> = { status: "blocked" };
+      const setUnblockDescriptor = () => {
+        if (agentId) patchPayload.unblockDescriptor = { owner: { agentId }, action };
       };
-      if (!noBlockerCard && agentId) {
-        patchPayload.unblockDescriptor = { owner: { agentId }, action };
+      if (!noBlockerCard) {
+        setUnblockDescriptor();
+      } else if (isConversation) {
+        holdTrace = "breaker_hold_skipped_conversation";
+        setUnblockDescriptor();
+      } else {
+        patchPayload.breakerTrip = { errorCode, count: Number.isInteger(count) && count >= 1 ? count : 1 };
       }
-      const patchRes = await fetchImpl(`${base}/api/issues/${encodeURIComponent(issueId)}`, {
+      const sendPatch = () => fetchImpl(`${base}/api/issues/${encodeURIComponent(issueId)}`, {
         method: "PATCH",
         headers,
         body: JSON.stringify(patchPayload),
         signal: AbortSignal.timeout(PAPERCLIP_FETCH_TIMEOUT_MS),
       });
+      let patchRes = await sendPatch();
+      if ("breakerTrip" in patchPayload && !patchRes?.ok && (patchRes?.status === 403 || patchRes?.status === 422)) {
+        holdTrace = `breaker_hold_rejected_http_${patchRes.status}`;
+        delete patchPayload.breakerTrip;
+        // Paperclip rejects plain blocked when the card has no open blocker.
+        setUnblockDescriptor();
+        patchRes = await sendPatch();
+      }
       patchStatus = typeof patchRes?.status === "number" ? patchRes.status : null;
       blocked = Boolean(patchRes?.ok);
-      breakerHold = blocked;
+      breakerHold = blocked && "breakerTrip" in patchPayload;
       if (!blocked) {
         let extracted = "";
         try {
@@ -1108,7 +1122,9 @@ export async function blockIssueAfterRetryCap(input: {
         ? `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Card has an active pending execution stage (status=${status}); skipping PATCH blocked to avoid stage conflict; lead intervention required.`
         : noBlockerCard
           ? blocked
-            ? `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Card set to blocked under a circuit-breaker hold (no real blocker card), so Paperclip stops dispatching wakes for it. A comment does not release the hold; a person must change the status from the Paperclip UI.`
+            ? breakerHold
+              ? `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Card set to blocked under a circuit-breaker hold (no real blocker card), so Paperclip stops dispatching wakes for it. A comment does not release the hold; a person must change the status from the Paperclip UI.`
+              : `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Card set to blocked without a server circuit-breaker hold (no real blocker card; ${holdTrace}); lead intervention required.`
             : `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Attempted to set a circuit-breaker hold (no real blocker card) but Paperclip returned HTTP ${patchStatus ?? "unknown"}${patchError ? ` (detail: ${patchError})` : ""}; automatic wakes may still be dispatched and skipped by the adaptor latch; lead intervention required immediately.`
           : blocked
             ? `[lead-alert] Circuit breaker tripped for ${agentName || "agent"} (${metaParts}): ${count} automatic failures with errorCode=${errorCode}. Card set to blocked (unblockDescriptor attached) so it is not re-woken; lead review required.`
@@ -1130,6 +1146,7 @@ export async function blockIssueAfterRetryCap(input: {
       noBlockerCard,
       latched,
       breakerHold,
+      ...(holdTrace ? { reason: holdTrace } : {}),
       commentPosted: Boolean(commentRes?.ok),
     };
   } catch (err) {

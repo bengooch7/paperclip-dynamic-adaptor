@@ -1769,7 +1769,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
           }));
           await onLog(
             "stderr",
-            `[guardrails] circuit-breaker-blocked issueId=${guardrailIssueId} errorCode=${finalResult.errorCode} count=${count} cardCount=${cardCount} latched=${blockRes.latched ?? false} blocked=${blockRes.blocked} patchStatus=${blockRes.patchStatus ?? "none"}\n`,
+            `[guardrails] circuit-breaker-blocked issueId=${guardrailIssueId} errorCode=${finalResult.errorCode} count=${count} cardCount=${cardCount} latched=${blockRes.latched ?? false} blocked=${blockRes.blocked} patchStatus=${blockRes.patchStatus ?? "none"}${("reason" in blockRes && blockRes.reason) ? ` reason=${blockRes.reason}` : ""}\n`,
           );
         }
         return;
