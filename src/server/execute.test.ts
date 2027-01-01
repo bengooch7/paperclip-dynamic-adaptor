@@ -3491,4 +3491,58 @@ describe("grok_local execute", () => {
       expect(capturedPrompt).toMatch(/\bFAIL\b/);
     });
   });
+
+  it("refreshes paperclip-wrapper-instructions/<agentId>/AGENTS.md from the managed bundle before the next run", async () => {
+    const previousPaperclipHome = process.env.PAPERCLIP_HOME;
+    const previousGrokHome = process.env.GROK_HOME;
+    const root = await makeTempRoot();
+    process.env.PAPERCLIP_HOME = root;
+    delete process.env.GROK_HOME;
+    const agentId = "agent-1";
+    const grokHome = path.join(root, "agent-grok-home");
+    const bundlePath = path.join(root, "companies", "company-1", "agents", agentId, "instructions", "AGENTS.md");
+    const stagedPath = path.join(grokHome, "paperclip-wrapper-instructions", agentId, "AGENTS.md");
+    const original = "Ask Ben first v1\n";
+    const updated = "Ask Ben first v2\n";
+    try {
+      await fs.mkdir(path.dirname(bundlePath), { recursive: true });
+      await fs.mkdir(grokHome, { recursive: true });
+      await fs.writeFile(path.join(grokHome, "config.toml"), "", "utf8");
+      await fs.writeFile(bundlePath, original, "utf8");
+
+      const ctx = await makeCtx("run-refresh-staged-1", path.join(root, "workspace"));
+      ctx.config.instructionsFilePath = bundlePath;
+      ctx.config.env = { GROK_HOME: grokHome };
+      ctx.config.promptTemplate = original;
+
+      const prompts: string[] = [];
+      runProcessMock.mockImplementation(async (_runId, _target, _command, args) => {
+        const promptIndex = args.indexOf("--prompt-file");
+        prompts.push(await fs.readFile(args[promptIndex + 1], "utf8"));
+        return makeSuccessfulRunResult();
+      });
+
+      await execute(ctx);
+      expect(await fs.readFile(stagedPath, "utf8")).toBe(original);
+      expect(prompts[0]).toContain(original.trim());
+
+      await fs.writeFile(path.join(path.dirname(stagedPath), "NOTES.md"), "stale extra rule\n", "utf8");
+      await fs.writeFile(bundlePath, updated, "utf8");
+      ctx.runId = "run-refresh-staged-2";
+      ctx.config.promptTemplate = updated;
+      await execute(ctx);
+
+      expect(stagedPath).toContain(`paperclip-wrapper-instructions/${agentId}/AGENTS.md`);
+      expect(await fs.readFile(stagedPath, "utf8")).toBe(updated);
+      expect(prompts[1]).toContain(updated.trim());
+      expect(await fs.readdir(path.dirname(stagedPath))).toEqual(["AGENTS.md"]);
+      const configText = await fs.readFile(path.join(grokHome, "config.toml"), "utf8");
+      expect(configText).toContain(path.dirname(stagedPath));
+    } finally {
+      if (previousPaperclipHome === undefined) delete process.env.PAPERCLIP_HOME;
+      else process.env.PAPERCLIP_HOME = previousPaperclipHome;
+      if (previousGrokHome === undefined) delete process.env.GROK_HOME;
+      else process.env.GROK_HOME = previousGrokHome;
+    }
+  });
 });
