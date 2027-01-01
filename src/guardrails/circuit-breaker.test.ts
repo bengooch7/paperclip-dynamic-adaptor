@@ -573,6 +573,7 @@ describe("circuit-breaker supervisor escalation", () => {
     issue?: Record<string, unknown>;
     runs?: Array<Record<string, unknown>>;
     record?: Record<string, unknown>;
+    okResponse?: { body?: unknown; invalidJson?: boolean };
     reject?: number;
     agentId?: string | null;
     runId?: string | null;
@@ -595,6 +596,17 @@ describe("circuit-breaker supervisor escalation", () => {
           return { ok: false, status: options.reject, json: async () => ({ error: "escalation refused" }) };
         }
         if (body.breakerEscalation) {
+          const override = options.okResponse;
+          if (override) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => {
+                if (override.invalidJson) throw new Error("invalid JSON");
+                return override.body as Record<string, unknown>;
+              },
+            };
+          }
           return { ok: true, status: 200, json: async () => ({ ...issue, status: "blocked", breakerEscalation: options.record ?? {} }) };
         }
         return { ok: true, status: 200, json: async () => ({}) };
@@ -707,14 +719,51 @@ describe("circuit-breaker supervisor escalation", () => {
     expect(comments[0]).toContain("unblockDescriptor attached");
   });
 
-  it("blocks a known conversation issue directly without escalating", async () => {
-    const { result, patches } = await trip({
-      issue: { status: "in_progress", conversationAgentId: "agent-1" },
-    });
-    expect(patches).toEqual([ordinary]);
-    expect(result).toMatchObject({ blocked: true, breakerHold: false });
-    expect(result.reason).toContain("conversation");
+  it("latches and alerts on a conversation card without a blocker, as legacy does", async () => {
+    const issue = { status: "in_progress", conversationAgentId: "agent-1" };
+    const escalated = await trip({ issue, breakerMode: "escalate" });
+    const legacy = await trip({ issue, breakerMode: "legacy" });
+    expect(escalated.patches).toEqual([]);
+    expect(legacy.patches).toEqual([]);
+    expect(escalated.result).toMatchObject({ blocked: false, patchStatus: null, breakerHold: false, noBlockerCard: true, commentPosted: true });
+    expect(escalated.result.escalated).toBeUndefined();
+    expect(escalated.comments).toHaveLength(1);
+    expect(escalated.comments).toEqual(legacy.comments);
+    expect(escalated.comments[0]).toContain("[lead-alert]");
+    expect(escalated.comments[0]).toContain("blocked=false");
+    expect(escalated.comments[0]).toContain("Card latched against automatic wakes without setting status=blocked");
   });
+
+  it("counts a 200 with a breakerEscalation record as escalated", async () => {
+    const record = { v: 1, hop: "supervisor", fromAgentId: "agent-1", toAgentId: "supervisor-1", source: "breaker_escalation", status: "blocked" };
+    const { result, patches, comments } = await trip({
+      okResponse: { body: { status: "blocked", breakerEscalation: record } },
+    });
+    expect(patches).toHaveLength(1);
+    expect(result).toMatchObject({ blocked: true, escalated: true, patchStatus: 200, patchError: null, reason: "breaker_escalated", escalation: record });
+    expect(comments).toEqual([]);
+  });
+
+  for (const [name, okResponse] of [
+    ["no breakerEscalation record", { body: { status: "in_progress" } }],
+    ["a null breakerEscalation record", { body: { status: "in_progress", breakerEscalation: null } }],
+    ["an empty body", { body: null }],
+    ["an unreadable body", { invalidJson: true }],
+  ] as Array<[string, { body?: unknown; invalidJson?: boolean }]>) {
+    it("treats a 200 with " + name + " as refused", async () => {
+      const { result, patches, comments } = await trip({ okResponse });
+      expect(patches).toHaveLength(1);
+      expect(patches[0]).toHaveProperty("breakerEscalation");
+      expect(result).toMatchObject({ blocked: false, escalated: false, breakerHold: false, patchStatus: 200, reason: "breaker_escalation_rejected_http_200" });
+      expect(result.escalation).toBeUndefined();
+      expect(result.patchError).toContain("did not contain a breakerEscalation record");
+      expect(comments).toHaveLength(1);
+      expect(comments[0]).toContain("[lead-alert]");
+      expect(comments[0]).toContain("blocked=false");
+      expect(comments[0]).toContain("did not contain a breakerEscalation record");
+      expect(comments[0]).toContain("lead intervention required immediately");
+    });
+  }
 
   for (const status of [403, 422]) {
     it("does not fall back to blocked or a hold when the escalation is refused with " + status, async () => {

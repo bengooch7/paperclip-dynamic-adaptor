@@ -1317,31 +1317,37 @@ export async function blockIssueAfterRetryCap(input: {
         signal: AbortSignal.timeout(PAPERCLIP_FETCH_TIMEOUT_MS),
       });
       patchStatus = typeof patchRes?.status === "number" ? patchRes.status : null;
-      escalated = Boolean(patchRes?.ok);
-      blocked = escalated;
-      if (escalated) {
+      if (patchRes?.ok) {
         try {
           const okBody = typeof patchRes?.json === "function" ? ((await patchRes.json()) as Record<string, unknown> | null) : null;
           const rec = okBody?.breakerEscalation;
-          escalationRecord = rec && typeof rec === "object" ? (rec as Record<string, unknown>) : null;
+          escalationRecord = rec && typeof rec === "object" && !Array.isArray(rec) ? (rec as Record<string, unknown>) : null;
         } catch {
           escalationRecord = null;
         }
-        holdTrace = "breaker_escalated";
+        // Paperclip 2026.1202.0 returns the applied escalation record in breakerEscalation
+        // (routes/issues.js:5330; repeats at :5029 and :5312). A 200 without it is not an escalation.
+        escalated = escalationRecord !== null;
+        if (escalated) {
+          holdTrace = "breaker_escalated";
+        } else {
+          holdTrace = "breaker_escalation_rejected_http_" + String(patchStatus ?? "unknown");
+          patchError = "response did not contain a breakerEscalation record";
+        }
       } else {
         holdTrace = "breaker_escalation_rejected_http_" + String(patchStatus ?? "unknown");
         patchError = await readError(patchRes);
       }
-    } else if (!skipPatch) {
+      blocked = escalated;
+    } else if (!skipPatch && !noBlockerCard) {
+      // Only a card with an open blocker gets the ordinary blocked PATCH. A card without one,
+      // including a chat conversation, keeps the legacy latch and [lead-alert] in both modes.
       const action = (
         "Circuit breaker tripped for " + (agentName || "agent") + " after " + count + " automatic failures (" + errorCode + "). Wait for lead review and remediation before resuming."
       ).slice(0, 2000);
-      const patchPayload: Record<string, unknown> = escalateMode
-        ? { status: "blocked", ...(agentId ? { unblockDescriptor: { owner: { agentId }, action } } : {}) }
-        : agentId
-          ? { status: "blocked", unblockDescriptor: { owner: { agentId }, action } }
-          : { status: "blocked" };
-      if (escalateMode && noBlockerCard && isConversation) holdTrace = "breaker_hold_skipped_conversation";
+      const patchPayload = agentId
+        ? { status: "blocked", unblockDescriptor: { owner: { agentId }, action } }
+        : { status: "blocked" };
       const patchRes = await fetchImpl(base + "/api/issues/" + encodeURIComponent(issueId), {
         method: "PATCH",
         headers,
@@ -1359,12 +1365,8 @@ export async function blockIssueAfterRetryCap(input: {
       ? "[lead-alert] Circuit breaker tripped for " + (agentName || "agent") + " (" + metaParts + "): " + count + " automatic failures with errorCode=" + errorCode + ". Card remains in_review; lead intervention required."
       : hasPendingStage
         ? "[lead-alert] Circuit breaker tripped for " + (agentName || "agent") + " (" + metaParts + "): " + count + " automatic failures with errorCode=" + errorCode + ". Card has an active pending execution stage (status=" + status + "); skipping PATCH blocked to avoid stage conflict; lead intervention required."
-        : !escalateMode && noBlockerCard
+        : noBlockerCard && (!escalateMode || isConversation)
           ? "[lead-alert] Circuit breaker tripped for " + (agentName || "agent") + " (" + metaParts + "): " + count + " automatic failures with errorCode=" + errorCode + ". Card latched against automatic wakes without setting status=blocked (no real blocker card). To release and run the agent from the Paperclip UI: post a comment on this card (or reassign / change status, or click Retry if shown); automatic wakes stay suppressed until a human board action clears the latch."
-          : noBlockerCard && isConversation
-            ? blocked
-              ? "[lead-alert] Circuit breaker tripped for " + (agentName || "agent") + " (" + metaParts + "): " + count + " automatic failures with errorCode=" + errorCode + ". Chat-conversation card set to blocked (unblockDescriptor attached); breaker escalation is not permitted on conversation cards; lead review required."
-              : "[lead-alert] Circuit breaker tripped for " + (agentName || "agent") + " (" + metaParts + "): " + count + " automatic failures with errorCode=" + errorCode + ". Attempted to set chat-conversation card to blocked but Paperclip returned HTTP " + (patchStatus ?? "unknown") + (patchError ? " (detail: " + patchError + ")" : "") + "; lead intervention required immediately."
             : noBlockerCard
               ? escalated || leadHopAlertPosted
                 ? ""
