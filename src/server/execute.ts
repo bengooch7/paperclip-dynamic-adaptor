@@ -145,6 +145,7 @@ import {
   EMPTY_SUCCESS_ERROR_CODE,
   LOOP_DETECTED_ERROR_CODE,
   MAX_TURNS_ERROR_CODE,
+  hasMaxTurnsReachedEvent,
   TRACKED_BREAKER_ERROR_CODES,
   blockIssueAfterRetryCap,
   clearIssueLatch,
@@ -199,7 +200,9 @@ import {
   clearIssueRoutingFailures,
   recordLocalRoutingPenalty,
   resolveLocalHostCooldownSeconds,
+  resolveMidRunStallMs,
   resolveSlowFirstTokenMs,
+  MidRunStallTracker,
 } from "../router/local-routing-penalty.js";
 import { readRouterPolicy } from "../router/probes.js";
 import { checkSeatDrift } from "../pool-usage/index.js";
@@ -831,7 +834,10 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
           }
           if (routeOutcome.commandOverride) command = routeOutcome.commandOverride;
           if (routeOutcome.modelOverride) model = routeOutcome.modelOverride;
-          if (routeOutcome.turnBudgetOverride && (maxTurns <= 0 || routeOutcome.turnBudgetOverride < maxTurns)) {
+          if (
+            routeOutcome.turnBudgetOverride &&
+            (routeOutcome.turnBudgetExact || maxTurns <= 0 || routeOutcome.turnBudgetOverride < maxTurns)
+          ) {
             maxTurns = routeOutcome.turnBudgetOverride;
           }
           if (routeOutcome.effortOverride && !reasoningEffort) {
@@ -1367,6 +1373,8 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       let spawnedPid: number | null = null;
       let spawnedAtMs: number | null = null;
       let firstOutputAtMs: number | null = null;
+      const stallPolicy = parsedDynamicRouter?.policyPath ? readRouterPolicy(parsedDynamicRouter.policyPath) : null;
+      const stallTracker = new MidRunStallTracker(resolveMidRunStallMs(stallPolicy));
       let pendingOutputLine = "";
       let pendingOutputAtMs: number | null = null;
       let killedForGuardrail = false;
@@ -1440,6 +1448,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
                 pendingOutputAtMs = Date.now();
               }
             }
+            stallTracker.feed(chunk);
             stuckDetector?.feed(chunk);
             compactionMonitor?.feed(chunk);
             cardProgressTracker?.feed(chunk);
@@ -1515,6 +1524,12 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
           firstOutputAtMs,
           endedAtMs: attemptEndedAtMs,
           streamedStdout: sawStdoutLogChunks,
+          midRunStall: (() => {
+            stallTracker.finish(attemptEndedAtMs);
+            if (stallTracker.stalled) priorLocalMidRunStall = true;
+            return stallTracker.stalled;
+          })(),
+          midRunStallMaxGapMs: stallTracker.maxGapMs,
         },
         guardrails: { stuckTrip, compactionTrip, compactionCount, lastUsageTokens, streamCardProgress },
         escalation: {
@@ -1788,21 +1803,32 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       };
       if (ranLocal) {
         const policy = readRouterPolicy(parsedDynamicRouter.policyPath);
-        const reason = classifyLocalAttemptForRouting({
-          timedOut: Boolean(attempt.proc.timedOut),
-          startedAtMs: attempt.timing.startedAtMs,
-          firstOutputAtMs: attempt.timing.firstOutputAtMs,
-          endedAtMs: attempt.timing.endedAtMs,
-          streamedStdout: attempt.timing.streamedStdout,
-          slowFirstTokenMs: resolveSlowFirstTokenMs(policy),
-        });
+        let reason: ReturnType<typeof classifyLocalAttemptForRouting> | "max_turns_exhausted" | "mid_run_stall" =
+          classifyLocalAttemptForRouting({
+            timedOut: Boolean(attempt.proc.timedOut),
+            startedAtMs: attempt.timing.startedAtMs,
+            firstOutputAtMs: attempt.timing.firstOutputAtMs,
+            endedAtMs: attempt.timing.endedAtMs,
+            streamedStdout: attempt.timing.streamedStdout,
+            slowFirstTokenMs: resolveSlowFirstTokenMs(policy),
+          });
+        if (!reason && (priorLocalMidRunStall || attempt.timing.midRunStall)) {
+          reason = "mid_run_stall";
+        }
+        const maxTurnsHit =
+          baseResult.errorCode === MAX_TURNS_ERROR_CODE ||
+          hasMaxTurnsReachedEvent(attempt.proc.stdout);
+        if (!reason && maxTurnsHit) {
+          reason = "max_turns_exhausted";
+        }
         if (reason) {
           const recorded = recordLocalRoutingPenalty({
             stateDir: resolveInferenceStateDir(),
             issueId,
             hostId,
             reason,
-            cooldownSeconds: resolveLocalHostCooldownSeconds(policy),
+            // Running out of turns is the card's failure, not evidence the host is slow.
+            cooldownSeconds: reason === "max_turns_exhausted" ? 0 : resolveLocalHostCooldownSeconds(policy),
             warn,
           });
           await onLog(
@@ -2241,6 +2267,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       return null;
     };
 
+    let priorLocalMidRunStall = false;
     const initial = await runAttempt(sessionId);
     ctx.signal?.throwIfAborted();
     if (
