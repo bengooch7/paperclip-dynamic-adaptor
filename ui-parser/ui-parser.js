@@ -31,41 +31,118 @@ var __paperclipUiParser = (() => {
   function isSensitiveKey(key) {
     return new RegExp("^" + SENSITIVE_NAME + "$", "i").test(key);
   }
-  function redactBase64Secrets(text) {
-    return text.replace(/[A-Za-z0-9+/]{16,}={0,2}/g, (run) => {
-      if (run.length % 4 !== 0) return run;
-      try {
-        const binary = atob(run);
-        const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
-        const decoded = new TextDecoder().decode(bytes);
-        if (!decoded || decoded.includes("�")) return run;
-        if (!/^[\x09\x0a\x0d\x20-\x7e]+$/.test(decoded)) return run;
-        const inner = redactPlain(decoded);
-        return inner !== decoded ? REDACTED : run;
-      } catch {
-        return run;
-      }
-    });
-  }
+  var PEM_CLOSED_RE = /-----BEGIN\s+[A-Z0-9\s]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+  var PEM_OPEN_RE = /-----BEGIN\s+[A-Z0-9\s]*PRIVATE KEY-----[\s\S]*$/g;
+  var SK_RE = /\bsk-[A-Za-z0-9_-]{8,}/g;
+  var XAI_RE = /\bxai-[A-Za-z0-9_-]{8,}/g;
+  var GH_RE = /\b(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,})/g;
+  var AWS_RE = /\b(?:AKIA|ASIA)[A-Z0-9]{16,}/g;
+  var JWT_RE = /\beyJ[A-Za-z0-9_-]+\.\s*[A-Za-z0-9_-]+\.\s*[A-Za-z0-9_-]+/g;
+  var BEARER_RE = /\b(Bearer)(\s+)[A-Za-z0-9._~+/=-]+/gi;
+  var URL_CRED_RE = /:\/\/(?:[^/\s@]+:\s*)?[^/\s@]+@/g;
+  var BASE64_RE = /[A-Za-z0-9+/]{16,}={0,2}/g;
   var LABELLED_SECRET_RE = new RegExp(
     `(["']?)` + SENSITIVE_NAME + `\\1\\s*[:=]\\s*(?:"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|(?:(?:bearer|basic|token)\\s+)?[^\\s'"]+)`,
     "gi"
   );
-  function redactPlain(text) {
-    return text.replace(/-----BEGIN\s+[A-Z0-9\s]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, REDACTED).replace(/\bsk-[A-Za-z0-9_-]{8,}/g, REDACTED).replace(/\bxai-[A-Za-z0-9_-]{8,}/g, REDACTED).replace(/\b(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,})/g, REDACTED).replace(/\b(?:AKIA|ASIA)[A-Z0-9]{16,}/g, REDACTED).replace(/\beyJ[A-Za-z0-9_-]+\.\s*[A-Za-z0-9_-]+\.\s*[A-Za-z0-9_-]+/g, REDACTED).replace(/\b(Bearer)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 " + REDACTED).replace(LABELLED_SECRET_RE, (match) => {
+  function collectWholeMatches(re, text, out) {
+    re.lastIndex = 0;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      out.push([m.index, m.index + m[0].length]);
+    }
+  }
+  function mergeSpans(spans) {
+    if (spans.length <= 1) return spans;
+    spans.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const merged = [spans[0]];
+    for (let i = 1; i < spans.length; i++) {
+      const prev = merged[merged.length - 1];
+      const cur = spans[i];
+      if (cur[0] <= prev[1]) {
+        if (cur[1] > prev[1]) prev[1] = cur[1];
+      } else {
+        merged.push(cur);
+      }
+    }
+    return merged;
+  }
+  function findPlainSpans(text, unterminatedPem) {
+    const spans = [];
+    collectWholeMatches(PEM_CLOSED_RE, text, spans);
+    if (unterminatedPem) collectWholeMatches(PEM_OPEN_RE, text, spans);
+    collectWholeMatches(SK_RE, text, spans);
+    collectWholeMatches(XAI_RE, text, spans);
+    collectWholeMatches(GH_RE, text, spans);
+    collectWholeMatches(AWS_RE, text, spans);
+    collectWholeMatches(JWT_RE, text, spans);
+    BEARER_RE.lastIndex = 0;
+    let m;
+    while ((m = BEARER_RE.exec(text)) !== null) {
+      const valStart = m.index + m[1].length + m[2].length;
+      spans.push([valStart, m.index + m[0].length]);
+    }
+    LABELLED_SECRET_RE.lastIndex = 0;
+    while ((m = LABELLED_SECRET_RE.exec(text)) !== null) {
+      const match = m[0];
       const sep = match.search(/[:=]/);
-      const label = match.slice(0, sep + 1);
       const rest = match.slice(sep + 1);
       const quote = rest.match(/^\s*(["'])/);
-      if (quote) return label + rest.slice(0, rest.indexOf(quote[1]) + 1) + REDACTED + quote[1];
+      if (quote) {
+        const valStart = m.index + sep + 1 + rest.indexOf(quote[1]) + 1;
+        const valEnd = m.index + match.length - 1;
+        if (valEnd > valStart) spans.push([valStart, valEnd]);
+        continue;
+      }
       const scheme = rest.match(/^(\s*(?:bearer|basic|token)\s+)/i);
-      if (scheme) return label + scheme[1] + REDACTED;
+      if (scheme) {
+        spans.push([m.index + sep + 1 + scheme[1].length, m.index + match.length]);
+        continue;
+      }
       const space = rest.match(/^\s*/)?.[0] ?? "";
-      return label + space + REDACTED;
-    }).replace(/:\/\/(?:[^/\s@]+:\s*)?[^/\s@]+@/g, "://[REDACTED]@");
+      spans.push([m.index + sep + 1 + space.length, m.index + match.length]);
+    }
+    URL_CRED_RE.lastIndex = 0;
+    while ((m = URL_CRED_RE.exec(text)) !== null) {
+      spans.push([m.index + 3, m.index + m[0].length - 1]);
+    }
+    return mergeSpans(spans);
   }
-  function redactSecretsForDisplay(text) {
-    return redactBase64Secrets(redactPlain(text));
+  function findRedactedSpans(text, opts) {
+    const spans = findPlainSpans(text, opts?.unterminatedPem === true);
+    BASE64_RE.lastIndex = 0;
+    let m;
+    while ((m = BASE64_RE.exec(text)) !== null) {
+      const run = m[0];
+      if (run.length % 4 !== 0) continue;
+      const start = m.index;
+      const end = start + run.length;
+      if (spans.some(([s, e]) => start >= s && end <= e)) continue;
+      try {
+        const binary = atob(run);
+        const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+        const decoded = new TextDecoder().decode(bytes);
+        if (!decoded || decoded.includes("�")) continue;
+        if (!/^[\x09\x0a\x0d\x20-\x7e]+$/.test(decoded)) continue;
+        if (findPlainSpans(decoded, false).length > 0) {
+          spans.push([start, end]);
+        }
+      } catch {
+      }
+    }
+    return mergeSpans(spans);
+  }
+  function applyRedactedSpans(text, spans) {
+    if (spans.length === 0) return text;
+    let out = "";
+    let pos = 0;
+    for (const [start, end] of spans) {
+      if (start > pos) out += text.slice(pos, start);
+      out += REDACTED;
+      pos = end;
+    }
+    if (pos < text.length) out += text.slice(pos);
+    return out;
   }
 
   // src/shared/turn-boundary.ts
@@ -121,8 +198,7 @@ ${incoming}`;
   }
   var REDACTED2 = "[REDACTED]";
   function redactSecrets(text) {
-    const closed = redactSecretsForDisplay(text);
-    return closed.replace(/-----BEGIN\s+[A-Z0-9\s]*PRIVATE KEY-----[\s\S]*$/g, REDACTED2);
+    return applyRedactedSpans(text, findRedactedSpans(text, { unterminatedPem: true }));
   }
   function redactSensitive(value) {
     if (typeof value === "string") return REDACTED2;
@@ -192,6 +268,8 @@ ${incoming}`;
     if (type === "text") {
       const text = asString(parsed.data);
       if (!text) return [];
+      thoughtBoundary.lastChunk = "";
+      thoughtBoundary.backtickParity = 0;
       return [{ kind: "assistant", ts, text, delta: true }];
     }
     if (type === "error") {
@@ -249,8 +327,6 @@ ${incoming}`;
     "-----begin"
   ];
   var URL_PREFIXES = ["h", "ht", "htt", "http", "https", "http:", "https:", "http:/", "https:/"];
-  var ALL_TRIGGER_PREFIXES = [...SECRET_STARTERS, "http://", "https://"];
-  var AUTH_SCHEMES = ["bearer", "basic", "token"];
   var WORD_ASSIGN_RE = new RegExp("^" + SENSITIVE_NAME + "\\s*[:=]", "i");
   var BARE_SENSITIVE_RE = new RegExp("^" + SENSITIVE_NAME + "$", "i");
   var ASSIGN_TAIL_RE = new RegExp(
@@ -297,277 +373,100 @@ ${incoming}`;
     return hold;
   }
   var HOLD_CAP = 512;
-  var QUOTED_OPEN_RE = new RegExp(`(["']?)` + SENSITIVE_NAME + `\\1\\s*[:=]\\s*(["'])([\\s\\S]*)$`, "i");
-  var SCHEME_DONE_RE = new RegExp(`(["']?)` + SENSITIVE_NAME + "\\1\\s*[:=]\\s*(?:bearer|basic|token)\\s*$", "i");
-  var SCHEME_PART_RE = new RegExp(`(["']?)` + SENSITIVE_NAME + "\\1\\s*[:=]\\s*([A-Za-z]+)$", "i");
-  var SEP_END_RE = new RegExp(`(["']?)` + SENSITIVE_NAME + "\\1\\s*[:=]\\s*$", "i");
-  var VALUE_BODY_RE = new RegExp(`(["']?)` + SENSITIVE_NAME + `\\1\\s*[:=]\\s*(?:(?:bearer|basic|token)\\s+)?[^\\s"']+$`, "i");
-  var BARE_LABEL_END_RE = new RegExp(`(["']?)` + SENSITIVE_NAME + "\\1\\s*$", "i");
-  function scanQuoted(text, quote, escaped) {
-    let esc = escaped;
-    for (let i = 0; i < text.length; i++) {
-      const ch = text[i];
-      if (esc) {
-        esc = false;
-        continue;
+  function sliceSegment(raw, segStart, segEnd, spans) {
+    let out = "";
+    let pos = segStart;
+    for (const sp of spans) {
+      if (sp.end <= segStart) continue;
+      if (sp.start >= segEnd) break;
+      if (sp.start > pos) out += raw.slice(pos, sp.start);
+      if (!sp.alreadyMarked && sp.start >= segStart && sp.start < segEnd) {
+        out += REDACTED2;
       }
-      if (ch === "\\") {
-        esc = true;
-        continue;
-      }
-      if (ch === quote) return { closedAt: i + 1, escaped: false };
+      pos = Math.min(segEnd, sp.end);
     }
-    return { closedAt: -1, escaped: esc };
-  }
-  function classifyContinuation(held) {
-    if (/-----BEGIN/i.test(held) && !/-----END [A-Z0-9 ]*PRIVATE KEY-----/i.test(held)) {
-      return { kind: "pem", tail: held.slice(-64) };
-    }
-    let wStart = held.length;
-    while (wStart > 0 && !/\s/.test(held[wStart - 1])) wStart--;
-    const word = held.slice(wStart);
-    const lower = word.toLowerCase();
-    if (word && ALL_TRIGGER_PREFIXES.some((t) => t !== lower && t.startsWith(lower))) {
-      return { kind: "trigger-prefix", prefix: word };
-    }
-    if (/:\/\/(?:[^/\s@]+:\s*)?[^/\s@]*$/.test(held)) {
-      return { kind: "url" };
-    }
-    const quoted = QUOTED_OPEN_RE.exec(held);
-    if (quoted) {
-      const q = quoted[2];
-      const scan = scanQuoted(quoted[3], q, false);
-      if (scan.closedAt < 0) return { kind: "quoted", quote: q, escaped: scan.escaped };
-    }
-    if (/(?:^|[^A-Za-z0-9_-])(?:bearer|basic)\s*$/i.test(held) || SCHEME_DONE_RE.test(held)) {
-      return { kind: "value-expect", schemeSeen: true };
-    }
-    const schemePart = SCHEME_PART_RE.exec(held);
-    if (schemePart) {
-      const part = schemePart[2].toLowerCase();
-      if (AUTH_SCHEMES.some((s) => s !== part && s.startsWith(part))) {
-        return { kind: "scheme-prefix", prefix: part };
-      }
-    }
-    if (SEP_END_RE.test(held)) {
-      return { kind: "value-expect", schemeSeen: false };
-    }
-    if (VALUE_BODY_RE.test(held) || /(?:^|[^A-Za-z0-9_-])(?:bearer|basic)\s+[^\s"']+$/i.test(held)) {
-      return { kind: "value-body" };
-    }
-    if (BARE_LABEL_END_RE.test(held)) {
-      return { kind: "label-expect" };
-    }
-    if (/(?:^|[^A-Za-z0-9_-])eyJ[A-Za-z0-9_.\s-]*$/i.test(held)) {
-      return { kind: "jwt" };
-    }
-    return { kind: "token" };
-  }
-  function stepContinuation(initial, input) {
-    let state = initial;
-    let text = input;
-    let suppressed = false;
-    for (let guard = 0; guard < 12; guard++) {
-      if (!text) return { next: state, rest: "", suppressed };
-      if (state.kind === "pem") {
-        const combined = state.tail + text;
-        const marker = /-----END [A-Z0-9 ]*PRIVATE KEY-----/i.exec(combined);
-        suppressed = true;
-        if (!marker) {
-          state = { kind: "pem", tail: combined.slice(-64) };
-          return { next: state, rest: "", suppressed };
-        }
-        const endInText = Math.max(0, marker.index + marker[0].length - state.tail.length);
-        return { next: null, rest: text.slice(endInText), suppressed };
-      }
-      if (state.kind === "quoted") {
-        const scan = scanQuoted(text, state.quote, state.escaped);
-        suppressed = true;
-        if (scan.closedAt < 0) {
-          state = { kind: "quoted", quote: state.quote, escaped: scan.escaped };
-          return { next: state, rest: "", suppressed };
-        }
-        return { next: null, rest: text.slice(scan.closedAt), suppressed };
-      }
-      if (state.kind === "url") {
-        const ws = /^\s*/.exec(text)[0].length;
-        const afterWs = text.slice(ws);
-        if (!afterWs) return { next: state, rest: "", suppressed };
-        const m2 = /[@/\s]/.exec(afterWs);
-        if (!m2) return { next: state, rest: "", suppressed: true };
-        return { next: null, rest: afterWs.slice(m2.index), suppressed: suppressed || m2.index > 0 };
-      }
-      if (state.kind === "trigger-prefix") {
-        const ws = /^\s*/.exec(text)[0].length;
-        const trimmed = text.slice(ws);
-        if (!trimmed) return { next: state, rest: "", suppressed };
-        const combined = state.prefix + trimmed;
-        const lower = combined.toLowerCase();
-        if (/^-----begin/i.test(combined)) {
-          state = { kind: "pem", tail: state.prefix };
-          text = trimmed;
-          suppressed = true;
-          continue;
-        }
-        const urlMatch = /^https?:\/\//i.exec(combined);
-        if (urlMatch) {
-          const drop = Math.max(0, urlMatch[0].length - state.prefix.length);
-          state = { kind: "url" };
-          text = trimmed.slice(drop);
-          suppressed = true;
-          continue;
-        }
-        const authMatch = /^authorization(?=$|[^A-Za-z0-9_-])/i.exec(combined);
-        if (authMatch) {
-          const drop = Math.max(0, authMatch[0].length - state.prefix.length);
-          state = { kind: "label-expect" };
-          text = trimmed.slice(drop);
-          suppressed = true;
-          continue;
-        }
-        const schemeMatch = /^(?:bearer|basic)(?=$|[^A-Za-z0-9_-])/i.exec(combined);
-        if (schemeMatch) {
-          const drop = Math.max(0, schemeMatch[0].length - state.prefix.length);
-          state = { kind: "value-expect", schemeSeen: true };
-          text = trimmed.slice(drop);
-          suppressed = true;
-          continue;
-        }
-        if (/^eyj/i.test(combined)) {
-          state = { kind: "jwt" };
-          text = trimmed;
-          continue;
-        }
-        if (/^(?:sk-|xai-|gh[pousr]_|github_pat_|akia|asia)/i.test(combined)) {
-          state = { kind: "token" };
-          text = trimmed;
-          continue;
-        }
-        const sensMatch = new RegExp("^" + SENSITIVE_NAME + "(?=$|[\\s:=])", "i").exec(combined);
-        if (sensMatch) {
-          const drop = Math.max(0, sensMatch[0].length - state.prefix.length);
-          state = { kind: "label-expect" };
-          text = trimmed.slice(drop);
-          suppressed = true;
-          continue;
-        }
-        if (ALL_TRIGGER_PREFIXES.some((t) => t.startsWith(lower))) {
-          state = { kind: "trigger-prefix", prefix: combined };
-          return { next: state, rest: "", suppressed: true };
-        }
-        state = { kind: "token" };
-        text = trimmed;
-        continue;
-      }
-      if (state.kind === "label-expect") {
-        const ws = /^\s*/.exec(text)[0].length;
-        const trimmed = text.slice(ws);
-        if (!trimmed) return { next: state, rest: "", suppressed };
-        if (trimmed[0] === ":" || trimmed[0] === "=") {
-          state = { kind: "value-expect", schemeSeen: false };
-          text = trimmed.slice(1);
-          suppressed = true;
-          continue;
-        }
-        state = { kind: "value-body" };
-        text = trimmed;
-        continue;
-      }
-      if (state.kind === "scheme-prefix") {
-        const ws = /^\s*/.exec(text)[0].length;
-        const trimmed = text.slice(ws);
-        if (!trimmed) return { next: state, rest: "", suppressed };
-        const letters = /^[A-Za-z]+/.exec(trimmed);
-        if (letters) {
-          const combined = state.prefix + letters[0].toLowerCase();
-          const afterLetters = trimmed.slice(letters[0].length);
-          if (AUTH_SCHEMES.includes(combined) && (!afterLetters || /^\s/.test(afterLetters))) {
-            state = { kind: "value-expect", schemeSeen: true };
-            text = afterLetters;
-            suppressed = true;
-            continue;
-          }
-          if (!afterLetters && AUTH_SCHEMES.some((s) => s.startsWith(combined))) {
-            state = { kind: "scheme-prefix", prefix: combined };
-            return { next: state, rest: "", suppressed: true };
-          }
-        }
-        state = { kind: "value-body" };
-        text = trimmed;
-        continue;
-      }
-      if (state.kind === "value-expect") {
-        const ws = /^\s*/.exec(text)[0].length;
-        const trimmed = text.slice(ws);
-        if (!trimmed) return { next: state, rest: "", suppressed };
-        if (trimmed[0] === '"' || trimmed[0] === "'") {
-          state = { kind: "quoted", quote: trimmed[0], escaped: false };
-          text = trimmed.slice(1);
-          suppressed = true;
-          continue;
-        }
-        if (!state.schemeSeen) {
-          const scheme = /^(?:bearer|basic|token)(?=$|\s)/i.exec(trimmed);
-          if (scheme) {
-            state = { kind: "value-expect", schemeSeen: true };
-            text = trimmed.slice(scheme[0].length);
-            suppressed = true;
-            continue;
-          }
-          if (/^[A-Za-z]+$/.test(trimmed) && AUTH_SCHEMES.some((s) => s.startsWith(trimmed.toLowerCase()))) {
-            state = { kind: "scheme-prefix", prefix: trimmed.toLowerCase() };
-            return { next: state, rest: "", suppressed: true };
-          }
-        }
-        state = { kind: "value-body" };
-        text = trimmed;
-        continue;
-      }
-      if (state.kind === "value-body") {
-        const m2 = /[\s"']/.exec(text);
-        if (!m2) return { next: state, rest: "", suppressed: true };
-        return { next: null, rest: text.slice(m2.index), suppressed: suppressed || m2.index > 0 };
-      }
-      if (state.kind === "jwt") {
-        const m2 = /[^A-Za-z0-9_.=+\/\r\n-]/.exec(text);
-        if (!m2) return { next: state, rest: "", suppressed: true };
-        return { next: null, rest: text.slice(m2.index), suppressed: suppressed || m2.index > 0 };
-      }
-      const m = /[^A-Za-z0-9_=+\/.-]/.exec(text);
-      if (!m) return { next: state, rest: "", suppressed: true };
-      return { next: null, rest: text.slice(m.index), suppressed: suppressed || m.index > 0 };
-    }
-    return { next: state, rest: "", suppressed };
+    if (pos < segEnd) out += raw.slice(pos, segEnd);
+    return out;
   }
   function createGrokStdoutParser() {
     let thoughtBoundary = createTurnBoundaryState();
     let pending = "";
-    let pendingKind = null;
-    let pendingTs = "";
     let emittedTail = "";
-    let lastStreamKind = null;
-    let continuation = null;
-    let continuationMarked = false;
-    function redactPiece(text) {
-      const before = redactSecrets(emittedTail);
-      const combined = emittedTail + text;
-      const after = redactSecrets(combined);
-      let same = 0;
-      while (same < before.length && same < after.length && before[same] === after[same]) same++;
-      const out = after.slice(same);
+    let queue = [];
+    let oversized = null;
+    let pemTail = "";
+    function drainLeadingEvents(out) {
+      while (queue.length > 0 && queue[0].type === "event") {
+        out.push(queue.shift().entry);
+      }
+    }
+    function commit(upto, out, opts) {
+      if (upto <= 0) {
+        drainLeadingEvents(out);
+        return;
+      }
+      const base = emittedTail.length;
+      const slice = pending.slice(0, upto);
+      const combined = emittedTail + slice;
+      const spans = [];
+      for (const [s, e] of findRedactedSpans(combined, { unterminatedPem: opts?.flush })) {
+        const start = Math.max(0, s - base);
+        const end = Math.min(upto, e - base);
+        if (end > start) spans.push({ start, end, alreadyMarked: s < base });
+      }
+      let consumed = 0;
+      while (consumed < upto && queue.length > 0) {
+        const front = queue[0];
+        if (front.type === "event") {
+          out.push(front.entry);
+          queue.shift();
+          continue;
+        }
+        const take = Math.min(front.len, upto - consumed);
+        const text = sliceSegment(slice, consumed, consumed + take, spans);
+        if (text) {
+          out.push({ kind: front.kind, ts: front.ts, text, delta: true });
+        }
+        consumed += take;
+        front.len -= take;
+        if (front.len === 0) queue.shift();
+      }
       emittedTail = combined.slice(-80);
-      return out;
-    }
-    function emitHeld(upto) {
-      if (!pendingKind || upto <= 0) return [];
-      const text = redactPiece(pending.slice(0, upto));
       pending = pending.slice(upto);
-      const entry = { kind: pendingKind, ts: pendingTs, text, delta: true };
-      if (!pending) pendingKind = null;
-      return text ? [entry] : [];
+      drainLeadingEvents(out);
     }
-    function flushPending() {
-      return emitHeld(pending.length);
+    function appendText(kind, ts, text, out) {
+      if (!text) return;
+      const last = queue[queue.length - 1];
+      if (last && last.type === "text" && last.kind === kind && last.ts === ts) {
+        last.len += text.length;
+      } else {
+        queue.push({ type: "text", kind, ts, len: text.length });
+      }
+      pending += text;
+      const combined = emittedTail + pending;
+      const holdCombined = heldTailStart(combined);
+      const holdPending = Math.max(0, Math.min(pending.length, holdCombined - emittedTail.length));
+      if (pending.length - holdPending > HOLD_CAP) {
+        commit(holdPending, out);
+        const isPem = /-----BEGIN/i.test(pending) && !/-----END [A-Z0-9 ]*PRIVATE KEY-----/i.test(pending);
+        let marked = false;
+        while (queue.length > 0) {
+          const item = queue.shift();
+          if (item.type === "event") {
+            out.push(item.entry);
+          } else if (!marked) {
+            out.push({ kind: item.kind, ts: item.ts, text: REDACTED2, delta: true });
+            marked = true;
+          }
+        }
+        oversized = isPem ? "pem" : "token";
+        pemTail = isPem ? pending.slice(-64) : "";
+        pending = "";
+        emittedTail = "";
+      } else {
+        commit(holdPending, out);
+      }
     }
     return {
       parseLine(line, ts) {
@@ -575,104 +474,58 @@ ${incoming}`;
         const runEnded = asString(parsedLine?.type).trim() === "end";
         const entries = parseLineInternal(line, ts, thoughtBoundary);
         const out = [];
-        function sealHeld() {
-          if (!pending) return [];
-          const held = pending;
-          const kind = pendingKind;
-          const stamp = pendingTs;
-          continuation = classifyContinuation(emittedTail + held);
-          continuationMarked = false;
-          pending = "";
-          pendingKind = null;
-          emittedTail = "";
-          if (!kind) return [];
-          return [{ kind, ts: stamp, text: REDACTED2, delta: true }];
-        }
-        function applyContinuation(text, kind) {
-          if (!continuation) return text;
-          const step = stepContinuation(continuation, text);
-          if (step.suppressed && !continuationMarked) {
-            out.push({ kind, ts, text: REDACTED2, delta: true });
-            continuationMarked = true;
-          }
-          continuation = step.next;
-          if (!continuation) continuationMarked = false;
-          return continuation ? null : step.rest;
-        }
         for (const entry of entries) {
-          if (continuation && (entry.kind === "thinking" || entry.kind === "assistant")) {
-            const rest = applyContinuation(entry.text, entry.kind);
-            if (rest === null || !rest) continue;
-            lastStreamKind = entry.kind;
-            pendingKind = entry.kind;
-            pendingTs = ts;
-            pending += rest;
-            const combined = emittedTail + pending;
-            const holdPending = Math.max(0, Math.min(pending.length, heldTailStart(combined) - emittedTail.length));
-            out.push(...emitHeld(holdPending));
-            continue;
-          }
-          if (continuation && !runEnded) {
-            out.push(redactEntry(entry));
-            continue;
-          }
           if (entry.kind === "thinking" || entry.kind === "assistant") {
-            if (lastStreamKind && lastStreamKind !== entry.kind) {
-              if (pending) out.push(...sealHeld());
-              else out.push(...flushPending());
-            }
-            lastStreamKind = entry.kind;
-            let incoming = entry.text;
-            if (continuation) {
-              const rest = applyContinuation(incoming, entry.kind);
-              if (rest === null || !rest) continue;
-              incoming = rest;
-            }
-            pendingKind = entry.kind;
-            pendingTs = ts;
-            pending += incoming;
-            const combined = emittedTail + pending;
-            const holdCombined = heldTailStart(combined);
-            const holdPending = Math.max(0, Math.min(pending.length, holdCombined - emittedTail.length));
-            if (pending.length - holdPending > HOLD_CAP) {
-              out.push(...emitHeld(holdPending));
-              if (pendingKind) {
-                out.push({ kind: pendingKind, ts: pendingTs, text: REDACTED2, delta: true });
+            let text = entry.text;
+            if (oversized === "pem") {
+              const combined = pemTail + text;
+              const marker = /-----END [A-Z0-9 ]*PRIVATE KEY-----/i.exec(combined);
+              if (!marker) {
+                pemTail = combined.slice(-64);
+                continue;
               }
-              continuation = classifyContinuation(emittedTail + pending);
-              continuationMarked = true;
-              pending = "";
-              pendingKind = null;
-              emittedTail = "";
-            } else {
-              out.push(...emitHeld(holdPending));
+              const endInText = Math.max(0, marker.index + marker[0].length - pemTail.length);
+              oversized = null;
+              pemTail = "";
+              text = text.slice(endInText);
+              if (!text) continue;
+            } else if (oversized === "token") {
+              const m = /[\s"'@]/.exec(text);
+              if (!m) continue;
+              oversized = null;
+              text = text.slice(m.index);
+              if (!text) continue;
             }
+            appendText(entry.kind, ts, text, out);
           } else if (runEnded) {
-            if (pending) out.push(...sealHeld());
-            continuation = null;
-            continuationMarked = false;
+            commit(pending.length, out, { flush: true });
             emittedTail = "";
-            lastStreamKind = null;
+            oversized = null;
+            pemTail = "";
             out.push(redactEntry(entry));
           } else {
-            if (pending) out.push(...sealHeld());
-            out.push(redactEntry(entry));
+            const redacted = redactEntry(entry);
+            if (queue.length === 0 && pending.length === 0) {
+              out.push(redacted);
+            } else {
+              queue.push({ type: "event", entry: redacted });
+            }
           }
         }
         return out;
       },
       flush() {
-        return flushPending();
+        const out = [];
+        commit(pending.length, out, { flush: true });
+        return out;
       },
       reset() {
         thoughtBoundary = createTurnBoundaryState();
         pending = "";
-        pendingKind = null;
-        pendingTs = "";
         emittedTail = "";
-        lastStreamKind = null;
-        continuation = null;
-        continuationMarked = false;
+        queue = [];
+        oversized = null;
+        pemTail = "";
       }
     };
   }
