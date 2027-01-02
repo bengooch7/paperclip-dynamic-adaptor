@@ -64,16 +64,19 @@ function sandboxParse(source: string): (line: string, ts: string) => Entry[] {
 }
 
 describe("reasoning and text mapping (already works, guards against regression)", () => {
+  // A non-text event flushes any tail the stateful parser held back for redaction.
   it("maps thought chunks to thinking parts", () => {
-    const out = parseAll(fx.thoughtChunks);
-    expect(out.length).toBe(fx.thoughtChunks.length);
+    const all = parseAll([...fx.thoughtChunks, fx.endLine]);
+    const out = all.filter((e) => e.kind !== "system");
     for (const e of out) expect(e.kind).toBe("thinking");
     expect(out.map((e) => e.text).join("")).toBe("Let me start by reading the compliance handbook");
   });
 
   it("passes assistant text through as assistant parts", () => {
-    const out = parseAll(fx.textChunks);
-    expect(out.map((e) => e.kind)).toEqual(["assistant", "assistant", "assistant"]);
+    const all = parseAll([...fx.textChunks, fx.endLine]);
+    const out = all.filter((e) => e.kind !== "system");
+    expect(out.length).toBeGreaterThan(0);
+    expect(out.every((e) => e.kind === "assistant")).toBe(true);
     expect(out.map((e) => e.text).join("")).toBe("Title saved.");
   });
 });
@@ -205,6 +208,85 @@ describe("redaction happens before mapping", () => {
     expect(out).not.toContain(bearer.split(" ")[1]);
     expect(out).not.toContain(ghToken);
   });
+  // The real MiniCPM stream is roughly one token per chunk, so a secret can span
+  // several consecutive thought or text lines. Per-chunk regex redaction cannot
+  // catch that. Design for the build PR: the stateful parser must hold back a short
+  // tail of reasoning/text until it is sure no secret pattern spans the boundary,
+  // and flush that tail on a non-text event or at the end of the stream.
+  //
+  // Which API: Paperclip's contract (server ui-dist issue-detail bundle) accepts
+  // createStdoutParser() -> { parseLine, reset }, or parseStdoutLine(line, ts).
+  // These tests drive the adaptor's stateful factory, createGrokStdoutParser(),
+  // which is what the bundle should expose, and the bundle tests below drive the
+  // same streams through the function Paperclip's worker actually selects.
+  // That worker uses parseStdoutLine whenever it exists, and falls back to
+  // createStdoutParser only when parseStdoutLine is absent. It never sends a
+  // final flush message, so the stream's end event must flush the tail.
+
+  const splitSecrets: Array<{ label: string; value: string; secret: string; tail: string }> = [
+    { label: "sk- key", value: skKey, secret: skKey, tail: "0123456789abcdef" },
+    { label: "*_TOKEN assignment", value: envToken, secret: envToken.split("=")[1], tail: "envvalue98765" },
+    { label: "bearer header", value: "Authorization: " + bearer, secret: bearer.split(" ")[1], tail: "bearertokenabcdef" },
+    { label: "GitHub token", value: ghToken, secret: ghToken, tail: "canarycanarycanary" },
+  ];
+
+  function splitStream(type: "thought" | "text", value: string, end: string): string[] {
+    const tokens = value.match(/.{1,3}/g) ?? [];
+    return [
+      "Before ",
+      ...tokens,
+      " after",
+    ].map((data) => JSON.stringify({ type, data })).concat(end);
+  }
+
+  function emittedText(entries: Entry[]): string {
+    return entries
+      .map((e) => [e.text, e.content].filter((v): v is string => typeof v === "string").join(""))
+      .join("");
+  }
+
+  function expectSplitRedacted(
+    entries: Entry[],
+    kind: "thinking" | "assistant",
+    secret: string,
+    tail: string,
+  ): void {
+    // Concatenate the text of every emitted entry in order, the way the UI joins deltas.
+    const joined = emittedText(entries);
+    expect(joined).not.toContain(secret);
+    expect(joined).not.toContain(tail);
+    const serialized = JSON.stringify(entries);
+    expect(serialized).not.toContain(secret);
+    expect(serialized).not.toContain(tail);
+
+    // The surrounding text must still be rendered, in the same kind and in order,
+    // before whatever non-text event flushed the stream.
+    const streamed = entries.filter((e) => e.kind === kind);
+    const text = streamed.map((e) => String(e.text ?? "")).join("");
+    expect(text.startsWith("Before ")).toBe(true);
+    expect(text.endsWith(" after")).toBe(true);
+    let lastStreamed = -1;
+    entries.forEach((e, i) => { if (e.kind === kind) lastStreamed = i; });
+    const boundary = entries.findIndex((e) => e.kind !== kind);
+    if (boundary !== -1) expect(lastStreamed).toBeLessThan(boundary);
+    expect(boundary, "the flushing event is missing from the output").toBeGreaterThanOrEqual(0);
+  }
+
+  for (const [type, kind] of [["thought", "thinking"], ["text", "assistant"]] as const) {
+    it.each(splitSecrets)("scrubs a $label split across consecutive " + type + " chunks", ({ value, secret, tail }) => {
+      for (const end of [fx.readFileToolCall, fx.endLine]) {
+        const lines = splitStream(type, value, end);
+        for (const line of lines) {
+          const data = (JSON.parse(line) as { data?: string }).data;
+          if (data) expect(data).not.toContain(secret);
+        }
+        const parser = createGrokStdoutParser();
+        const entries = lines.flatMap((line) => parser.parseLine(line, ts) as Entry[]);
+        expectSplitRedacted(entries, kind, secret, tail);
+      }
+    });
+  }
+
 });
 
 describe("./ui-parser export", () => {
@@ -242,27 +324,84 @@ describe("./ui-parser export", () => {
     const resolved = path.resolve(repoRoot, target!);
     expect(fs.existsSync(resolved), target + " does not exist").toBe(true);
     const parse = sandboxParse(fs.readFileSync(resolved, "utf8"));
-    expect(parse(fx.thoughtChunks[0], ts)[0]?.kind).toBe("thinking");
+    const thought = [...parse(fx.thoughtChunks[0], ts), ...parse(fx.endLine, ts)];
+    expect(thought[0]?.kind).toBe("thinking");
+    expect(thought.filter((e) => e.kind === "thinking").map((e) => e.text).join("")).toBe("Let");
     const call = parse(fx.readFileToolCall, ts);
     expect(call[0]).toMatchObject({ kind: "tool_call", toolUseId: fx.readFileToolCallId, name: "read_file" });
     const result = parse(fx.shellToolCallUpdateCompleted, ts).filter((e) => e.kind === "tool_result");
     expect(result[0]?.toolUseId).toBe(fx.shellToolCallId);
   });
+  it("scrubs secrets split across chunks in the parser Paperclip's worker selects", () => {
+    const target = uiParserTarget();
+    expect(target, 'package.json exports["./ui-parser"] is missing').toBeTruthy();
+    const resolved = path.resolve(repoRoot, target!);
+    expect(fs.existsSync(resolved), target + " does not exist").toBe(true);
+    const source = fs.readFileSync(resolved, "utf8");
+    const key = ["sk", "test", "canary", "fedcba9876543210", "NOTREAL"].join("-");
+    const token = ["canary", "bundled", "token", "456789"].join("");
+    const bearerToken = ["canary", "bundled", "bearer", "123789"].join("");
+    const secrets = [
+      { text: key, secret: key },
+      { text: ["FOO", "TOKEN"].join("_") + "=" + token, secret: token },
+      { text: "Authorization: " + ["Bear", "er"].join("") + " " + bearerToken, secret: bearerToken },
+    ];
+    // Paperclip's worker prefers parseStdoutLine over createStdoutParser, so the
+    // bundle must keep redaction state in whichever export the worker selects.
+    for (const type of ["thought", "text"]) {
+      const parse = sandboxParse(source);
+      for (const { text, secret } of secrets) {
+        const stream = "Before " + text + " after";
+        const lines = (stream.match(/.{1,3}/g) ?? []).map((data) => JSON.stringify({ type, data }));
+        lines.push(fx.endLine);
+        const entries = lines.flatMap((line) => parse(line, ts));
+        const joined = entries
+          .map((e) => [e.text, e.content].filter((v): v is string => typeof v === "string").join(""))
+          .join("");
+        expect(joined).not.toContain(secret);
+        const kind = type === "thought" ? "thinking" : "assistant";
+        const rendered = entries.filter((e) => e.kind === kind).map((e) => String(e.text ?? "")).join("");
+        expect(rendered.startsWith("Before ")).toBe(true);
+        expect(rendered.endsWith(" after")).toBe(true);
+      }
+    }
+  });
+
 });
 
 describe("ui-parser build is reproducible", () => {
-  it("declares build:ui-parser and rebuilds the committed bundle byte-for-byte", () => {
+  // Give the test more time than the build itself, so a timed-out build still
+  // reaches the finally block and restores the committed bundle.
+  it("declares build:ui-parser and rebuilds the committed bundle byte-for-byte", (ctx) => {
     const pkg = readPackageJson();
     expect(pkg.scripts?.["build:ui-parser"], "package.json has no build:ui-parser script").toBeTruthy();
     const target = uiParserTarget();
     expect(target, 'package.json exports["./ui-parser"] is missing').toBeTruthy();
     const resolved = path.resolve(repoRoot, target!);
     expect(fs.existsSync(resolved), target + " is not committed").toBe(true);
-    const before = fs.readFileSync(resolved);
-    const run = spawnSync("npm", ["run", "build:ui-parser"], { cwd: repoRoot, encoding: "utf8" });
-    expect(run.status, run.stderr).toBe(0);
-    const after = fs.readFileSync(resolved);
-    expect(after.equals(before), "rebuilt ui-parser bundle differs from the committed one").toBe(true);
-  });
-});
 
+    const npm = spawnSync("npm", ["--version"], { cwd: repoRoot, encoding: "utf8", timeout: 10_000 });
+    if (npm.error && (npm.error as NodeJS.ErrnoException).code === "ENOENT") {
+      ctx.skip("npm is unavailable on PATH; skipping the ui-parser rebuild check");
+      return;
+    }
+    expect(npm.error, "checking npm availability failed").toBeUndefined();
+    expect(npm.status, npm.stderr).toBe(0);
+
+    const before = fs.readFileSync(resolved);
+    try {
+      const run = spawnSync("npm", ["run", "build:ui-parser"], {
+        cwd: repoRoot,
+        encoding: "utf8",
+        timeout: 120_000,
+        killSignal: "SIGKILL",
+      });
+      expect(run.error, "build:ui-parser failed to start or timed out after 120 s").toBeUndefined();
+      expect(run.status, run.stderr).toBe(0);
+      const after = fs.readFileSync(resolved);
+      expect(after.equals(before), "rebuilt ui-parser bundle differs from the committed one").toBe(true);
+    } finally {
+      fs.writeFileSync(resolved, before);
+    }
+  }, 130_000);
+});
