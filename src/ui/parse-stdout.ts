@@ -1,4 +1,10 @@
 import type { TranscriptEntry } from "@paperclipai/adapter-utils";
+import {
+  applyRedactedSpans,
+  findRedactedSpans,
+  isSensitiveKey,
+  SENSITIVE_NAME,
+} from "../shared/secret-redaction.js";
 import { applyTurnBoundary, createTurnBoundaryState, type TurnBoundaryState } from "../shared/turn-boundary.js";
 
 function safeJsonParse(text: string): unknown {
@@ -29,15 +35,20 @@ const REDACTED = "[REDACTED]";
 
 // Patterns follow the adaptor's existing diagnostic redaction in
 // src/server/execute.ts (Bearer, key/token/secret/password/authorization
-// assignments), extended with sk- keys and GitHub tokens.
+// assignments), extended with sk- keys, GitHub tokens, AWS keys, JWTs, PEM
+// blocks, and best-effort base64.
 export function redactSecrets(text: string): string {
-  return text
-    .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, REDACTED)
-    .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,})/g, REDACTED)
-    .replace(/\b(Bearer)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 " + REDACTED)
-    .replace(/\b([A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|API[_-]?KEY|KEY))\s*=\s*("[^"]*"|'[^']*'|[^\s'"]+)/gi, "$1=" + REDACTED)
-    .replace(/\b(authorization)\s*:\s*(?:bearer\s+)?[^\s'"]+/gi, "$1: " + REDACTED)
-    .replace(/:\/\/[^/\s@]+@/g, "://[REDACTED]@");
+  return applyRedactedSpans(text, findRedactedSpans(text, { unterminatedPem: true }));
+}
+
+function redactSensitive(value: unknown): unknown {
+  if (typeof value === "string") return REDACTED;
+  if (Array.isArray(value)) return value.map(redactSensitive);
+  const record = asRecord(value);
+  if (!record) return value === null || value === undefined ? value : REDACTED;
+  const out: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(record)) out[key] = redactSensitive(item);
+  return out;
 }
 
 function redactValue(value: unknown): unknown {
@@ -46,7 +57,9 @@ function redactValue(value: unknown): unknown {
   const record = asRecord(value);
   if (!record) return value;
   const out: Record<string, unknown> = {};
-  for (const [key, item] of Object.entries(record)) out[key] = redactValue(item);
+  for (const [key, item] of Object.entries(record)) {
+    out[key] = isSensitiveKey(key) ? redactSensitive(item) : redactValue(item);
+  }
   return out;
 }
 
@@ -68,8 +81,10 @@ function toolResultContent(parsed: Record<string, unknown>): string {
     }
   }
   if (parts.length > 0) return parts.join("");
-  const raw = asRecord(parsed.rawOutput);
-  if (!raw) return "";
+  const rawValue = parsed.rawOutput;
+  if (typeof rawValue === "string") return rawValue;
+  const raw = asRecord(rawValue);
+  if (!raw) return extractErrorText(parsed.error);
   const prompt = asString(raw.output_for_prompt);
   if (prompt) return prompt;
   if (Array.isArray(raw.output) && raw.output.every((n) => typeof n === "number")) {
@@ -79,7 +94,9 @@ function toolResultContent(parsed: Record<string, unknown>): string {
       return "";
     }
   }
-  return "";
+  const error = extractErrorText(raw.error) || extractErrorText(raw.message);
+  if (error) return error;
+  return extractErrorText(parsed.error);
 }
 
 function parseLineInternal(
@@ -103,6 +120,8 @@ function parseLineInternal(
   if (type === "text") {
     const text = asString(parsed.data);
     if (!text) return [];
+    thoughtBoundary.lastChunk = "";
+    thoughtBoundary.backtickParity = 0;
     return [{ kind: "assistant", ts, text, delta: true }];
   }
 
@@ -126,7 +145,7 @@ function parseLineInternal(
       kind: "tool_call",
       ts,
       toolUseId: asString(parsed.toolCallId),
-      name: asString(parsed.toolName) || asString(parsed.title) || "tool",
+      name: redactSecrets(asString(parsed.toolName) || asString(parsed.title) || "tool"),
       input: parsed.rawInput ?? {},
     }];
   }
@@ -152,7 +171,20 @@ function parseLineInternal(
 
 type StreamKind = "thinking" | "assistant";
 
-const SECRET_STARTERS = ["sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "bearer", "authorization"];
+const SECRET_STARTERS = [
+  "sk-", "xai-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+  "akia", "asia", "eyj", "bearer", "basic", "authorization", "-----begin",
+];
+const URL_PREFIXES = ["h", "ht", "htt", "http", "https", "http:", "https:", "http:/", "https:/"];
+
+const WORD_ASSIGN_RE = new RegExp("^" + SENSITIVE_NAME + "\\s*[:=]", "i");
+const BARE_SENSITIVE_RE = new RegExp("^" + SENSITIVE_NAME + "$", "i");
+const ASSIGN_TAIL_RE = new RegExp(
+  '(["\']?)' +
+    SENSITIVE_NAME +
+    '\\1(?:\\s*[:=]\\s*(?:(?:bearer|basic|token)(?:\\s+[^\\s"\']*)?|"(?:\\\\.|[^"\\\\])*|\'(?:\\\\.|[^\'\\\\])*|[^\\s"\']*)?|\\s+)?$',
+  "i",
+);
 
 /**
  * Index from which the tail of buf must be held back because it could be the
@@ -161,102 +193,239 @@ const SECRET_STARTERS = ["sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_
  */
 export function heldTailStart(buf: string): number {
   let hold = buf.length;
+  const consider = (index: number) => {
+    if (index >= 0 && index < hold) hold = index;
+  };
 
-  // Trailing non-whitespace run. Hold it only when it could still grow into a
-  // secret: a prefix of a secret starter, a started sk-/gh token, or an
-  // assignment whose value has begun. Ordinary words are emitted immediately.
   let start = buf.length;
   while (start > 0 && !/\s/.test(buf[start - 1]!)) start--;
   const word = buf.slice(start);
   if (word) {
     const lower = word.toLowerCase();
     const prefixOfStarter = SECRET_STARTERS.some((starter) => starter.startsWith(lower));
-    const startedToken = /^(?:sk-|gh[pousr]_|github_pat_)/i.test(word);
-    const assignment = /^[A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|API[_-]?KEY|KEY)=/i.test(word)
-      || word.startsWith("=");
-    if (prefixOfStarter || startedToken || assignment) hold = start;
+    const startedToken = /^(?:sk-|xai-|gh[pousr]_|github_pat_|(?:AKIA|ASIA)[A-Z0-9]*|eyJ[A-Za-z0-9_.-]*|-----BEGIN)/i.test(word);
+    const assignment = WORD_ASSIGN_RE.test(word) || word.startsWith("=");
+    // A URL may still be collecting "user:password@" credentials.
+    const url = /^[a-z][a-z0-9+.-]*:\/\/[^/\s@]*$/i.test(word) || /:\/\/[^/\s@]*$/.test(word);
+    const urlPrefix = URL_PREFIXES.includes(lower);
+    if (prefixOfStarter || startedToken || assignment || url || urlPrefix) consider(start);
   }
 
-  // "Bearer <token>" spans whitespace. Hold from the keyword while the value
-  // may still be growing, including when only "Bearer" or "Bearer " is present.
-  const bearer = /(?:^|[^A-Za-z0-9_])(bearer(?:\s+[^\s]*)?)$/i.exec(buf);
-  if (bearer) {
-    const kwStart = buf.length - bearer[1]!.length;
-    hold = Math.min(hold, kwStart);
+  const bearer = /(?:^|[^A-Za-z0-9_-])((?:bearer|basic)(?:\s+[^\s]*)?)$/i.exec(buf);
+  if (bearer) consider(buf.length - bearer[1]!.length);
+  const auth = /(?:^|[^A-Za-z0-9_-])(authorization\s*[:=]?\s*(?:(?:bearer|basic|token)(?:\s+[^\s]*)?)?)$/i.exec(buf);
+  if (auth) consider(buf.length - auth[1]!.length);
+
+  // Sensitive name, optional spaces around "=" or ":", then a value that has
+  // not ended (including quoted values with spaces and scheme-prefixed auth).
+  const assign = ASSIGN_TAIL_RE.exec(buf);
+  if (assign) {
+    const frag = assign[0];
+    const hasSep = frag.includes("=") || frag.includes(":");
+    if (hasSep || BARE_SENSITIVE_RE.test(frag.trim().replace(/^["']|["']$/g, ""))) {
+      consider(buf.length - frag.length);
+    }
   }
-  const auth = /(?:^|[^A-Za-z0-9_])(authorization\s*:?\s*(?:bearer)?(?:\s*[^\s]*)?)$/i.exec(buf);
-  if (auth) {
-    const kwStart = buf.length - auth[1]!.length;
-    hold = Math.min(hold, kwStart);
-  }
+
+  // A reasoning-turn newline can land between JWT parts after a dot.
+  const jwtOpen = /(?:^|[^A-Za-z0-9_-])(eyJ[A-Za-z0-9_-]+\.\s*(?:[A-Za-z0-9_-]+\.\s*)?[A-Za-z0-9_-]*)$/.exec(buf);
+  if (jwtOpen) consider(buf.length - jwtOpen[1]!.length);
+
+  const pem = /-----BEGIN[\s\S]*$/i.exec(buf);
+  if (pem && !/-----END [A-Z0-9 ]*PRIVATE KEY-----/i.test(pem[0]!)) consider(pem.index);
+
+  const b64 = /(?:^|[^A-Za-z0-9+/=])([A-Za-z0-9+/]{16,}={0,2})$/.exec(buf);
+  if (b64 && /[0-9+/=]/.test(b64[1]!)) consider(buf.length - b64[1]!.length);
+
+  const urlOpen = /(?:^|[^A-Za-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/(?:[^/\s@]+:\s*)?[^/\s@]*)$/i.exec(buf);
+  if (urlOpen) consider(buf.length - urlOpen[1]!.length);
+
   return hold;
 }
 
+// Longest fixed prefix is "authorization" / "github_pat_"; 512 leaves slack
+// for a long credential value while bounding rescans of the held tail.
+const HOLD_CAP = 512;
+
+type QueueItem =
+  | { type: "text"; kind: StreamKind; ts: string; len: number }
+  | { type: "event"; entry: TranscriptEntry };
+
+type ShiftedSpan = { start: number; end: number; alreadyMarked: boolean };
+
+function sliceSegment(raw: string, segStart: number, segEnd: number, spans: ShiftedSpan[]): string {
+  let out = "";
+  let pos = segStart;
+  for (const sp of spans) {
+    if (sp.end <= segStart) continue;
+    if (sp.start >= segEnd) break;
+    if (sp.start > pos) out += raw.slice(pos, sp.start);
+    if (!sp.alreadyMarked && sp.start >= segStart && sp.start < segEnd) {
+      out += REDACTED;
+    }
+    pos = Math.min(segEnd, sp.end);
+  }
+  if (pos < segEnd) out += raw.slice(pos, segEnd);
+  return out;
+}
+
+// Single-stream redacting parser.
+//
+// The redactor sees one logical text stream per run (all thought and text
+// chunks concatenated in arrival order). Tool calls, tool results, and
+// thinking/text switches are invisible to it: they never flush, seal, or reset
+// held text. Instead, text segments and non-text events share one FIFO queue,
+// and each event is released only once all text preceding it has been
+// committed by the redactor, preserving exact UI order.
 export function createGrokStdoutParser() {
   let thoughtBoundary = createTurnBoundaryState();
   let pending = "";
-  let pendingKind: StreamKind | null = null;
-  let pendingTs = "";
-  // Recently emitted text, so a value whose NAME= was already emitted
-  // (for example "FOO_TOKEN" then "=secret") is still recognized.
   let emittedTail = "";
+  let queue: QueueItem[] = [];
+  // Fail-closed suppression when an unfinished secret exceeds HOLD_CAP (512).
+  let oversized: "pem" | "token" | null = null;
+  let pemTail = "";
 
-  function redactPiece(text: string): string {
-    // Compare the redacted form of the recent original text before and after
-    // this piece, and emit only the newly redacted suffix. This avoids
-    // repeating "[REDACTED]" when a later chunk extends an already-redacted value.
-    const before = redactSecrets(emittedTail);
-    const combined = emittedTail + text;
-    const after = redactSecrets(combined);
-    let same = 0;
-    while (same < before.length && same < after.length && before[same] === after[same]) same++;
-    const out = after.slice(same);
+  function drainLeadingEvents(out: TranscriptEntry[]): void {
+    while (queue.length > 0 && queue[0]!.type === "event") {
+      out.push((queue.shift() as { type: "event"; entry: TranscriptEntry }).entry);
+    }
+  }
+
+  function commit(upto: number, out: TranscriptEntry[], opts?: { flush?: boolean }): void {
+    if (upto <= 0) {
+      drainLeadingEvents(out);
+      return;
+    }
+    const base = emittedTail.length;
+    const slice = pending.slice(0, upto);
+    const combined = emittedTail + slice;
+    const spans: ShiftedSpan[] = [];
+    for (const [s, e] of findRedactedSpans(combined, { unterminatedPem: opts?.flush })) {
+      const start = Math.max(0, s - base);
+      const end = Math.min(upto, e - base);
+      if (end > start) spans.push({ start, end, alreadyMarked: s < base });
+    }
+
+    let consumed = 0;
+    while (consumed < upto && queue.length > 0) {
+      const front = queue[0]!;
+      if (front.type === "event") {
+        out.push(front.entry);
+        queue.shift();
+        continue;
+      }
+      const take = Math.min(front.len, upto - consumed);
+      const text = sliceSegment(slice, consumed, consumed + take, spans);
+      if (text) {
+        out.push({ kind: front.kind, ts: front.ts, text, delta: true } as TranscriptEntry);
+      }
+      consumed += take;
+      front.len -= take;
+      if (front.len === 0) queue.shift();
+    }
+
     emittedTail = combined.slice(-80);
-    return out;
-  }
-
-  function emitHeld(upto: number): TranscriptEntry[] {
-    if (!pendingKind || upto <= 0) return [];
-    const text = redactPiece(pending.slice(0, upto));
     pending = pending.slice(upto);
-    const entry = { kind: pendingKind, ts: pendingTs, text, delta: true } as TranscriptEntry;
-    if (!pending) pendingKind = null;
-    return text ? [entry] : [];
+    drainLeadingEvents(out);
   }
 
-  function flushPending(): TranscriptEntry[] {
-    return emitHeld(pending.length);
+  function appendText(kind: StreamKind, ts: string, text: string, out: TranscriptEntry[]): void {
+    if (!text) return;
+    const last = queue[queue.length - 1];
+    if (last && last.type === "text" && last.kind === kind && last.ts === ts) {
+      last.len += text.length;
+    } else {
+      queue.push({ type: "text", kind, ts, len: text.length });
+    }
+    pending += text;
+
+    const combined = emittedTail + pending;
+    const holdCombined = heldTailStart(combined);
+    const holdPending = Math.max(0, Math.min(pending.length, holdCombined - emittedTail.length));
+
+    if (pending.length - holdPending > HOLD_CAP) {
+      commit(holdPending, out);
+      const isPem =
+        /-----BEGIN/i.test(pending) && !/-----END [A-Z0-9 ]*PRIVATE KEY-----/i.test(pending);
+      let marked = false;
+      while (queue.length > 0) {
+        const item = queue.shift()!;
+        if (item.type === "event") {
+          out.push(item.entry);
+        } else if (!marked) {
+          out.push({ kind: item.kind, ts: item.ts, text: REDACTED, delta: true } as TranscriptEntry);
+          marked = true;
+        }
+      }
+      oversized = isPem ? "pem" : "token";
+      pemTail = isPem ? pending.slice(-64) : "";
+      pending = "";
+      emittedTail = "";
+    } else {
+      commit(holdPending, out);
+    }
   }
 
   return {
     parseLine(line: string, ts: string): TranscriptEntry[] {
+      const parsedLine = asRecord(safeJsonParse(line));
+      const runEnded = asString(parsedLine?.type).trim() === "end";
       const entries = parseLineInternal(line, ts, thoughtBoundary);
       const out: TranscriptEntry[] = [];
+
       for (const entry of entries) {
         if (entry.kind === "thinking" || entry.kind === "assistant") {
-          if (pendingKind && pendingKind !== entry.kind) out.push(...flushPending());
-          if (pendingKind && pendingKind !== entry.kind) emittedTail = "";
-          pendingKind = entry.kind;
-          pendingTs = ts;
-          pending += entry.text;
-          out.push(...emitHeld(heldTailStart(pending)));
-        } else {
-          out.push(...flushPending());
+          let text = entry.text;
+          if (oversized === "pem") {
+            const combined = pemTail + text;
+            const marker = /-----END [A-Z0-9 ]*PRIVATE KEY-----/i.exec(combined);
+            if (!marker) {
+              pemTail = combined.slice(-64);
+              continue;
+            }
+            const endInText = Math.max(0, marker.index + marker[0].length - pemTail.length);
+            oversized = null;
+            pemTail = "";
+            text = text.slice(endInText);
+            if (!text) continue;
+          } else if (oversized === "token") {
+            const m = /[\s"'@]/.exec(text);
+            if (!m) continue;
+            oversized = null;
+            text = text.slice(m.index);
+            if (!text) continue;
+          }
+          appendText(entry.kind, ts, text, out);
+        } else if (runEnded) {
+          commit(pending.length, out, { flush: true });
           emittedTail = "";
+          oversized = null;
+          pemTail = "";
           out.push(redactEntry(entry));
+        } else {
+          const redacted = redactEntry(entry);
+          if (queue.length === 0 && pending.length === 0) {
+            out.push(redacted);
+          } else {
+            queue.push({ type: "event", entry: redacted });
+          }
         }
       }
       return out;
     },
     flush(): TranscriptEntry[] {
-      return flushPending();
+      const out: TranscriptEntry[] = [];
+      commit(pending.length, out, { flush: true });
+      return out;
     },
     reset() {
       thoughtBoundary = createTurnBoundaryState();
       pending = "";
-      pendingKind = null;
-      pendingTs = "";
       emittedTail = "";
+      queue = [];
+      oversized = null;
+      pemTail = "";
     },
   };
 }

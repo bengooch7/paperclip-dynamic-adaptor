@@ -1,3 +1,4 @@
+import { redactDiagnosticSecrets } from "../shared/secret-redaction.js";
 import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
 import { withWorkspaceRestore } from "@paperclipai/adapter-utils/workspace-restore-result";
 import { cancellableSandboxStartup } from "@paperclipai/adapter-utils/acpx-engine/startup-cancellation";
@@ -621,12 +622,7 @@ function shortTraceCode(value: unknown): string | undefined {
 
 function sanitizeRouterErrorMessage(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
-  const redacted = raw
-    .replace(/\s+/g, " ")
-    .replace(/Bearer\s+\S+/gi, "Bearer [REDACTED]")
-    .replace(/\b(api[_-]?key|token|secret|password|authorization)\s*[:=]\s*\S+/gi, "$1=[REDACTED]")
-    .replace(/:\/\/[^/\s@]+@/g, "://[REDACTED]@")
-    .trim();
+  const redacted = redactDiagnosticSecrets(raw.replace(/\s+/g, " ")).trim();
   return redacted.length > 240 ? `${redacted.slice(0, 240)}...` : redacted;
 }
 
