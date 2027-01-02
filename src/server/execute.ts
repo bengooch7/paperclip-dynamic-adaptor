@@ -104,12 +104,28 @@ function stampFallbackModel(
   };
 }
 
+/** The end state the run itself produced, captured before guardrails rewrite it. */
+function originalEndState(result: AdapterExecutionResult): {
+  timedOut?: boolean;
+  errorCode?: string | null;
+  resultJson?: Record<string, unknown> | null;
+} {
+  return {
+    timedOut: result.timedOut,
+    errorCode: result.errorCode ?? null,
+    resultJson: result.resultJson ? { ...result.resultJson } : result.resultJson,
+  };
+}
+
 function applyUnfinishedReporting(
   result: AdapterExecutionResult,
   resolvedModel: string,
   stdout?: string,
+  endState?: ReturnType<typeof originalEndState>,
 ): AdapterExecutionResult {
-  const reason = classifyUnfinishedRun(result, stdout);
+  // Classify from the original end state: guardrails may rewrite stopReason
+  // (blocked_noop) or errorCode (loop_detected, context_thrash, empty_success).
+  const reason = classifyUnfinishedRun(endState ?? result, stdout);
   if (!reason) return result;
   const modelName = (typeof result.model === "string" && result.model.trim()) || resolvedModel || "unknown";
   const verdict = unfinishedVerdict(reason, modelName);
@@ -1911,8 +1927,9 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       baseResult: AdapterExecutionResult,
     ): Promise<AdapterExecutionResult> => {
       await applyLocalRoutingPenalty(attempt, baseResult);
+      const endState = originalEndState(baseResult);
       if (!guardrailsConfig) {
-        const reported = applyUnfinishedReporting(baseResult, model, attempt.proc.stdout);
+        const reported = applyUnfinishedReporting(baseResult, model, attempt.proc.stdout, endState);
         return isXUltraFallbackRun ? stampFallbackModel(reported, model) : reported;
       }
       let finalResult: AdapterExecutionResult = baseResult;
@@ -2045,7 +2062,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
 
       await recordGuardrailCountersAndBlock(finalResult, { afterSnapshot, landedCommit });
 
-      const reported = applyUnfinishedReporting(finalResult, model, attempt.proc.stdout);
+      const reported = applyUnfinishedReporting(finalResult, model, attempt.proc.stdout, endState);
       return isXUltraFallbackRun ? stampFallbackModel(reported, model) : reported;
     };
 
