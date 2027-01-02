@@ -238,7 +238,10 @@ describe("shared parseStdoutLine run boundaries", () => {
     const t2 = "2027-01-01T18:00:00.000Z";
     sharedParseStdoutLine(JSON.stringify({ type: "thought", data: "earlier PASSWORD=" + canary }), t1);
     // The first run stops without an end event.
-    const next = sharedParseStdoutLine(JSON.stringify({ type: "text", data: "hello there" }), t2) as Entry[];
+    const next = [
+      ...sharedParseStdoutLine(JSON.stringify({ type: "text", data: "hello there" }), t2),
+      ...sharedParseStdoutLine(endLine, t2),
+    ] as Entry[];
     expect(joined(next, "assistant")).toBe("hello there");
     expect(JSON.stringify(next)).not.toContain(canary);
     expect(JSON.stringify(next)).not.toContain("[REDACTED]");

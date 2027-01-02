@@ -234,8 +234,20 @@ export function heldTailStart(buf: string): number {
   const pem = /-----BEGIN[\s\S]*$/i.exec(buf);
   if (pem && !/-----END [A-Z0-9 ]*PRIVATE KEY-----/i.test(pem[0]!)) consider(pem.index);
 
-  const b64 = /(?:^|[^A-Za-z0-9+/=])([A-Za-z0-9+/]{16,}={0,2})$/.exec(buf);
-  if (b64 && /[0-9+/=]/.test(b64[1]!)) consider(buf.length - b64[1]!.length);
+  // Hold every trailing standard or url-safe base64 run, regardless of length,
+  // until a delimiter completes it and it can be classified.
+  let b64Start = buf.length;
+  while (b64Start > 0) {
+    const c = buf.charCodeAt(b64Start - 1);
+    const isBase64 =
+      (c >= 65 && c <= 90) ||
+      (c >= 97 && c <= 122) ||
+      (c >= 48 && c <= 57) ||
+      c === 43 || c === 47 || c === 61 || c === 45 || c === 95;
+    if (!isBase64) break;
+    b64Start--;
+  }
+  consider(b64Start);
 
   const urlOpen = /(?:^|[^A-Za-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/(?:[^/\s@]+:\s*)?[^/\s@]*)$/i.exec(buf);
   if (urlOpen) consider(buf.length - urlOpen[1]!.length);
@@ -341,7 +353,18 @@ export function createGrokStdoutParser() {
     pending += text;
 
     const combined = emittedTail + pending;
-    const holdCombined = heldTailStart(combined);
+    let holdCombined = heldTailStart(combined);
+    // A trailing base64 run can be the end of a larger secret (a closed PEM,
+    // JWT or labelled value). Keep the whole secret together for classification.
+    if (holdCombined > emittedTail.length && holdCombined < combined.length) {
+      for (const [start, end] of findRedactedSpans(combined)) {
+        if (start >= holdCombined) break;
+        if (end > holdCombined) {
+          holdCombined = start;
+          break;
+        }
+      }
+    }
     const holdPending = Math.max(0, Math.min(pending.length, holdCombined - emittedTail.length));
 
     if (pending.length - holdPending > HOLD_CAP) {

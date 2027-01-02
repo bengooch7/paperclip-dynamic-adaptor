@@ -33,6 +33,7 @@ describe("createGrokStdoutParser", () => {
     const parser = createGrokStdoutParser();
     return chunks
       .map((data) => parser.parseLine(JSON.stringify({ type: "thought", data }), ts))
+      .concat([parser.flush()])
       .flat()
       .map((entry) => entry.kind === "thinking" ? entry.text : "")
       .join("");
@@ -53,7 +54,10 @@ describe("createGrokStdoutParser", () => {
     const parser = createGrokStdoutParser();
     parser.parseLine(JSON.stringify({ type: "thought", data: "first:" }), ts);
     parser.reset();
-    expect(parser.parseLine(JSON.stringify({ type: "thought", data: "Second" }), ts)).toEqual([
+    expect([
+      ...parser.parseLine(JSON.stringify({ type: "thought", data: "Second" }), ts),
+      ...parser.flush(),
+    ]).toEqual([
       { kind: "thinking", ts, text: "Second", delta: true },
     ]);
   });
@@ -63,7 +67,10 @@ describe("createGrokStdoutParser", () => {
     // the boundary heuristic is scoped to reasoning.
     const parser = createGrokStdoutParser();
     parser.parseLine(JSON.stringify({ type: "text", data: "Done." }), ts);
-    expect(parser.parseLine(JSON.stringify({ type: "text", data: "Next" }), ts)).toEqual([
+    expect([
+      ...parser.parseLine(JSON.stringify({ type: "text", data: "Next" }), ts),
+      ...parser.flush(),
+    ]).toEqual([
       { kind: "assistant", ts, text: "Next", delta: true },
     ]);
   });

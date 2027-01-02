@@ -41,6 +41,7 @@ var __paperclipUiParser = (() => {
   var BEARER_RE = /\b(Bearer)(\s+)[A-Za-z0-9._~+/=-]+/gi;
   var URL_CRED_RE = /:\/\/(?:[^/\s@]+:\s*)?[^/\s@]+@/g;
   var BASE64_RE = /[A-Za-z0-9+/]{16,}={0,2}/g;
+  var BASE64_RUN_RE = /[A-Za-z0-9+/_=-]{16,}/g;
   var LABELLED_SECRET_RE = new RegExp(
     `(["']?)` + SENSITIVE_NAME + `\\1\\s*[:=]\\s*(?:"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|(?:(?:bearer|basic|token)\\s+)?[^\\s'"]+)`,
     "gi"
@@ -108,28 +109,61 @@ var __paperclipUiParser = (() => {
     }
     return mergeSpans(spans);
   }
+  var BASE64_DECODER = new TextDecoder();
+  function decodedBase64HasSecret(run) {
+    let end = run.length;
+    while (end > 0 && run.length - end < 2 && run.charCodeAt(end - 1) === 61) end--;
+    const body = run.slice(0, end);
+    if (body.length === 0 || body.length % 4 === 1) return false;
+    if (end < run.length && run.length % 4 !== 0) return false;
+    if (body.includes("=")) return false;
+    try {
+      const binary = atob(body.replace(/-/g, "+").replace(/_/g, "/"));
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        const c = binary.charCodeAt(i);
+        if (!(c >= 32 && c <= 126 || c === 9 || c === 10 || c === 13)) return false;
+        bytes[i] = c;
+      }
+      const decoded = BASE64_DECODER.decode(bytes);
+      return decoded.length > 0 && findPlainSpans(decoded, false).length > 0;
+    } catch {
+      return false;
+    }
+  }
   function findRedactedSpans(text, opts) {
     const spans = findPlainSpans(text, opts?.unterminatedPem === true);
-    BASE64_RE.lastIndex = 0;
+    BASE64_RUN_RE.lastIndex = 0;
     let m;
-    while ((m = BASE64_RE.exec(text)) !== null) {
+    let spanIndex = 0;
+    const covered = (start, end) => {
+      while (spanIndex < spans.length && spans[spanIndex][1] < end) spanIndex++;
+      const sp = spans[spanIndex];
+      return sp !== void 0 && start >= sp[0] && end <= sp[1];
+    };
+    const encodedSpans = [];
+    while ((m = BASE64_RUN_RE.exec(text)) !== null) {
       const run = m[0];
-      if (run.length % 4 !== 0) continue;
       const start = m.index;
       const end = start + run.length;
-      if (spans.some(([s, e]) => start >= s && end <= e)) continue;
-      try {
-        const binary = atob(run);
-        const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
-        const decoded = new TextDecoder().decode(bytes);
-        if (!decoded || decoded.includes("�")) continue;
-        if (!/^[\x09\x0a\x0d\x20-\x7e]+$/.test(decoded)) continue;
-        if (findPlainSpans(decoded, false).length > 0) {
-          spans.push([start, end]);
+      if (covered(start, end)) continue;
+      if (decodedBase64HasSecret(run)) {
+        encodedSpans.push([start, end]);
+        continue;
+      }
+      if (/[-_=]/.test(run)) {
+        BASE64_RE.lastIndex = 0;
+        let sub;
+        while ((sub = BASE64_RE.exec(run)) !== null) {
+          const part = sub[0];
+          if (part === run) continue;
+          if (decodedBase64HasSecret(part)) {
+            encodedSpans.push([start + sub.index, start + sub.index + part.length]);
+          }
         }
-      } catch {
       }
     }
+    for (const span of encodedSpans) spans.push(span);
     return mergeSpans(spans);
   }
   function applyRedactedSpans(text, spans) {
@@ -366,8 +400,14 @@ ${incoming}`;
     if (jwtOpen) consider(buf.length - jwtOpen[1].length);
     const pem = /-----BEGIN[\s\S]*$/i.exec(buf);
     if (pem && !/-----END [A-Z0-9 ]*PRIVATE KEY-----/i.test(pem[0])) consider(pem.index);
-    const b64 = /(?:^|[^A-Za-z0-9+/=])([A-Za-z0-9+/]{16,}={0,2})$/.exec(buf);
-    if (b64 && /[0-9+/=]/.test(b64[1])) consider(buf.length - b64[1].length);
+    let b64Start = buf.length;
+    while (b64Start > 0) {
+      const c = buf.charCodeAt(b64Start - 1);
+      const isBase64 = c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57 || c === 43 || c === 47 || c === 61 || c === 45 || c === 95;
+      if (!isBase64) break;
+      b64Start--;
+    }
+    consider(b64Start);
     const urlOpen = /(?:^|[^A-Za-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/(?:[^/\s@]+:\s*)?[^/\s@]*)$/i.exec(buf);
     if (urlOpen) consider(buf.length - urlOpen[1].length);
     return hold;
@@ -445,7 +485,16 @@ ${incoming}`;
       }
       pending += text;
       const combined = emittedTail + pending;
-      const holdCombined = heldTailStart(combined);
+      let holdCombined = heldTailStart(combined);
+      if (holdCombined > emittedTail.length && holdCombined < combined.length) {
+        for (const [start, end] of findRedactedSpans(combined)) {
+          if (start >= holdCombined) break;
+          if (end > holdCombined) {
+            holdCombined = start;
+            break;
+          }
+        }
+      }
       const holdPending = Math.max(0, Math.min(pending.length, holdCombined - emittedTail.length));
       if (pending.length - holdPending > HOLD_CAP) {
         commit(holdPending, out);
