@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RefreshLoopHandle } from "./refresh.js";
-import type { PoolUsageProvider } from "./types.js";
+import type { PoolUsageFetchResult, PoolUsageProvider } from "./types.js";
 
 const writes = vi.hoisted(() => ({ paths: [] as string[] }));
 
@@ -33,9 +33,7 @@ async function settle(): Promise<void> {
       return;
     }
     // Give the lock subprocess time to respond; Node's real I/O drives these callbacks.
-    const { promise, resolve } = Promise.withResolvers<void>();
-    fs.stat(dir, () => resolve());
-    await promise;
+    await new Promise<void>((resolve) => fs.stat(dir, () => resolve()));
   }
   throw new Error("refresh loops did not settle");
 }
@@ -46,7 +44,7 @@ async function loadAndStart(percent: number) {
   const config = await import("./config.js");
   const provider: PoolUsageProvider = {
     id: "x-ultra",
-    fetch: vi.fn(async () => {
+    fetch: vi.fn(async (): Promise<PoolUsageFetchResult> => {
       const fetchedAt = new Date().toISOString();
       return {
         ok: true,
@@ -54,6 +52,7 @@ async function loadAndStart(percent: number) {
           usedPercent: percent,
           windowStart: "2026-12-26T18:00:00.000Z",
           windowEnd: "2027-01-02T18:00:00.000Z",
+          resetsAt: "2027-01-02T18:00:00.000Z",
           fetchedAt,
         },
         lastGood: null,

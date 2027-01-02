@@ -55,7 +55,23 @@ export function nextBackoffMs(
   return Math.min(capMs, delay);
 }
 
+const POOL_REFRESH_KEY = Symbol.for("paperclip-dynamic-adaptor.pool-refresh");
+
+interface PoolRefreshEntry {
+  timer: ReturnType<typeof setTimeout> | null;
+  generation: number;
+  loop?: RefreshLoopHandle;
+}
+
+const poolRefreshProcess = globalThis as unknown as {
+  [key: symbol]: PoolRefreshEntry | undefined;
+};
+
 export function createRefreshLoop(options: RefreshLoopOptions = {}): RefreshLoopHandle {
+  return buildRefreshLoop(options);
+}
+
+function buildRefreshLoop(options: RefreshLoopOptions, entry?: PoolRefreshEntry): RefreshLoopHandle {
   const log = options.log ?? ((message: string) => console.error(message));
   const now = options.now ?? (() => new Date());
   const setTimeoutFn = options.setTimeoutFn ?? setTimeout;
@@ -193,11 +209,13 @@ export function createRefreshLoop(options: RefreshLoopOptions = {}): RefreshLoop
 
   function schedule(delayMs: number): void {
     if (stopped) return;
+    if (entry && poolRefreshProcess[POOL_REFRESH_KEY]?.generation !== entry.generation) return;
     timer = setTimeoutFn(() => {
       void tick().then((result) => {
         schedule(result.nextDelayMs);
       });
     }, delayMs);
+    if (entry) entry.timer = timer;
     timer.unref?.();
   }
 
@@ -208,6 +226,7 @@ export function createRefreshLoop(options: RefreshLoopOptions = {}): RefreshLoop
       stopped = true;
       if (timer) clearTimeoutFn(timer);
       timer = null;
+      if (entry) entry.timer = null;
     },
     start: () => {
       stopped = false;
@@ -218,17 +237,32 @@ export function createRefreshLoop(options: RefreshLoopOptions = {}): RefreshLoop
 
 let started: RefreshLoopHandle | null = null;
 
+function stopRegisteredRefresh(): void {
+  const previous = poolRefreshProcess[POOL_REFRESH_KEY];
+  if (!previous) return;
+  // Stopping also prevents an in-flight tick from scheduling another timer.
+  previous.loop?.stop();
+  if (previous.timer) clearTimeout(previous.timer);
+  previous.timer = null;
+}
+
 export function startPoolUsageRefresh(options: RefreshLoopOptions = {}): RefreshLoopHandle | null {
   if (process.env.VITEST) return null;
   if (process.env.POOL_USAGE_REFRESH === "0") return null;
-  if (started) return started;
-  const loop = createRefreshLoop(options);
+  const previous = poolRefreshProcess[POOL_REFRESH_KEY];
+  if (started && previous?.loop === started) return started;
+  const entry: PoolRefreshEntry = { timer: null, generation: (previous?.generation ?? 0) + 1 };
+  const loop = buildRefreshLoop(options, entry);
+  entry.loop = loop;
+  stopRegisteredRefresh();
+  poolRefreshProcess[POOL_REFRESH_KEY] = entry;
   started = loop;
   loop.start();
   return loop;
 }
 
 export function resetPoolUsageRefreshForTests(): void {
-  started?.stop();
+  stopRegisteredRefresh();
+  delete poolRefreshProcess[POOL_REFRESH_KEY];
   started = null;
 }
