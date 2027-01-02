@@ -3762,3 +3762,89 @@ describe("Handbook v21 §5 unfinished-run policy strings", () => {
     expect(hits).toEqual([]);
   });
 });
+
+describe("Handbook v21 §5 follow-up: model naming and dismissal of unfinished-run approvals", () => {
+  async function capturePrompt(runId: string, extraConfig: Record<string, unknown> = {}) {
+    const root = await makeTempRoot();
+    let prompt = "";
+    runProcessMock.mockImplementationOnce(async (_runId, _target, _command, args) => {
+      const flagIdx = (args as string[]).indexOf("--prompt-file");
+      prompt = flagIdx >= 0 ? await fs.readFile(String((args as string[])[flagIdx + 1] ?? ""), "utf8") : "";
+      return makeSuccessfulRunResult();
+    });
+    const ctx = await makeCtx(runId, root);
+    ctx.config = { ...ctx.config, model: "grok-hosted", ...extraConfig };
+    await execute(ctx);
+    return prompt;
+  }
+
+  it("(a) every run's prompt tells the run to name its model in its verdict", async () => {
+    const prompt = await capturePrompt("run-model-note");
+    expect(prompt).toContain("Name the model you ran on in your verdict.");
+    expect(prompt).not.toContain("unfinished:");
+    expect(prompt).not.toContain("[FALLBACK EXECUTION POLICY");
+  });
+
+  async function stubDismissScript(root: string) {
+    const out = path.join(root, "dismiss-calls.jsonl");
+    const script = path.join(root, "gh-review-stub.mjs");
+    await fs.writeFile(script, `import fs from "node:fs";\nfs.appendFileSync(${JSON.stringify(out)}, JSON.stringify(process.argv.slice(2)) + "\\n");\n`);
+    return { out, script };
+  }
+
+  async function runWithStub(runId: string, proc: Record<string, unknown>, scriptPath?: string) {
+    const root = await makeTempRoot();
+    const stub = await stubDismissScript(root);
+    const prev = process.env.PAPERCLIP_GH_REVIEW_SCRIPT;
+    if (scriptPath !== "none") process.env.PAPERCLIP_GH_REVIEW_SCRIPT = scriptPath ?? stub.script;
+    else delete process.env.PAPERCLIP_GH_REVIEW_SCRIPT;
+    try {
+      runProcessMock.mockImplementationOnce(async () => ({
+        pid: null, startedAt: new Date().toISOString(), signal: null, stderr: "", ...proc,
+      }));
+      const ctx = await makeCtx(runId, root);
+      ctx.config = { ...ctx.config, model: "grok-hosted" };
+      const res = await execute(ctx);
+      // The dismissal is best-effort and asynchronous; give it a moment to land.
+      await new Promise((r) => setTimeout(r, 300));
+      const calls = await fs.readFile(stub.out, "utf8").then((t) => t.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))).catch(() => []);
+      return { res, calls };
+    } finally {
+      if (prev === undefined) delete process.env.PAPERCLIP_GH_REVIEW_SCRIPT;
+      else process.env.PAPERCLIP_GH_REVIEW_SCRIPT = prev;
+    }
+  }
+
+  it("calls gh-review --dismiss-unfinished-run for a truncated run with the run id, reason, and model", async () => {
+    const { res, calls } = await runWithStub("run-dismiss-truncated", {
+      exitCode: 0, timedOut: false,
+      stdout: [JSON.stringify({ type: "text", data: "Verdict: PASS (APPROVE) cut" }), JSON.stringify({ type: "end", stopReason: "length", sessionId: "s" })].join("\n"),
+    });
+    expect(res.resultJson?.unfinishedReason).toBe("truncated");
+    expect(calls).toEqual([["--dismiss-unfinished-run", "run-dismiss-truncated", "--reason", "truncated", "--model", "grok-hosted"]]);
+  });
+
+  it("calls the dismissal with timeout for a run that ended on its timeout", async () => {
+    const { calls } = await runWithStub("run-dismiss-timeout", {
+      exitCode: null, signal: "SIGTERM", timedOut: true,
+      stdout: JSON.stringify({ type: "text", data: "Verdict: APPROVED so far" }),
+    });
+    expect(calls).toEqual([["--dismiss-unfinished-run", "run-dismiss-timeout", "--reason", "timeout", "--model", "grok-hosted"]]);
+  });
+
+  it("does not call the dismissal for a run that finished normally", async () => {
+    const { calls } = await runWithStub("run-dismiss-finished", {
+      exitCode: 0, timedOut: false,
+      stdout: [JSON.stringify({ type: "text", data: "Verdict: PASS (APPROVE)" }), JSON.stringify({ type: "end", stopReason: "EndTurn", sessionId: "s" })].join("\n"),
+    });
+    expect(calls).toEqual([]);
+  });
+
+  it("never throws when the dismissal command fails", async () => {
+    const { res } = await runWithStub("run-dismiss-missing-script", {
+      exitCode: 0, timedOut: false,
+      stdout: [JSON.stringify({ type: "text", data: "cut" }), JSON.stringify({ type: "end", stopReason: "length", sessionId: "s" })].join("\n"),
+    }, "/nonexistent/gh-review.mjs");
+    expect(res.resultJson?.unfinishedReason).toBe("truncated");
+  });
+});
