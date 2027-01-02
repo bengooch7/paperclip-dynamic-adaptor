@@ -282,6 +282,10 @@ describe("redaction happens before mapping", () => {
         }
         const parser = createGrokStdoutParser();
         const entries = lines.flatMap((line) => parser.parseLine(line, ts) as Entry[]);
+        // The trailing word holds following events until the run ends.
+        if (end === fx.readFileToolCall) {
+          entries.push(...(parser.parseLine(fx.endLine, ts) as Entry[]));
+        }
         expectSplitRedacted(entries, kind, secret, tail);
       }
     });

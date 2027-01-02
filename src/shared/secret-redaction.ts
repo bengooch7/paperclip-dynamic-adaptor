@@ -35,6 +35,7 @@ const JWT_RE = /\beyJ[A-Za-z0-9_-]+\.\s*[A-Za-z0-9_-]+\.\s*[A-Za-z0-9_-]+/g;
 const BEARER_RE = /\b(Bearer)(\s+)[A-Za-z0-9._~+/=-]+/gi;
 const URL_CRED_RE = /:\/\/(?:[^/\s@]+:\s*)?[^/\s@]+@/g;
 const BASE64_RE = /[A-Za-z0-9+/]{16,}={0,2}/g;
+const BASE64_RUN_RE = /[A-Za-z0-9+/_=-]{16,}/g;
 const LABELLED_SECRET_RE = new RegExp(
   '(["\']?)' +
     SENSITIVE_NAME +
@@ -114,34 +115,71 @@ function findPlainSpans(text: string, unterminatedPem: boolean): RedactedSpan[] 
   return mergeSpans(spans);
 }
 
+const BASE64_DECODER = new TextDecoder();
+
+function decodedBase64HasSecret(run: string): boolean {
+  // Strip optional padding, then normalize the url-safe alphabet.
+  let end = run.length;
+  while (end > 0 && run.length - end < 2 && run.charCodeAt(end - 1) === 61) end--;
+  const body = run.slice(0, end);
+  if (body.length === 0 || body.length % 4 === 1) return false;
+  if (end < run.length && run.length % 4 !== 0) return false;
+  if (body.includes("=")) return false;
+  try {
+    const binary = atob(body.replace(/-/g, "+").replace(/_/g, "/"));
+    const bytes = new Uint8Array(binary.length);
+    // Fail quickly on decoded binary data; recognized secrets here are ASCII.
+    for (let i = 0; i < binary.length; i++) {
+      const c = binary.charCodeAt(i);
+      if (!((c >= 0x20 && c <= 0x7e) || c === 9 || c === 10 || c === 13)) return false;
+      bytes[i] = c;
+    }
+    const decoded = BASE64_DECODER.decode(bytes);
+    return decoded.length > 0 && findPlainSpans(decoded, false).length > 0;
+  } catch {
+    return false;
+  }
+}
+
 export function findRedactedSpans(text: string, opts?: { unterminatedPem?: boolean }): RedactedSpan[] {
   const spans = findPlainSpans(text, opts?.unterminatedPem === true);
 
-  // Best-effort base64: a contiguous standard-base64 run of at least 16 chars
-  // (divisible by 4) whose decoded UTF-8 contains a recognized secret shape is
-  // replaced whole. Limits: base64url, line-broken base64, nested encodings,
-  // and secrets with no recognizable inner shape are not detected.
-  BASE64_RE.lastIndex = 0;
+  // Best-effort base64: standard and url-safe runs, padded or unpadded, whose
+  // decoded text contains a recognized secret are replaced whole.
+  // Line-broken and nested encodings remain outside this check.
+  BASE64_RUN_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
-  while ((m = BASE64_RE.exec(text)) !== null) {
+  let spanIndex = 0;
+  const covered = (start: number, end: number): boolean => {
+    while (spanIndex < spans.length && spans[spanIndex]![1] < end) spanIndex++;
+    const sp = spans[spanIndex];
+    return sp !== undefined && start >= sp[0] && end <= sp[1];
+  };
+  const encodedSpans: RedactedSpan[] = [];
+  while ((m = BASE64_RUN_RE.exec(text)) !== null) {
     const run = m[0];
-    if (run.length % 4 !== 0) continue;
     const start = m.index;
     const end = start + run.length;
-    if (spans.some(([s, e]) => start >= s && end <= e)) continue;
-    try {
-      const binary = atob(run);
-      const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
-      const decoded = new TextDecoder().decode(bytes);
-      if (!decoded || decoded.includes("\uFFFD")) continue;
-      if (!/^[\x09\x0a\x0d\x20-\x7e]+$/.test(decoded)) continue;
-      if (findPlainSpans(decoded, false).length > 0) {
-        spans.push([start, end]);
+    if (covered(start, end)) continue;
+    if (decodedBase64HasSecret(run)) {
+      encodedSpans.push([start, end]);
+      continue;
+    }
+    // Preserve detection of standard-base64 subruns next to characters such as
+    // "-" or "=" (for example, a query parameter value).
+    if (/[-_=]/.test(run)) {
+      BASE64_RE.lastIndex = 0;
+      let sub: RegExpExecArray | null;
+      while ((sub = BASE64_RE.exec(run)) !== null) {
+        const part = sub[0];
+        if (part === run) continue;
+        if (decodedBase64HasSecret(part)) {
+          encodedSpans.push([start + sub.index, start + sub.index + part.length]);
+        }
       }
-    } catch {
-      // Not valid base64; ignore.
     }
   }
+  for (const span of encodedSpans) spans.push(span);
 
   return mergeSpans(spans);
 }
