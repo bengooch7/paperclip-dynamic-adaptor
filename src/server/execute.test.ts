@@ -73,7 +73,7 @@ vi.mock("@paperclipai/adapter-utils/execution-target", () => ({
     (mocks.runProcessMock as (...args: unknown[]) => unknown)(...args),
 }));
 
-import { execute } from "./execute.js";
+import { execute, resolveGhReviewScriptPath } from "./execute.js";
 import { resolveManagedGrokHomeDir } from "./grok-home.js";
 
 const tempRoots: string[] = [];
@@ -3760,5 +3760,183 @@ describe("Handbook v21 §5 unfinished-run policy strings", () => {
     for (const d of ["src", "dist", "plugin/dist", "ui-parser"]) walk(path.join(rootDir, d));
     expect(existsSync(path.join(rootDir, "dist", "server", "execute.js"))).toBe(true);
     expect(hits).toEqual([]);
+  });
+});
+
+describe("Handbook v21 §5 follow-up: model naming and dismissal of unfinished-run approvals", () => {
+  async function capturePrompt(runId: string, extraConfig: Record<string, unknown> = {}) {
+    const root = await makeTempRoot();
+    let prompt = "";
+    runProcessMock.mockImplementationOnce(async (_runId, _target, _command, args) => {
+      const flagIdx = (args as string[]).indexOf("--prompt-file");
+      prompt = flagIdx >= 0 ? await fs.readFile(String((args as string[])[flagIdx + 1] ?? ""), "utf8") : "";
+      return makeSuccessfulRunResult();
+    });
+    const ctx = await makeCtx(runId, root);
+    ctx.config = { ...ctx.config, model: "grok-hosted", ...extraConfig };
+    await execute(ctx);
+    return prompt;
+  }
+
+  it("(a) every run's prompt tells the run to name its model in its verdict", async () => {
+    const prompt = await capturePrompt("run-model-note");
+    expect(prompt).toContain("Name the model you ran on in your verdict.");
+    expect(prompt).not.toContain("unfinished:");
+    expect(prompt).not.toContain("[FALLBACK EXECUTION POLICY");
+  });
+
+  async function stubDismissScript(root: string) {
+    const out = path.join(root, "dismiss-calls.jsonl");
+    const script = path.join(root, "gh-review-stub.mjs");
+    await fs.writeFile(script, `import fs from "node:fs";\nfs.appendFileSync(${JSON.stringify(out)}, JSON.stringify(process.argv.slice(2)) + "\\n");\n`);
+    return { out, script };
+  }
+
+  async function runWithStub(runId: string, proc: Record<string, unknown>, scriptPath?: string) {
+    const root = await makeTempRoot();
+    const stub = await stubDismissScript(root);
+    const prev = process.env.PAPERCLIP_GH_REVIEW_SCRIPT;
+    if (scriptPath !== "none") process.env.PAPERCLIP_GH_REVIEW_SCRIPT = scriptPath ?? stub.script;
+    else delete process.env.PAPERCLIP_GH_REVIEW_SCRIPT;
+    try {
+      runProcessMock.mockImplementationOnce(async () => ({
+        pid: null, startedAt: new Date().toISOString(), signal: null, stderr: "", ...proc,
+      }));
+      const ctx = await makeCtx(runId, root);
+      ctx.config = { ...ctx.config, model: "grok-hosted" };
+      const res = await execute(ctx);
+      const calls = await fs.readFile(stub.out, "utf8").then((t) => t.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))).catch(() => []);
+      return { res, calls };
+    } finally {
+      if (prev === undefined) delete process.env.PAPERCLIP_GH_REVIEW_SCRIPT;
+      else process.env.PAPERCLIP_GH_REVIEW_SCRIPT = prev;
+    }
+  }
+
+  it("calls gh-review --dismiss-unfinished-run for a truncated run with the run id, reason, and model", async () => {
+    const { res, calls } = await runWithStub("run-dismiss-truncated", {
+      exitCode: 0, timedOut: false,
+      stdout: [JSON.stringify({ type: "text", data: "Verdict: PASS (APPROVE) cut" }), JSON.stringify({ type: "end", stopReason: "length", sessionId: "s" })].join("\n"),
+    });
+    expect(res.resultJson?.unfinishedReason).toBe("truncated");
+    expect(calls).toEqual([["--dismiss-unfinished-run", "run-dismiss-truncated", "--reason", "truncated", "--model", "grok-hosted"]]);
+  });
+
+  it("calls the dismissal with timeout for a run that ended on its timeout", async () => {
+    const { calls } = await runWithStub("run-dismiss-timeout", {
+      exitCode: null, signal: "SIGTERM", timedOut: true,
+      stdout: JSON.stringify({ type: "text", data: "Verdict: APPROVED so far" }),
+    });
+    expect(calls).toEqual([["--dismiss-unfinished-run", "run-dismiss-timeout", "--reason", "timeout", "--model", "grok-hosted"]]);
+  });
+
+  it("does not call the dismissal for a run that finished normally", async () => {
+    const { calls } = await runWithStub("run-dismiss-finished", {
+      exitCode: 0, timedOut: false,
+      stdout: [JSON.stringify({ type: "text", data: "Verdict: PASS (APPROVE)" }), JSON.stringify({ type: "end", stopReason: "EndTurn", sessionId: "s" })].join("\n"),
+    });
+    expect(calls).toEqual([]);
+  });
+
+  it("never throws when the dismissal command fails", async () => {
+    const { res } = await runWithStub("run-dismiss-missing-script", {
+      exitCode: 0, timedOut: false,
+      stdout: [JSON.stringify({ type: "text", data: "cut" }), JSON.stringify({ type: "end", stopReason: "length", sessionId: "s" })].join("\n"),
+    }, "/nonexistent/gh-review.mjs");
+    expect(res.resultJson?.unfinishedReason).toBe("truncated");
+  });
+});
+
+describe("Handbook v21 §5 follow-up round 1: dismiss path, awaited dismissal, both guardrail paths", () => {
+  const truncatedProc = {
+    exitCode: 0, timedOut: false,
+    stdout: [JSON.stringify({ type: "text", data: "Verdict: PASS (APPROVE) cut" }), JSON.stringify({ type: "end", stopReason: "length", sessionId: "s" })].join("\n"),
+  };
+
+  it("defaults the dismiss script to scripts-current/gh-review.mjs, never the legacy instances/default copy", () => {
+    const prev = process.env.PAPERCLIP_GH_REVIEW_SCRIPT;
+    delete process.env.PAPERCLIP_GH_REVIEW_SCRIPT;
+    try {
+      const resolved = resolveGhReviewScriptPath();
+      expect(resolved.endsWith("scripts-current/gh-review.mjs")).toBe(true);
+      expect(resolved).not.toContain("instances/default/scripts");
+    } finally {
+      if (prev !== undefined) process.env.PAPERCLIP_GH_REVIEW_SCRIPT = prev;
+    }
+    process.env.PAPERCLIP_GH_REVIEW_SCRIPT = "/tmp/override/gh-review.mjs";
+    try {
+      expect(resolveGhReviewScriptPath()).toBe("/tmp/override/gh-review.mjs");
+    } finally {
+      if (prev === undefined) delete process.env.PAPERCLIP_GH_REVIEW_SCRIPT;
+      else process.env.PAPERCLIP_GH_REVIEW_SCRIPT = prev;
+    }
+  });
+
+  // The stub writes its argv only after a short delay, so a dismissal that is not
+  // awaited before the run returns is not recorded yet when the test reads the file.
+  async function runDelayed(runId: string, proc: Record<string, unknown>, configure?: (ctx: AdapterExecutionContext, root: string) => void, scriptBody?: string) {
+    const root = await makeTempRoot();
+    const out = path.join(root, "dismiss-calls.jsonl");
+    const script = path.join(root, "gh-review-stub.mjs");
+    await fs.writeFile(script, scriptBody ?? `import fs from "node:fs";\nawait new Promise((r) => setTimeout(r, 150));\nfs.appendFileSync(${JSON.stringify(out)}, JSON.stringify(process.argv.slice(2)) + "\\n");\n`);
+    const prev = process.env.PAPERCLIP_GH_REVIEW_SCRIPT;
+    process.env.PAPERCLIP_GH_REVIEW_SCRIPT = script;
+    try {
+      runProcessMock.mockImplementationOnce(async () => ({ pid: null, startedAt: new Date().toISOString(), signal: null, stderr: "", ...proc }));
+      const ctx = await makeCtx(runId, root);
+      ctx.config = { ...ctx.config, model: "grok-hosted" };
+      const logs: string[] = [];
+      ctx.onLog = async (_stream, chunk) => { logs.push(String(chunk)); };
+      configure?.(ctx, root);
+      const res = await execute(ctx);
+      const calls = await fs.readFile(out, "utf8").then((t) => t.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))).catch(() => []);
+      return { res, calls, logs };
+    } finally {
+      if (prev === undefined) delete process.env.PAPERCLIP_GH_REVIEW_SCRIPT;
+      else process.env.PAPERCLIP_GH_REVIEW_SCRIPT = prev;
+    }
+  }
+
+  const expected = (runId: string) => [["--dismiss-unfinished-run", runId, "--reason", "truncated", "--model", "grok-hosted"]];
+
+  it("guardrails off: the dismissal has finished before the run returns", async () => {
+    const { res, calls } = await runDelayed("run-await-off", truncatedProc);
+    expect(res.resultJson?.unfinishedReason).toBe("truncated");
+    expect(calls).toEqual(expected("run-await-off"));
+  });
+
+  it("guardrails on: a truncated run dismisses its mid-run approvals before returning", async () => {
+    const { res, calls } = await runDelayed("run-await-on", truncatedProc, (ctx, root) => {
+      ctx.config = { ...ctx.config, guardrails: { enabled: true, emptySuccessEnabled: false, retryStatePath: path.join(root, "retries") } };
+    });
+    expect(res.resultJson?.unfinishedReason).toBe("truncated");
+    expect(calls).toEqual(expected("run-await-on"));
+  });
+
+  it("blocked_noop path: a truncated run on a blocked card still dismisses its mid-run approvals", async () => {
+    const { res, calls } = await runDelayed("run-await-noop", truncatedProc, (ctx, root) => {
+      vi.stubGlobal("fetch", vi.fn(async (url: string, init?: { method?: string }) => {
+        const u = String(url);
+        if (u.endsWith("/runs") || u.includes("/activity")) return { ok: true, status: 200, json: async () => [] };
+        if (u.endsWith("/comments") && !init?.method) return { ok: true, status: 200, json: async () => [] };
+        if (u.endsWith("/documents") || u.endsWith("/interactions")) return { ok: true, status: 200, json: async () => [] };
+        if (init?.method === "PATCH" || init?.method === "POST") return { ok: true, status: 200, json: async () => ({}) };
+        return { ok: true, status: 200, json: async () => ({ id: "issue-noop", status: "blocked", executionState: null }) };
+      }));
+      ctx.context = { issueId: "issue-noop" };
+      ctx.config = {
+        ...ctx.config,
+        guardrails: { enabled: true, emptySuccessEnabled: true, maxAutomaticRetries: 5, retryStatePath: path.join(root, "retries-noop"), apiBaseUrl: "http://127.0.0.1:3100" },
+      };
+    });
+    expect(res.resultJson?.unfinishedReason).toBe("truncated");
+    expect(calls).toEqual(expected("run-await-noop"));
+  });
+
+  it("a failing dismissal is logged to the run log and leaves the unfinished verdict unchanged", async () => {
+    const { res, logs } = await runDelayed("run-await-fail", truncatedProc, undefined, `process.exit(3);\n`);
+    expect(res.resultJson).toMatchObject({ unfinished: true, unfinishedReason: "truncated", countsAsApproval: false });
+    expect(res.summary).toContain("BLOCKED (unfinished: truncated; model: grok-hosted; needs verification)");
+    expect(logs.join("")).toContain("[unfinished-run] dismiss failed run=run-await-fail");
   });
 });
