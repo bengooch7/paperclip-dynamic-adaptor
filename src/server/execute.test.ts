@@ -3628,6 +3628,115 @@ describe("grok_local execute", () => {
   });
 });
 
+describe("Handbook v21 §5 unfinished runs on the blocked_noop path", () => {
+  // Guardrails on, empty-success check on, card already blocked or waiting, no progress:
+  // execute.ts rewrites resultJson.stopReason to blocked_noop before the unfinished check.
+  async function runBlockedNoop(runId: string, proc: Record<string, unknown>, status = "blocked") {
+    const root = await makeTempRoot();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: { method?: string }) => {
+        const u = String(url);
+        if (u.endsWith("/runs")) return { ok: true, status: 200, json: async () => [] };
+        if (u.includes("/activity")) return { ok: true, status: 200, json: async () => [] };
+        if (u.endsWith("/comments") && !init?.method) return { ok: true, status: 200, json: async () => [] };
+        if (u.endsWith("/documents") || u.endsWith("/interactions")) return { ok: true, status: 200, json: async () => [] };
+        if (init?.method === "PATCH" || init?.method === "POST") return { ok: true, status: 200, json: async () => ({}) };
+        return { ok: true, status: 200, json: async () => ({ id: "issue-noop", status, executionState: null }) };
+      }),
+    );
+    runProcessMock.mockImplementationOnce(async () => ({
+      pid: null,
+      startedAt: new Date().toISOString(),
+      signal: null,
+      stderr: "",
+      ...proc,
+    }));
+    const ctx = await makeCtx(runId, root);
+    ctx.context = { issueId: "issue-noop" };
+    ctx.config = {
+      cwd: root,
+      model: "grok-hosted",
+      guardrails: {
+        enabled: true,
+        emptySuccessEnabled: true,
+        maxAutomaticRetries: 5,
+        retryStatePath: path.join(root, "retries-" + runId),
+        apiBaseUrl: "http://127.0.0.1:3100",
+      },
+    };
+    return await execute(ctx);
+  }
+
+  function expectUnfinishedNoop(res: Awaited<ReturnType<typeof execute>>, reason: string) {
+    expect(res.summary).toContain("BLOCKED (unfinished: " + reason + "; model: grok-hosted; needs verification)");
+    expect(res.summary).not.toMatch(/\b(?:PASS|APPROVE|APPROVED|LGTM)\b/);
+    expect(res.resultJson).toMatchObject({ unfinished: true, unfinishedReason: reason, countsAsApproval: false, approvalProhibited: true });
+  }
+
+  it("control: a finished run on a blocked card takes the blocked_noop rewrite and stays approvable", async () => {
+    const res = await runBlockedNoop("run-noop-finished", {
+      exitCode: 0,
+      timedOut: false,
+      stdout: [
+        JSON.stringify({ type: "text", data: "Verdict: PASS (APPROVE) still blocked" }),
+        JSON.stringify({ type: "end", stopReason: "EndTurn", sessionId: "sess-noop0" }),
+      ].join("\n"),
+    });
+    expect(res.resultJson?.stopReason).toBe("blocked_noop");
+    expect(res.resultJson?.unfinished).toBeUndefined();
+  });
+
+  it("a truncated run on a blocked card still gets the v21 truncated verdict", async () => {
+    const res = await runBlockedNoop("run-noop-truncated", {
+      exitCode: 0,
+      timedOut: false,
+      stdout: [
+        JSON.stringify({ type: "text", data: "Verdict: PASS (APPROVE) cut off mid" }),
+        JSON.stringify({ type: "end", stopReason: "length", sessionId: "sess-noop1" }),
+      ].join("\n"),
+    });
+    expectUnfinishedNoop(res, "truncated");
+  });
+
+  it("a truncated run on a waiting card still gets the v21 truncated verdict", async () => {
+    const res = await runBlockedNoop("run-noop-truncated-waiting", {
+      exitCode: 0,
+      timedOut: false,
+      stdout: [
+        JSON.stringify({ type: "text", data: "Verdict: PASS (APPROVE) cut off mid" }),
+        JSON.stringify({ type: "end", stopReason: "length", sessionId: "sess-noop2" }),
+      ].join("\n"),
+    }, "waiting");
+    expectUnfinishedNoop(res, "truncated");
+  });
+
+  it("a turn-capped run on a blocked card still gets the v21 turn-cap verdict", async () => {
+    const res = await runBlockedNoop("run-noop-turn-cap", {
+      exitCode: 0,
+      timedOut: false,
+      stdout: [
+        JSON.stringify({ type: "text", data: "Verdict: APPROVED partial" }),
+        JSON.stringify({ type: "end", stopReason: "MaxTurns", sessionId: "sess-noop3" }),
+      ].join("\n"),
+    });
+    expectUnfinishedNoop(res, "turn-cap");
+  });
+
+  it("a run that ended on its timeout on a blocked card still gets the v21 timeout verdict", async () => {
+    const res = await runBlockedNoop("run-noop-timeout", {
+      exitCode: 0,
+      signal: "SIGTERM",
+      timedOut: true,
+      stdout: [
+        JSON.stringify({ type: "text", data: "Verdict: APPROVED so far" }),
+        JSON.stringify({ type: "end", stopReason: "EndTurn", sessionId: "sess-noop4" }),
+      ].join("\n"),
+    });
+    expectUnfinishedNoop(res, "timeout");
+  });
+});
+
 describe("Handbook v21 §5 unfinished-run policy strings", () => {
   // (d) the old fallback ban wording is gone from src and every built bundle.
   it("(d) no longer ships the old fallback-policy wording in src or the built bundles", async () => {
