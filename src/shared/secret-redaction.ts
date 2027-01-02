@@ -14,8 +14,15 @@ export function redactDiagnosticSecrets(text: string): string {
     .replace(/:\/\/[^/\s@]+@/g, "://[REDACTED]@");
 }
 
-const SENSITIVE_LABEL =
-  "(?:x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|secret|token|authorization|credentials?)";
+// One name list for display redaction, held-tail detection, and tool-input keys.
+// A prefix is allowed, so AWS_SECRET_ACCESS_KEY, STRIPE_KEY and DB_PASSWORD match.
+// The keyword must end the name, so max_tokens does not.
+export const SENSITIVE_NAME =
+  "[A-Za-z0-9_-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|KEY|AUTHORIZATION|CREDENTIALS?)";
+
+export function isSensitiveKey(key: string): boolean {
+  return new RegExp("^" + SENSITIVE_NAME + "$", "i").test(key);
+}
 
 function redactBase64Secrets(text: string): string {
   // Best effort only: a contiguous standard-base64 run of at least 16 chars
@@ -50,7 +57,7 @@ function redactPlain(text: string): string {
     .replace(/\b(Bearer)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 " + REDACTED)
     .replace(
       new RegExp(
-        "([\"']?)" + SENSITIVE_LABEL + "\\1\\s*[:=]\\s*(?:\"[^\"]*\"|'[^']*'|(?:(?:bearer|basic|token)\\s+)?[^\\s'\"]+)",
+        "([\"']?)" + SENSITIVE_NAME + "\\1\\s*[:=]\\s*(?:\"[^\"]*\"|'[^']*'|(?:(?:bearer|basic|token)\\s+)?[^\\s'\"]+)",
         "gi",
       ),
       (match) => {

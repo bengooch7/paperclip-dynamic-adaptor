@@ -1,5 +1,5 @@
 import type { TranscriptEntry } from "@paperclipai/adapter-utils";
-import { redactSecretsForDisplay } from "../shared/secret-redaction.js";
+import { isSensitiveKey, redactSecretsForDisplay, SENSITIVE_NAME } from "../shared/secret-redaction.js";
 import { applyTurnBoundary, createTurnBoundaryState, type TurnBoundaryState } from "../shared/turn-boundary.js";
 
 function safeJsonParse(text: string): unknown {
@@ -37,8 +37,6 @@ export function redactSecrets(text: string): string {
   return closed.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g, REDACTED);
 }
 
-const SENSITIVE_KEY = /^(?:password|passwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|private[_-]?key|client[_-]?secret)$/i;
-
 function redactSensitive(value: unknown): unknown {
   if (typeof value === "string") return REDACTED;
   if (Array.isArray(value)) return value.map(redactSensitive);
@@ -56,7 +54,7 @@ function redactValue(value: unknown): unknown {
   if (!record) return value;
   const out: Record<string, unknown> = {};
   for (const [key, item] of Object.entries(record)) {
-    out[key] = SENSITIVE_KEY.test(key) ? redactSensitive(item) : redactValue(item);
+    out[key] = isSensitiveKey(key) ? redactSensitive(item) : redactValue(item);
   }
   return out;
 }
@@ -174,7 +172,6 @@ const SECRET_STARTERS = ["sk-", "xai-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", 
  * start of a secret that continues in a later chunk. Returns buf.length when
  * the whole buffer is safe to emit.
  */
-const SENSITIVE_NAME = "[A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|KEY|AUTHORIZATION|CREDENTIALS?)";
 
 /**
  * Index from which the tail of buf must be held back because it could be the

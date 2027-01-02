@@ -27,7 +27,10 @@ var __paperclipUiParser = (() => {
 
   // src/shared/secret-redaction.ts
   var REDACTED = "[REDACTED]";
-  var SENSITIVE_LABEL = "(?:x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|secret|token|authorization|credentials?)";
+  var SENSITIVE_NAME = "[A-Za-z0-9_-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|KEY|AUTHORIZATION|CREDENTIALS?)";
+  function isSensitiveKey(key) {
+    return new RegExp("^" + SENSITIVE_NAME + "$", "i").test(key);
+  }
   function redactBase64Secrets(text) {
     return text.replace(/[A-Za-z0-9+/]{16,}={0,2}/g, (run) => {
       if (run.length % 4 !== 0) return run;
@@ -47,7 +50,7 @@ var __paperclipUiParser = (() => {
   function redactPlain(text) {
     return text.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, REDACTED).replace(/\bsk-[A-Za-z0-9_-]{8,}/g, REDACTED).replace(/\bxai-[A-Za-z0-9_-]{8,}/g, REDACTED).replace(/\b(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,})/g, REDACTED).replace(/\b(?:AKIA|ASIA)[A-Z0-9]{16,}/g, REDACTED).replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, REDACTED).replace(/\b(Bearer)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 " + REDACTED).replace(
       new RegExp(
-        `(["']?)` + SENSITIVE_LABEL + `\\1\\s*[:=]\\s*(?:"[^"]*"|'[^']*'|(?:(?:bearer|basic|token)\\s+)?[^\\s'"]+)`,
+        `(["']?)` + SENSITIVE_NAME + `\\1\\s*[:=]\\s*(?:"[^"]*"|'[^']*'|(?:(?:bearer|basic|token)\\s+)?[^\\s'"]+)`,
         "gi"
       ),
       (match) => {
@@ -123,7 +126,6 @@ ${incoming}`;
     const closed = redactSecretsForDisplay(text);
     return closed.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g, REDACTED2);
   }
-  var SENSITIVE_KEY = /^(?:password|passwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|private[_-]?key|client[_-]?secret)$/i;
   function redactSensitive(value) {
     if (typeof value === "string") return REDACTED2;
     if (Array.isArray(value)) return value.map(redactSensitive);
@@ -140,7 +142,7 @@ ${incoming}`;
     if (!record) return value;
     const out = {};
     for (const [key, item] of Object.entries(record)) {
-      out[key] = SENSITIVE_KEY.test(key) ? redactSensitive(item) : redactValue(item);
+      out[key] = isSensitiveKey(key) ? redactSensitive(item) : redactValue(item);
     }
     return out;
   }
@@ -232,7 +234,6 @@ ${incoming}`;
     return [{ kind: "system", ts, text: "event: " + (type || "unknown") }];
   }
   var SECRET_STARTERS = ["sk-", "xai-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "akia", "asia", "eyj", "bearer", "authorization", "-----begin"];
-  var SENSITIVE_NAME = "[A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|KEY|AUTHORIZATION|CREDENTIALS?)";
   function heldTailStart(buf) {
     let hold = buf.length;
     const consider = (index) => {
