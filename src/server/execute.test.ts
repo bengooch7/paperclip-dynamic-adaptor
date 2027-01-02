@@ -3805,8 +3805,6 @@ describe("Handbook v21 §5 follow-up: model naming and dismissal of unfinished-r
       const ctx = await makeCtx(runId, root);
       ctx.config = { ...ctx.config, model: "grok-hosted" };
       const res = await execute(ctx);
-      // The dismissal is best-effort and asynchronous; give it a moment to land.
-      await new Promise((r) => setTimeout(r, 300));
       const calls = await fs.readFile(stub.out, "utf8").then((t) => t.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))).catch(() => []);
       return { res, calls };
     } finally {

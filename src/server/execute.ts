@@ -124,31 +124,35 @@ const MODEL_NAMING_NOTE = "Name the model you ran on in your verdict.";
  * After an unfinished run, dismiss the APPROVE reviews that run posted mid-run through
  * gh-review.mjs --dismiss-unfinished-run (paperclip-scripts). Best-effort: logged, never throws.
  */
-function dismissUnfinishedRunApprovals(
+/** gh-review.mjs used for unfinished-run dismissals: PAPERCLIP_GH_REVIEW_SCRIPT, else the live scripts-current release. */
+export function resolveGhReviewScriptPath(): string {
+  return process.env.PAPERCLIP_GH_REVIEW_SCRIPT?.trim()
+    || "/home/agent/.paperclip/scripts-current/gh-review.mjs";
+}
+
+async function dismissUnfinishedRunApprovals(
   runId: string,
   reason: UnfinishedReason,
   model: string,
   onLog: (stream: "stdout" | "stderr", chunk: string) => Promise<void>,
-): void {
+): Promise<void> {
+  let line: string;
+  let failed = false;
   try {
-    const script = process.env.PAPERCLIP_GH_REVIEW_SCRIPT?.trim()
-      || path.join(os.homedir(), ".paperclip", "instances", "default", "scripts", "gh-review.mjs");
-    execFile(
+    await execFileAsync(
       process.execPath,
-      [script, "--dismiss-unfinished-run", runId, "--reason", reason, "--model", model || "unknown"],
-      { timeout: 60_000 },
-      (error) => {
-        const line = error
-          ? `[unfinished-run] dismiss failed run=${runId} reason=${reason}: ${error.message}
-`
-          : `[unfinished-run] dismissed mid-run approvals run=${runId} reason=${reason}
-`;
-        void onLog(error ? "stderr" : "stdout", line).catch(() => undefined);
-      },
+      [resolveGhReviewScriptPath(), "--dismiss-unfinished-run", runId, "--reason", reason, "--model", model || "unknown"],
+      { timeout: 30_000 },
     );
+    line = `[unfinished-run] dismissed mid-run approvals run=${runId} reason=${reason}\n`;
   } catch (error) {
-    void onLog("stderr", `[unfinished-run] dismiss failed run=${runId}: ${error instanceof Error ? error.message : String(error)}
-`).catch(() => undefined);
+    failed = true;
+    line = `[unfinished-run] dismiss failed run=${runId} reason=${reason}: ${error instanceof Error ? error.message : String(error)}\n`;
+  }
+  try {
+    await onLog(failed ? "stderr" : "stdout", line);
+  } catch {
+    // Logging must never change the run result.
   }
 }
 
@@ -1967,7 +1971,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       if (!guardrailsConfig) {
         const reported = applyUnfinishedReporting(baseResult, model, attempt.proc.stdout, endState);
         if (reported.resultJson?.unfinished === true) {
-          dismissUnfinishedRunApprovals(ctx.runId, reported.resultJson.unfinishedReason as UnfinishedReason, String(reported.model ?? model), onLog);
+          await dismissUnfinishedRunApprovals(ctx.runId, reported.resultJson.unfinishedReason as UnfinishedReason, String(reported.model ?? model), onLog);
         }
         return isXUltraFallbackRun ? stampFallbackModel(reported, model) : reported;
       }
@@ -2103,7 +2107,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
 
       const reported = applyUnfinishedReporting(finalResult, model, attempt.proc.stdout, endState);
       if (reported.resultJson?.unfinished === true) {
-        dismissUnfinishedRunApprovals(ctx.runId, reported.resultJson.unfinishedReason as UnfinishedReason, String(reported.model ?? model), onLog);
+        await dismissUnfinishedRunApprovals(ctx.runId, reported.resultJson.unfinishedReason as UnfinishedReason, String(reported.model ?? model), onLog);
       }
       return isXUltraFallbackRun ? stampFallbackModel(reported, model) : reported;
     };
