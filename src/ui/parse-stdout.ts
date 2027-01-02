@@ -1,4 +1,5 @@
 import type { TranscriptEntry } from "@paperclipai/adapter-utils";
+import { redactSecretsForDisplay } from "../shared/secret-redaction.js";
 import { applyTurnBoundary, createTurnBoundaryState, type TurnBoundaryState } from "../shared/turn-boundary.js";
 
 function safeJsonParse(text: string): unknown {
@@ -31,13 +32,21 @@ const REDACTED = "[REDACTED]";
 // src/server/execute.ts (Bearer, key/token/secret/password/authorization
 // assignments), extended with sk- keys and GitHub tokens.
 export function redactSecrets(text: string): string {
-  return text
-    .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, REDACTED)
-    .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,})/g, REDACTED)
-    .replace(/\b(Bearer)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 " + REDACTED)
-    .replace(/\b([A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|API[_-]?KEY|KEY))\s*=\s*("[^"]*"|'[^']*'|[^\s'"]+)/gi, "$1=" + REDACTED)
-    .replace(/\b(authorization)\s*:\s*(?:bearer\s+)?[^\s'"]+/gi, "$1: " + REDACTED)
-    .replace(/:\/\/[^/\s@]+@/g, "://[REDACTED]@");
+  const closed = redactSecretsForDisplay(text);
+  // An unterminated PEM block is still a secret when the stream ends.
+  return closed.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g, REDACTED);
+}
+
+const SENSITIVE_KEY = /^(?:password|passwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|private[_-]?key|client[_-]?secret)$/i;
+
+function redactSensitive(value: unknown): unknown {
+  if (typeof value === "string") return REDACTED;
+  if (Array.isArray(value)) return value.map(redactSensitive);
+  const record = asRecord(value);
+  if (!record) return value === null || value === undefined ? value : REDACTED;
+  const out: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(record)) out[key] = redactSensitive(item);
+  return out;
 }
 
 function redactValue(value: unknown): unknown {
@@ -46,7 +55,9 @@ function redactValue(value: unknown): unknown {
   const record = asRecord(value);
   if (!record) return value;
   const out: Record<string, unknown> = {};
-  for (const [key, item] of Object.entries(record)) out[key] = redactValue(item);
+  for (const [key, item] of Object.entries(record)) {
+    out[key] = SENSITIVE_KEY.test(key) ? redactSensitive(item) : redactValue(item);
+  }
   return out;
 }
 
@@ -68,8 +79,10 @@ function toolResultContent(parsed: Record<string, unknown>): string {
     }
   }
   if (parts.length > 0) return parts.join("");
-  const raw = asRecord(parsed.rawOutput);
-  if (!raw) return "";
+  const rawValue = parsed.rawOutput;
+  if (typeof rawValue === "string") return rawValue;
+  const raw = asRecord(rawValue);
+  if (!raw) return extractErrorText(parsed.error);
   const prompt = asString(raw.output_for_prompt);
   if (prompt) return prompt;
   if (Array.isArray(raw.output) && raw.output.every((n) => typeof n === "number")) {
@@ -79,7 +92,9 @@ function toolResultContent(parsed: Record<string, unknown>): string {
       return "";
     }
   }
-  return "";
+  const error = extractErrorText(raw.error) || extractErrorText(raw.message);
+  if (error) return error;
+  return extractErrorText(parsed.error);
 }
 
 function parseLineInternal(
@@ -126,7 +141,7 @@ function parseLineInternal(
       kind: "tool_call",
       ts,
       toolUseId: asString(parsed.toolCallId),
-      name: asString(parsed.toolName) || asString(parsed.title) || "tool",
+      name: redactSecrets(asString(parsed.toolName) || asString(parsed.title) || "tool"),
       input: parsed.rawInput ?? {},
     }];
   }
@@ -152,7 +167,14 @@ function parseLineInternal(
 
 type StreamKind = "thinking" | "assistant";
 
-const SECRET_STARTERS = ["sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "bearer", "authorization"];
+const SECRET_STARTERS = ["sk-", "xai-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "akia", "asia", "eyj", "bearer", "authorization", "-----begin"];
+
+/**
+ * Index from which the tail of buf must be held back because it could be the
+ * start of a secret that continues in a later chunk. Returns buf.length when
+ * the whole buffer is safe to emit.
+ */
+const SENSITIVE_NAME = "[A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|KEY|AUTHORIZATION|CREDENTIALS?)";
 
 /**
  * Index from which the tail of buf must be held back because it could be the
@@ -161,10 +183,10 @@ const SECRET_STARTERS = ["sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_
  */
 export function heldTailStart(buf: string): number {
   let hold = buf.length;
+  const consider = (index: number) => {
+    if (index >= 0 && index < hold) hold = index;
+  };
 
-  // Trailing non-whitespace run. Hold it only when it could still grow into a
-  // secret: a prefix of a secret starter, a started sk-/gh token, or an
-  // assignment whose value has begun. Ordinary words are emitted immediately.
   let start = buf.length;
   while (start > 0 && !/\s/.test(buf[start - 1]!)) start--;
   const word = buf.slice(start);
@@ -172,24 +194,54 @@ export function heldTailStart(buf: string): number {
     const lower = word.toLowerCase();
     const prefixOfStarter = SECRET_STARTERS.some((starter) => starter.startsWith(lower));
     const startedToken = /^(?:sk-|gh[pousr]_|github_pat_)/i.test(word);
-    const assignment = /^[A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|API[_-]?KEY|KEY)=/i.test(word)
-      || word.startsWith("=");
-    if (prefixOfStarter || startedToken || assignment) hold = start;
+    const assignment = new RegExp("^" + SENSITIVE_NAME + "\\s*=", "i").test(word) || word.startsWith("=");
+    // A URL may still be collecting "user:password@" credentials.
+    const url = /^[a-z][a-z0-9+.-]*:\/\/[^\s@]*$/i.test(word) || /:\/\/[^\s@]*$/.test(word);
+    const urlPrefix = ["h", "ht", "htt", "http", "https", "http:", "https:", "http:/", "https:/"].includes(lower);
+    if (prefixOfStarter || startedToken || assignment || url || urlPrefix) consider(start);
   }
 
-  // "Bearer <token>" spans whitespace. Hold from the keyword while the value
-  // may still be growing, including when only "Bearer" or "Bearer " is present.
   const bearer = /(?:^|[^A-Za-z0-9_])(bearer(?:\s+[^\s]*)?)$/i.exec(buf);
-  if (bearer) {
-    const kwStart = buf.length - bearer[1]!.length;
-    hold = Math.min(hold, kwStart);
-  }
+  if (bearer) consider(buf.length - bearer[1]!.length);
   const auth = /(?:^|[^A-Za-z0-9_])(authorization\s*:?\s*(?:bearer)?(?:\s*[^\s]*)?)$/i.exec(buf);
-  if (auth) {
-    const kwStart = buf.length - auth[1]!.length;
-    hold = Math.min(hold, kwStart);
+  if (auth) consider(buf.length - auth[1]!.length);
+
+  // Sensitive name, optional spaces around "=", then a value that has not ended.
+  // A quoted value may contain spaces, so it ends only at the closing quote.
+  const assign = new RegExp("(?:^|[^A-Za-z0-9_])(" + SENSITIVE_NAME + "(?:\\s*=\\s*(?:\"[^\"]*|\'[^\']*|[^\\s\"\']*)?|\\s+))?$", "i").exec(buf);
+  if (assign && assign[1]) {
+    const frag = assign[1];
+    const nameOnly = !frag.includes("=");
+    // A bare name is only held when it is a sensitive name, not any word.
+    if (!nameOnly || new RegExp("^" + SENSITIVE_NAME + "$", "i").test(frag.trim())) {
+      consider(buf.length - frag.length);
+    }
   }
+
+  // Unfinished URL credentials: scheme://... without "@" yet, possibly split
+  // before the scheme is complete.
+  const quotedKey = /(?:^|[^A-Za-z0-9_])(["']?)(x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|secret|token|authorization)\1\s*[:=]\s*(?:"[^"]*|'[^']*|[^\s"']*)?$/i.exec(buf);
+  if (quotedKey) consider(buf.length - quotedKey[0]!.length + (quotedKey[0]!.match(/^[^A-Za-z0-9_"']/) ? 1 : 0));
+
+  const pem = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/i.exec(buf);
+  if (pem && !/-----END [A-Z0-9 ]*PRIVATE KEY-----/i.test(pem[0]!)) consider(pem.index);
+
+  const b64 = /(?:^|[^A-Za-z0-9+/=])([A-Za-z0-9+/]{16,}={0,2})$/.exec(buf);
+  if (b64 && /[0-9+/=]/.test(b64[1]!)) consider(buf.length - b64[1]!.length);
+
+  const urlOpen = /(?:^|[^A-Za-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/[^\s@]*)$/i.exec(buf);
+  if (urlOpen) consider(buf.length - urlOpen[1]!.length);
+
   return hold;
+}
+
+// Longest fixed prefix is "authorization" / "github_pat_"; 512 leaves slack
+// for a long credential value while bounding rescans of the held tail.
+const HOLD_CAP = 512;
+
+function suppressionEnd(text: string): number {
+  const m = /[\s"'@]/.exec(text);
+  return m ? m.index + 1 : -1;
 }
 
 export function createGrokStdoutParser() {
@@ -200,6 +252,11 @@ export function createGrokStdoutParser() {
   // Recently emitted text, so a value whose NAME= was already emitted
   // (for example "FOO_TOKEN" then "=secret") is still recognized.
   let emittedTail = "";
+  // Last stream kind that produced text, kept separately from pendingKind
+  // because flushing clears pendingKind.
+  let lastStreamKind: StreamKind | null = null;
+  let suppressing = false;
+  let suppressingPem = false;
 
   function redactPiece(text: string): string {
     // Compare the redacted form of the recent original text before and after
@@ -233,16 +290,60 @@ export function createGrokStdoutParser() {
       const entries = parseLineInternal(line, ts, thoughtBoundary);
       const out: TranscriptEntry[] = [];
       for (const entry of entries) {
+        if (suppressing && (entry.kind === "thinking" || entry.kind === "assistant") && entry.kind === lastStreamKind) {
+          // Still inside an oversized secret: drop text until a delimiter.
+          const text = entry.text;
+          let end = -1;
+          if (suppressingPem) {
+            const marker = /-----END [A-Z0-9 ]*PRIVATE KEY-----/i.exec(text);
+            end = marker ? marker.index + marker[0].length : -1;
+          } else {
+            end = suppressionEnd(text);
+          }
+          if (end < 0) continue;
+          suppressing = false;
+          suppressingPem = false;
+          const rest = text.slice(end);
+          if (!rest) continue;
+          pendingKind = entry.kind;
+          pendingTs = ts;
+          pending = rest;
+          const combined = emittedTail + pending;
+          const holdPending = Math.max(0, Math.min(pending.length, heldTailStart(combined) - emittedTail.length));
+          out.push(...emitHeld(holdPending));
+          continue;
+        }
+        if (suppressing) suppressing = false;
         if (entry.kind === "thinking" || entry.kind === "assistant") {
-          if (pendingKind && pendingKind !== entry.kind) out.push(...flushPending());
-          if (pendingKind && pendingKind !== entry.kind) emittedTail = "";
+          if (lastStreamKind && lastStreamKind !== entry.kind) {
+            out.push(...flushPending());
+            emittedTail = "";
+          }
+          lastStreamKind = entry.kind;
           pendingKind = entry.kind;
           pendingTs = ts;
           pending += entry.text;
-          out.push(...emitHeld(heldTailStart(pending)));
+          const combined = emittedTail + pending;
+          const holdCombined = heldTailStart(combined);
+          let holdPending = Math.max(0, Math.min(pending.length, holdCombined - emittedTail.length));
+          // Bound the held tail. Past the cap, fail closed: emit one redaction
+          // marker and drop the rest of the unfinished secret until it ends.
+          if (pending.length - holdPending > HOLD_CAP) {
+            out.push(...emitHeld(holdPending));
+            if (pendingKind) {
+              out.push({ kind: pendingKind, ts: pendingTs, text: REDACTED, delta: true } as TranscriptEntry);
+            }
+            suppressing = true;
+            suppressingPem = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i.test(pending) && !/-----END [A-Z0-9 ]*PRIVATE KEY-----/i.test(pending);
+            pending = "";
+            pendingKind = null;
+          } else {
+            out.push(...emitHeld(holdPending));
+          }
         } else {
           out.push(...flushPending());
           emittedTail = "";
+          lastStreamKind = null;
           out.push(redactEntry(entry));
         }
       }
@@ -257,6 +358,9 @@ export function createGrokStdoutParser() {
       pendingKind = null;
       pendingTs = "";
       emittedTail = "";
+      lastStreamKind = null;
+      suppressing = false;
+      suppressingPem = false;
     },
   };
 }

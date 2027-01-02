@@ -61,7 +61,8 @@
       "./guardrails": {
         "types": "./dist/guardrails/index.d.ts",
         "import": "./dist/guardrails/index.js"
-      }
+      },
+      "./ui-parser": "./ui-parser/ui-parser.js"
     },
     "main": "./dist/index.js",
     "types": "./dist/index.d.ts"
