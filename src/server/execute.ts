@@ -117,6 +117,41 @@ function originalEndState(result: AdapterExecutionResult): {
   };
 }
 
+/** Handbook v21 §5: every run, finished or not, names the model it ran on in its verdict. */
+const MODEL_NAMING_NOTE = "Name the model you ran on in your verdict.";
+
+/**
+ * After an unfinished run, dismiss the APPROVE reviews that run posted mid-run through
+ * gh-review.mjs --dismiss-unfinished-run (paperclip-scripts). Best-effort: logged, never throws.
+ */
+function dismissUnfinishedRunApprovals(
+  runId: string,
+  reason: UnfinishedReason,
+  model: string,
+  onLog: (stream: "stdout" | "stderr", chunk: string) => Promise<void>,
+): void {
+  try {
+    const script = process.env.PAPERCLIP_GH_REVIEW_SCRIPT?.trim()
+      || path.join(os.homedir(), ".paperclip", "instances", "default", "scripts", "gh-review.mjs");
+    execFile(
+      process.execPath,
+      [script, "--dismiss-unfinished-run", runId, "--reason", reason, "--model", model || "unknown"],
+      { timeout: 60_000 },
+      (error) => {
+        const line = error
+          ? `[unfinished-run] dismiss failed run=${runId} reason=${reason}: ${error.message}
+`
+          : `[unfinished-run] dismissed mid-run approvals run=${runId} reason=${reason}
+`;
+        void onLog(error ? "stderr" : "stdout", line).catch(() => undefined);
+      },
+    );
+  } catch (error) {
+    void onLog("stderr", `[unfinished-run] dismiss failed run=${runId}: ${error instanceof Error ? error.message : String(error)}
+`).catch(() => undefined);
+  }
+}
+
 function applyUnfinishedReporting(
   result: AdapterExecutionResult,
   resolvedModel: string,
@@ -1371,6 +1406,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         attemptRenderedPrompt,
       ]);
       const prompt = joinPromptSections([
+        MODEL_NAMING_NOTE,
         handoffSummary ?? "",
         selectInitialCommunicationGuidance(context, { resumedSession: Boolean(resumeSessionId) }),
         attemptBasePrompt,
@@ -1930,6 +1966,9 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       const endState = originalEndState(baseResult);
       if (!guardrailsConfig) {
         const reported = applyUnfinishedReporting(baseResult, model, attempt.proc.stdout, endState);
+        if (reported.resultJson?.unfinished === true) {
+          dismissUnfinishedRunApprovals(ctx.runId, reported.resultJson.unfinishedReason as UnfinishedReason, String(reported.model ?? model), onLog);
+        }
         return isXUltraFallbackRun ? stampFallbackModel(reported, model) : reported;
       }
       let finalResult: AdapterExecutionResult = baseResult;
@@ -2063,6 +2102,9 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       await recordGuardrailCountersAndBlock(finalResult, { afterSnapshot, landedCommit });
 
       const reported = applyUnfinishedReporting(finalResult, model, attempt.proc.stdout, endState);
+      if (reported.resultJson?.unfinished === true) {
+        dismissUnfinishedRunApprovals(ctx.runId, reported.resultJson.unfinishedReason as UnfinishedReason, String(reported.model ?? model), onLog);
+      }
       return isXUltraFallbackRun ? stampFallbackModel(reported, model) : reported;
     };
 
