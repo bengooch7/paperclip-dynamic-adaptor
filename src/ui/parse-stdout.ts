@@ -245,6 +245,48 @@ function suppressionEnd(text: string): number {
   return m ? m.index + 1 : -1;
 }
 
+
+type Continuation = "pem" | "jwt" | "url" | "quoted-double" | "quoted-single" | "value" | "token";
+
+function classifyContinuation(held: string): Continuation {
+  if (/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i.test(held) && !/-----END [A-Z0-9 ]*PRIVATE KEY-----/i.test(held)) return "pem";
+  if (/(?:^|[^A-Za-z0-9_-])eyJ/i.test(held)) return "jwt";
+  if (/:\/\/[^\s@]*$/.test(held)) return "url";
+  const quoted = /[:=]\s*(["'])[^"']*$/.exec(held);
+  if (quoted) return quoted[1] === "'" ? "quoted-single" : "quoted-double";
+  if (/[:=]\s*[^\s"']*$/.test(held) || /(?:bearer|basic|token)\s+[^\s]*$/i.test(held)) return "value";
+  return "token";
+}
+
+function continuationEnd(kind: Continuation, text: string): number {
+  if (kind === "pem") {
+    const marker = /-----END [A-Z0-9 ]*PRIVATE KEY-----/i.exec(text);
+    return marker ? marker.index + marker[0].length : -1;
+  }
+  if (kind === "quoted-double") {
+    const at = text.indexOf('"');
+    return at < 0 ? -1 : at + 1;
+  }
+  if (kind === "quoted-single") {
+    const at = text.indexOf("'");
+    return at < 0 ? -1 : at + 1;
+  }
+  if (kind === "url") {
+    const m = /[@\s]/.exec(text);
+    return m ? m.index + (m[0] === "@" ? 1 : 0) : -1;
+  }
+  if (kind === "value") {
+    const m = /[\s"']/.exec(text);
+    return m ? m.index : -1;
+  }
+  if (kind === "jwt") {
+    const m = /[^A-Za-z0-9_.=+\/\r\n-]/.exec(text);
+    return m ? m.index : -1;
+  }
+  const m = /[^A-Za-z0-9_=+\/.-]/.exec(text);
+  return m ? m.index : -1;
+}
+
 export function createGrokStdoutParser() {
   let thoughtBoundary = createTurnBoundaryState();
   let pending = "";
@@ -258,6 +300,8 @@ export function createGrokStdoutParser() {
   let lastStreamKind: StreamKind | null = null;
   let suppressing = false;
   let suppressingPem = false;
+  let continuation: Continuation | null = null;
+  let continuationMarked = false;
 
   function redactPiece(text: string): string {
     // Compare the redacted form of the recent original text before and after
@@ -288,23 +332,72 @@ export function createGrokStdoutParser() {
 
   return {
     parseLine(line: string, ts: string): TranscriptEntry[] {
+      const parsedLine = asRecord(safeJsonParse(line));
+      const runEnded = asString(parsedLine?.type).trim() === "end";
       const entries = parseLineInternal(line, ts, thoughtBoundary);
       const out: TranscriptEntry[] = [];
+
+      function sealHeld(): TranscriptEntry[] {
+        if (!pending) return [];
+        const held = pending;
+        const kind = pendingKind;
+        const stamp = pendingTs;
+        continuation = classifyContinuation(emittedTail + held);
+        if (continuation === "pem") suppressingPem = true;
+        pending = "";
+        pendingKind = null;
+        emittedTail = "";
+        if (!kind) return [];
+        return [{ kind, ts: stamp, text: REDACTED, delta: true } as TranscriptEntry];
+      }
+
+      function consumeContinuation(text: string, kind: StreamKind): string | null {
+        if (!continuation) return text;
+        const endAt = continuationEnd(continuation, text);
+        const suppressed = endAt < 0 ? text.length : endAt;
+        // Show that a suppressed continuation was removed, once per run.
+        if (suppressed > 0 && !continuationMarked) {
+          out.push({ kind, ts, text: REDACTED, delta: true } as TranscriptEntry);
+          continuationMarked = true;
+        }
+        if (endAt < 0) return null;
+        continuation = null;
+        suppressing = false;
+        suppressingPem = false;
+        continuationMarked = false;
+        return text.slice(endAt);
+      }
+
       for (const entry of entries) {
+        if (continuation && (entry.kind === "thinking" || entry.kind === "assistant")) {
+          const rest = consumeContinuation(entry.text, entry.kind);
+          if (rest === null || !rest) continue;
+          lastStreamKind = entry.kind;
+          pendingKind = entry.kind;
+          pendingTs = ts;
+          pending += rest;
+          const combined = emittedTail + pending;
+          const holdPending = Math.max(0, Math.min(pending.length, heldTailStart(combined) - emittedTail.length));
+          out.push(...emitHeld(holdPending));
+          continue;
+        }
+        if (continuation && !runEnded) {
+          out.push(redactEntry(entry));
+          continue;
+        }
         if (suppressing && (entry.kind === "thinking" || entry.kind === "assistant")) {
-          // Still inside an oversized secret: drop text until a delimiter.
           const text = entry.text;
-          let end = -1;
+          let endAt = -1;
           if (suppressingPem) {
             const marker = /-----END [A-Z0-9 ]*PRIVATE KEY-----/i.exec(text);
-            end = marker ? marker.index + marker[0].length : -1;
+            endAt = marker ? marker.index + marker[0].length : -1;
           } else {
-            end = suppressionEnd(text);
+            endAt = suppressionEnd(text);
           }
-          if (end < 0) continue;
+          if (endAt < 0) continue;
           suppressing = false;
           suppressingPem = false;
-          const rest = text.slice(end);
+          const rest = text.slice(endAt);
           if (!rest) continue;
           pendingKind = entry.kind;
           pendingTs = ts;
@@ -316,53 +409,52 @@ export function createGrokStdoutParser() {
         }
         if (entry.kind === "thinking" || entry.kind === "assistant") {
           if (lastStreamKind && lastStreamKind !== entry.kind) {
-            const unfinishedPem = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i.test(pending)
-              && !/-----END [A-Z0-9 ]*PRIVATE KEY-----/i.test(pending);
-            out.push(...flushPending());
-            emittedTail = "";
-            if (unfinishedPem) {
-              suppressing = true;
-              suppressingPem = true;
+            if (pending) out.push(...sealHeld());
+            else {
+              out.push(...flushPending());
+              emittedTail = "";
             }
           }
           lastStreamKind = entry.kind;
+          let incoming = entry.text;
+          if (continuation) {
+            const rest = consumeContinuation(incoming, entry.kind);
+            if (rest === null || !rest) continue;
+            incoming = rest;
+          }
           pendingKind = entry.kind;
           pendingTs = ts;
-          pending += entry.text;
+          pending += incoming;
           const combined = emittedTail + pending;
           const holdCombined = heldTailStart(combined);
-          let holdPending = Math.max(0, Math.min(pending.length, holdCombined - emittedTail.length));
-          // Bound the held tail. Past the cap, fail closed: emit one redaction
-          // marker and drop the rest of the unfinished secret until it ends.
+          const holdPending = Math.max(0, Math.min(pending.length, holdCombined - emittedTail.length));
           if (pending.length - holdPending > HOLD_CAP) {
             out.push(...emitHeld(holdPending));
             if (pendingKind) {
               out.push({ kind: pendingKind, ts: pendingTs, text: REDACTED, delta: true } as TranscriptEntry);
             }
+            continuation = classifyContinuation(pending);
             suppressing = true;
-            suppressingPem = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i.test(pending) && !/-----END [A-Z0-9 ]*PRIVATE KEY-----/i.test(pending);
+            suppressingPem = continuation === "pem";
             pending = "";
             pendingKind = null;
           } else {
             out.push(...emitHeld(holdPending));
           }
-        } else {
-          const unfinishedPem = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i.test(pending)
-            && !/-----END [A-Z0-9 ]*PRIVATE KEY-----/i.test(pending);
-          const runEnded = entry.kind === "system" && /\bend\b|stop_reason=|run completed/.test(String((entry as { text?: string }).text ?? ""));
-          out.push(...flushPending());
+        } else if (runEnded) {
+          if (pending) out.push(...sealHeld());
+          continuation = null;
+          continuationMarked = false;
+          suppressing = false;
+          suppressingPem = false;
           emittedTail = "";
-          if (runEnded) {
-            suppressing = false;
-            suppressingPem = false;
-            lastStreamKind = null;
-          } else if (unfinishedPem) {
-            suppressing = true;
-            suppressingPem = true;
+          lastStreamKind = null;
+          out.push(redactEntry(entry));
+        } else {
+          if (pending) out.push(...sealHeld());
+          else if (suppressing || suppressingPem) {
+            continuation = suppressingPem ? "pem" : (continuation ?? "token");
           }
-          // A tool call or other non-text entry does not end an unfinished
-          // PEM block or an oversized secret. Keep suppressing until the END
-          // marker, a delimiter, or the run end.
           out.push(redactEntry(entry));
         }
       }
@@ -380,6 +472,8 @@ export function createGrokStdoutParser() {
       lastStreamKind = null;
       suppressing = false;
       suppressingPem = false;
+      continuation = null;
+      continuationMarked = false;
     },
   };
 }

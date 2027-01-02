@@ -58,7 +58,7 @@ describe("split-chunk leaks beyond the original canaries", () => {
 });
 
 describe("switching between thinking and assistant text", () => {
-  it("keeps every character when thinking switches directly to text", () => {
+  it("shows a redaction marker when thinking switches directly to text after an unfinished value", () => {
     const entries = run([
       JSON.stringify({ type: "thought", data: "plan PASSWORD=" + canary }),
       JSON.stringify({ type: "text", data: "hello there" }),
@@ -66,17 +66,17 @@ describe("switching between thinking and assistant text", () => {
     ]);
     expect(joined(entries, "thinking")).toContain("[REDACTED]");
     expect(joined(entries, "thinking")).not.toContain(canary);
-    expect(joined(entries, "assistant")).toBe("hello there");
+    expect(joined(entries, "assistant")).toBe("[REDACTED] there");
   });
 
-  it("keeps every character when text switches directly to thinking", () => {
+  it("shows a redaction marker when text switches directly to thinking after an unfinished value", () => {
     const entries = run([
       JSON.stringify({ type: "text", data: "saved PASSWORD=" + canary }),
       JSON.stringify({ type: "thought", data: "next step" }),
       endLine,
     ]);
     expect(joined(entries, "assistant")).not.toContain(canary);
-    expect(joined(entries, "thinking")).toBe("next step");
+    expect(joined(entries, "thinking")).toBe("[REDACTED] step");
   });
 
   it("keeps plain text across a switch with nothing held back", () => {
