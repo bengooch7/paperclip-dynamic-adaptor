@@ -3450,45 +3450,201 @@ describe("grok_local execute", () => {
       return { capturedPrompt, capturedEnv, res };
     }
 
-    it("enforces x-ultra fallback reporting (BLOCKED/FAIL only, names model, never counts as approval)", async () => {
-      const { capturedPrompt, capturedEnv, res } = await captureXUltraFallbackRun("run-xultra-fallback-report");
+    const BAN_MARKERS = [
+      "[FALLBACK EXECUTION POLICY",
+      "v18 §5",
+      "BLOCKED (fallback:",
+      "countsAsApproval=false",
+      "unfinished:",
+    ];
+
+    function expectNoBanBlock(capturedPrompt: string, capturedEnv: Record<string, string> | undefined, res: Awaited<ReturnType<typeof execute>>) {
+      for (const marker of BAN_MARKERS) {
+        expect(capturedPrompt).not.toContain(marker);
+        expect(String(res.summary ?? "")).not.toContain(marker);
+      }
+      expect(capturedEnv?.PAPERCLIP_FALLBACK_NO_APPROVAL).toBeUndefined();
+      expect(res.resultJson?.approvalProhibited).not.toBe(true);
+      expect(res.resultJson?.countsAsApproval).not.toBe(false);
+      expect(res.resultJson?.unfinished).toBeUndefined();
+    }
+
+    // (a) Handbook v21 §5: a fallback run that finished normally may approve.
+    it("(a) lets a finished x-ultra fallback run approve and adds no ban block, while still naming the model", async () => {
+      const { capturedPrompt, capturedEnv, res } = await captureXUltraFallbackRun("run-xultra-fallback-finished");
       expect(res.exitCode).toBe(0);
+      expectNoBanBlock(capturedPrompt, capturedEnv, res);
+      expect(res.summary).toContain("Verdict: PASS (APPROVE)");
+      // Model stamping is kept.
       expect(capturedEnv?.PAPERCLIP_FALLBACK_PROVIDER).toBe("x-ultra");
       expect(capturedEnv?.PAPERCLIP_FALLBACK_MODEL).toBe("grok-4.5");
-      expect(capturedEnv?.PAPERCLIP_FALLBACK_NO_APPROVAL).toBe("1");
-      expect(capturedPrompt).toContain("x-ultra");
-      expect(capturedPrompt).toContain("grok-4.5");
-      expect(capturedPrompt).toContain("Handbook v18 §5 (Fallback runs)");
-      expect(capturedPrompt).toContain("can report only `BLOCKED` or `FAIL`");
-      expect(res.summary).toContain("BLOCKED");
-      expect(res.summary).toContain("grok-4.5");
+      expect(res.model).toBe("grok-4.5");
+    });
+
+    it("(a) lets a finished local run approve and adds no ban block", async () => {
+      const root = await makeTempRoot();
+      let capturedPrompt = "";
+      let capturedEnv: Record<string, string> | undefined;
+      runProcessMock.mockImplementationOnce(async (_runId, _target, _command, args, options) => {
+        const opts = options as { env?: Record<string, string> };
+        capturedEnv = opts.env;
+        const flagIdx = (args as string[]).indexOf("--prompt-file");
+        capturedPrompt = flagIdx >= 0 ? await fs.readFile(String((args as string[])[flagIdx + 1] ?? ""), "utf8") : "";
+        return {
+          ...makeSuccessfulRunResult({ sessionId: "sess-local-finished" }),
+          stdout: [
+            JSON.stringify({ type: "text", data: "Verdict: PASS (APPROVE) local run finished" }),
+            JSON.stringify({ type: "end", sessionId: "sess-local-finished", stopReason: "EndTurn" }),
+          ].join("\n"),
+        };
+      });
+      const ctx = await makeCtx("run-local-finished", root);
+      ctx.config = { ...ctx.config, model: "local-model" };
+      const res = await execute(ctx);
+      expect(res.exitCode).toBe(0);
+      expectNoBanBlock(capturedPrompt, capturedEnv, res);
+      expect(res.summary).toContain("Verdict: PASS (APPROVE)");
+      expect(res.model).toBe("local-model");
+    });
+
+    async function runHosted(runId: string, proc: Record<string, unknown>, guardrails = false) {
+      const root = await makeTempRoot();
+      const ctx = await makeCtx(runId, root);
+      ctx.config = {
+        ...ctx.config,
+        model: "grok-hosted",
+        ...(guardrails
+          ? {
+              guardrails: {
+                enabled: true,
+                emptySuccessEnabled: false,
+                maxAutomaticRetries: 5,
+                retryStatePath: path.join(root, "retries-" + runId),
+                apiBaseUrl: "http://127.0.0.1:3100",
+              },
+            }
+          : {}),
+      };
+      runProcessMock.mockImplementationOnce(async () => ({
+        pid: null,
+        startedAt: new Date().toISOString(),
+        signal: null,
+        stderr: "",
+        ...proc,
+      }));
+      return await execute(ctx);
+    }
+
+    function expectUnfinished(res: Awaited<ReturnType<typeof execute>>, reason: string, model: string) {
+      const verdict = "BLOCKED (unfinished: " + reason + "; model: " + model + "; needs verification)";
+      expect(res.summary).toContain(verdict);
       expect(res.summary).not.toMatch(/\b(?:PASS|APPROVE|APPROVED|LGTM)\b/);
       expect(res.resultJson).toMatchObject({
-        fallbackProvider: "x-ultra",
-        fallbackModel: "grok-4.5",
+        unfinished: true,
+        unfinishedReason: reason,
         countsAsApproval: false,
         approvalProhibited: true,
-        fallbackReportVerdict: "BLOCKED",
       });
+    }
+
+    // (b) turn cap, hosted model.
+    it("(b) marks a turn-capped hosted run unfinished with turn-cap and the model", async () => {
+      const res = await runHosted("run-hosted-turn-cap", {
+        exitCode: 1,
+        timedOut: false,
+        stdout: [
+          JSON.stringify({ type: "text", data: "Verdict: PASS (APPROVE) partial" }),
+          JSON.stringify({ type: "max_turns_reached" }),
+          JSON.stringify({ type: "end", stopReason: "cancelled", sessionId: "sess-tc" }),
+        ].join("\n"),
+        stderr: "Error: max turns reached\n",
+      }, true);
+      expectUnfinished(res, "turn-cap", "grok-hosted");
     });
 
-    it("tells a builder on fallback to push, open the PR, write the sha-record, post the result, and do the normal handoff without recording a stage decision", async () => {
-      const { capturedPrompt } = await captureXUltraFallbackRun("run-xultra-fallback-builder-handoff");
-      expect(capturedPrompt).toMatch(/pushes its own branch/i);
-      expect(capturedPrompt).toMatch(/opens or updates the PR/i);
-      expect(capturedPrompt).toMatch(/sha-record/i);
-      expect(capturedPrompt).toMatch(/result comment/i);
-      expect(capturedPrompt).toMatch(/normal handoff for its card type/i);
-      expect(capturedPrompt).toMatch(/records no stage decision/i);
-      expect(capturedPrompt).toMatch(/BLOCKED \(fallback: grok-4\.5; needs verification\)/);
+    it("(b) marks a turn-capped hosted run unfinished even when guardrails are off", async () => {
+      const res = await runHosted("run-hosted-turn-cap-noguard", {
+        exitCode: 1,
+        timedOut: false,
+        stdout: [
+          JSON.stringify({ type: "text", data: "Verdict: APPROVED partial" }),
+          JSON.stringify({ type: "end", stopReason: "MaxTurns", sessionId: "sess-tc2" }),
+        ].join("\n"),
+      });
+      expectUnfinished(res, "turn-cap", "grok-hosted");
     });
 
-    it("tells a reviewer on fallback it cannot APPROVE, land, or merge, and may file a rework child or report FAIL", async () => {
-      const { capturedPrompt } = await captureXUltraFallbackRun("run-xultra-fallback-reviewer-limits");
-      expect(capturedPrompt).toMatch(/native stage approval/i);
-      expect(capturedPrompt).toMatch(/land or merge/i);
-      expect(capturedPrompt).toMatch(/rework child/i);
-      expect(capturedPrompt).toMatch(/\bFAIL\b/);
+    // truncated: stop reason length or output cap.
+    it("marks a run whose stop reason is length unfinished with truncated", async () => {
+      const res = await runHosted("run-hosted-truncated", {
+        exitCode: 0,
+        timedOut: false,
+        stdout: [
+          JSON.stringify({ type: "text", data: "Verdict: PASS (APPROVE) cut off mid" }),
+          JSON.stringify({ type: "end", stopReason: "length", sessionId: "sess-len" }),
+        ].join("\n"),
+      });
+      expectUnfinished(res, "truncated", "grok-hosted");
     });
+
+    // run timeout: the run itself ended on its timeout.
+    it("marks a run that ended on its own timeout unfinished with timeout", async () => {
+      const res = await runHosted("run-hosted-timeout", {
+        exitCode: null,
+        signal: "SIGTERM",
+        timedOut: true,
+        stdout: [
+          JSON.stringify({ type: "text", data: "Verdict: APPROVED so far" }),
+        ].join("\n"),
+      });
+      expectUnfinished(res, "timeout", "grok-hosted");
+    });
+
+    // (c) a tool-call timeout that was retried, then the run finished normally.
+    it("(c) does not mark a run unfinished when a tool call timed out, was retried, and the run finished normally", async () => {
+      const res = await runHosted("run-hosted-tool-timeout-retried", {
+        exitCode: 0,
+        timedOut: false,
+        stdout: [
+          JSON.stringify({ type: "tool_call", toolCallId: "t1", title: "npm test" }),
+          JSON.stringify({ type: "tool_call_update", toolCallId: "t1", status: "failed", content: [{ type: "content", content: { type: "text", text: "Error: tool call timed out after 120s" } }] }),
+          JSON.stringify({ type: "tool_call", toolCallId: "t2", title: "npm test" }),
+          JSON.stringify({ type: "tool_call_update", toolCallId: "t2", status: "completed" }),
+          JSON.stringify({ type: "text", data: "Verdict: PASS (APPROVE) retried tool succeeded" }),
+          JSON.stringify({ type: "end", stopReason: "EndTurn", sessionId: "sess-tool" }),
+        ].join("\n"),
+        stderr: "tool call timed out; retrying\n",
+      });
+      expect(res.exitCode).toBe(0);
+      expect(res.timedOut).toBe(false);
+      expect(String(res.summary ?? "")).not.toContain("unfinished:");
+      expect(res.resultJson?.unfinished).toBeUndefined();
+      expect(res.resultJson?.approvalProhibited).not.toBe(true);
+      expect(res.summary).toContain("Verdict: PASS (APPROVE)");
+    });
+  });
+});
+
+describe("Handbook v21 §5 unfinished-run policy strings", () => {
+  // (d) the old fallback ban wording is gone from src and every built bundle.
+  it("(d) no longer ships the old fallback-policy wording in src or the built bundles", async () => {
+    const { readdirSync, statSync, readFileSync, existsSync } = await import("node:fs");
+    const rootDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "..");
+    const old = ["[FALLBACK EXECUTION POLICY", "v18 §5", "BLOCKED (fallback:"];
+    const hits: string[] = [];
+    const walk = (dir: string) => {
+      if (!existsSync(dir)) return;
+      for (const name of readdirSync(dir)) {
+        const full = path.join(dir, name);
+        if (statSync(full).isDirectory()) { walk(full); continue; }
+        if (!/\.(ts|js|mjs|cjs|json)$/.test(name)) continue;
+        if (full === path.resolve(rootDir, "src/server/execute.test.ts")) continue;
+        const text = readFileSync(full, "utf8");
+        for (const needle of old) if (text.includes(needle)) hits.push(path.relative(rootDir, full) + ": " + needle);
+      }
+    };
+    for (const d of ["src", "dist", "plugin/dist", "ui-parser"]) walk(path.join(rootDir, d));
+    expect(existsSync(path.join(rootDir, "dist", "server", "execute.js"))).toBe(true);
+    expect(hits).toEqual([]);
   });
 });
