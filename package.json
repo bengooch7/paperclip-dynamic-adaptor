@@ -25,7 +25,8 @@
     "./cli": "./src/cli/index.ts",
     "./select-local-seat": "./select-local-seat.mjs",
     "./router": "./src/router/index.ts",
-    "./guardrails": "./src/guardrails/index.ts"
+    "./guardrails": "./src/guardrails/index.ts",
+    "./ui-parser": "./ui-parser/ui-parser.js"
   },
   "publishConfig": {
     "access": "public",
@@ -70,14 +71,16 @@
   },
   "files": [
     "dist",
-    "select-local-seat.mjs"
+    "select-local-seat.mjs",
+    "ui-parser"
   ],
   "scripts": {
     "build": "tsc && cp src/server/grok-auth-merge-decision.cjs dist/server/",
     "build:plugin": "node plugin/build.mjs",
     "clean": "rm -rf dist plugin/dist",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit && tsc --noEmit -p plugin/tsconfig.json"
+    "typecheck": "tsc --noEmit && tsc --noEmit -p plugin/tsconfig.json",
+    "build:ui-parser": "node build-ui-parser.mjs"
   },
   "dependencies": {
     "@paperclipai/adapter-utils": "2026.1202.0",
