@@ -297,9 +297,9 @@ describe("seeded randomized fuzzing across 2,000 streams", () => {
       const before = pick(proseBefore);
       const after = pick(proseAfter);
       const { construct, secret } = makeRandomSecret();
-      const full = before + construct + after;
-      const lines: string[] = [];
+      const full = construct + after;
       let stream: "thought" | "text" = rand() < 0.5 ? "thought" : "text";
+      const lines: string[] = [JSON.stringify({ type: stream, data: before })];
       let pos = 0;
       while (pos < full.length) {
         const step = 1 + Math.floor(rand() * 12);

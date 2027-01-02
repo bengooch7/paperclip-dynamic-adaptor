@@ -46,33 +46,34 @@ function redactBase64Secrets(text: string): string {
   });
 }
 
+const LABELLED_SECRET_RE = new RegExp(
+  '(["\']?)' +
+    SENSITIVE_NAME +
+    '\\1\\s*[:=]\\s*(?:"(?:\\\\.|[^"\\\\])*"|\'(?:\\\\.|[^\'\\\\])*\'|(?:(?:bearer|basic|token)\\s+)?[^\\s\'"]+)',
+  "gi",
+);
+
 function redactPlain(text: string): string {
   return text
-    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, REDACTED)
+    .replace(/-----BEGIN\s+[A-Z0-9\s]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, REDACTED)
     .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, REDACTED)
     .replace(/\bxai-[A-Za-z0-9_-]{8,}/g, REDACTED)
     .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,})/g, REDACTED)
     .replace(/\b(?:AKIA|ASIA)[A-Z0-9]{16,}/g, REDACTED)
     .replace(/\beyJ[A-Za-z0-9_-]+\.\s*[A-Za-z0-9_-]+\.\s*[A-Za-z0-9_-]+/g, REDACTED)
     .replace(/\b(Bearer)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 " + REDACTED)
-    .replace(
-      new RegExp(
-        "([\"']?)" + SENSITIVE_NAME + "\\1\\s*[:=]\\s*(?:\"[^\"]*\"|'[^']*'|(?:(?:bearer|basic|token)\\s+)?[^\\s'\"]+)",
-        "gi",
-      ),
-      (match) => {
-        const sep = match.search(/[:=]/);
-        const label = match.slice(0, sep + 1);
-        const rest = match.slice(sep + 1);
-        const quote = rest.match(/^\s*([\"'])/);
-        if (quote) return label + rest.slice(0, rest.indexOf(quote[1]!) + 1) + REDACTED + quote[1];
-        const scheme = rest.match(/^(\s*(?:bearer|basic|token)\s+)/i);
-        if (scheme) return label + scheme[1] + REDACTED;
-        const space = rest.match(/^\s*/)?.[0] ?? "";
-        return label + space + REDACTED;
-      },
-    )
-    .replace(/:\/\/[^/\s@]+@/g, "://[REDACTED]@");
+    .replace(LABELLED_SECRET_RE, (match) => {
+      const sep = match.search(/[:=]/);
+      const label = match.slice(0, sep + 1);
+      const rest = match.slice(sep + 1);
+      const quote = rest.match(/^\s*(["'])/);
+      if (quote) return label + rest.slice(0, rest.indexOf(quote[1]!) + 1) + REDACTED + quote[1];
+      const scheme = rest.match(/^(\s*(?:bearer|basic|token)\s+)/i);
+      if (scheme) return label + scheme[1] + REDACTED;
+      const space = rest.match(/^\s*/)?.[0] ?? "";
+      return label + space + REDACTED;
+    })
+    .replace(/:\/\/(?:[^/\s@]+:\s*)?[^/\s@]+@/g, "://[REDACTED]@");
 }
 
 export function redactSecretsForDisplay(text: string): string {
