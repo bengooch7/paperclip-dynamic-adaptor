@@ -27,7 +27,7 @@ var __paperclipUiParser = (() => {
 
   // src/shared/secret-redaction.ts
   var REDACTED = "[REDACTED]";
-  var SENSITIVE_NAME = "[A-Za-z0-9_-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|KEY|AUTHORIZATION|CREDENTIALS?)";
+  var SENSITIVE_NAME = "(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|KEY|AUTHORIZATION|CREDENTIALS?)";
   function isSensitiveKey(key) {
     return new RegExp("^" + SENSITIVE_NAME + "$", "i").test(key);
   }

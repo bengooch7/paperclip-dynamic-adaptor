@@ -18,7 +18,7 @@ export function redactDiagnosticSecrets(text: string): string {
 // A prefix is allowed, so AWS_SECRET_ACCESS_KEY, STRIPE_KEY and DB_PASSWORD match.
 // The keyword must end the name, so max_tokens does not.
 export const SENSITIVE_NAME =
-  "[A-Za-z0-9_-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|KEY|AUTHORIZATION|CREDENTIALS?)";
+  "(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|KEY|AUTHORIZATION|CREDENTIALS?)";
 
 export function isSensitiveKey(key: string): boolean {
   return new RegExp("^" + SENSITIVE_NAME + "$", "i").test(key);
