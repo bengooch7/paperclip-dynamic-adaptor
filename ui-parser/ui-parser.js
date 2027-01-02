@@ -48,7 +48,7 @@ var __paperclipUiParser = (() => {
     });
   }
   function redactPlain(text) {
-    return text.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, REDACTED).replace(/\bsk-[A-Za-z0-9_-]{8,}/g, REDACTED).replace(/\bxai-[A-Za-z0-9_-]{8,}/g, REDACTED).replace(/\b(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,})/g, REDACTED).replace(/\b(?:AKIA|ASIA)[A-Z0-9]{16,}/g, REDACTED).replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, REDACTED).replace(/\b(Bearer)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 " + REDACTED).replace(
+    return text.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, REDACTED).replace(/\bsk-[A-Za-z0-9_-]{8,}/g, REDACTED).replace(/\bxai-[A-Za-z0-9_-]{8,}/g, REDACTED).replace(/\b(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,})/g, REDACTED).replace(/\b(?:AKIA|ASIA)[A-Z0-9]{16,}/g, REDACTED).replace(/\beyJ[A-Za-z0-9_-]+\.\s*[A-Za-z0-9_-]+\.\s*[A-Za-z0-9_-]+/g, REDACTED).replace(/\b(Bearer)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 " + REDACTED).replace(
       new RegExp(
         `(["']?)` + SENSITIVE_NAME + `\\1\\s*[:=]\\s*(?:"[^"]*"|'[^']*'|(?:(?:bearer|basic|token)\\s+)?[^\\s'"]+)`,
         "gi"
@@ -245,7 +245,7 @@ ${incoming}`;
     if (word) {
       const lower = word.toLowerCase();
       const prefixOfStarter = SECRET_STARTERS.some((starter) => starter.startsWith(lower));
-      const startedToken = /^(?:sk-|gh[pousr]_|github_pat_)/i.test(word);
+      const startedToken = /^(?:sk-|xai-|gh[pousr]_|github_pat_|(?:AKIA|ASIA)[A-Z0-9]*|eyJ[A-Za-z0-9_.-]*|-----BEGIN)/i.test(word);
       const assignment = new RegExp("^" + SENSITIVE_NAME + "\\s*=", "i").test(word) || word.startsWith("=");
       const url = /^[a-z][a-z0-9+.-]*:\/\/[^\s@]*$/i.test(word) || /:\/\/[^\s@]*$/.test(word);
       const urlPrefix = ["h", "ht", "htt", "http", "https", "http:", "https:", "http:/", "https:/"].includes(lower);
@@ -265,6 +265,8 @@ ${incoming}`;
     }
     const quotedKey = /(?:^|[^A-Za-z0-9_])(["']?)(x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|secret|token|authorization)\1\s*[:=]\s*(?:"[^"]*|'[^']*|[^\s"']*)?$/i.exec(buf);
     if (quotedKey) consider(buf.length - quotedKey[0].length + (quotedKey[0].match(/^[^A-Za-z0-9_"']/) ? 1 : 0));
+    const jwtOpen = /(?:^|[^A-Za-z0-9_-])(eyJ[A-Za-z0-9_-]+\.\s*(?:[A-Za-z0-9_-]+\.\s*)?[A-Za-z0-9_-]*)$/.exec(buf);
+    if (jwtOpen) consider(buf.length - jwtOpen[1].length);
     const pem = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/i.exec(buf);
     if (pem && !/-----END [A-Z0-9 ]*PRIVATE KEY-----/i.test(pem[0])) consider(pem.index);
     const b64 = /(?:^|[^A-Za-z0-9+/=])([A-Za-z0-9+/]{16,}={0,2})$/.exec(buf);
@@ -313,7 +315,7 @@ ${incoming}`;
         const entries = parseLineInternal(line, ts, thoughtBoundary);
         const out = [];
         for (const entry of entries) {
-          if (suppressing && (entry.kind === "thinking" || entry.kind === "assistant") && entry.kind === lastStreamKind) {
+          if (suppressing && (entry.kind === "thinking" || entry.kind === "assistant")) {
             const text = entry.text;
             let end = -1;
             if (suppressingPem) {
@@ -335,11 +337,15 @@ ${incoming}`;
             out.push(...emitHeld(holdPending));
             continue;
           }
-          if (suppressing) suppressing = false;
           if (entry.kind === "thinking" || entry.kind === "assistant") {
             if (lastStreamKind && lastStreamKind !== entry.kind) {
+              const unfinishedPem = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i.test(pending) && !/-----END [A-Z0-9 ]*PRIVATE KEY-----/i.test(pending);
               out.push(...flushPending());
               emittedTail = "";
+              if (unfinishedPem) {
+                suppressing = true;
+                suppressingPem = true;
+              }
             }
             lastStreamKind = entry.kind;
             pendingKind = entry.kind;
@@ -361,9 +367,18 @@ ${incoming}`;
               out.push(...emitHeld(holdPending));
             }
           } else {
+            const unfinishedPem = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i.test(pending) && !/-----END [A-Z0-9 ]*PRIVATE KEY-----/i.test(pending);
+            const runEnded = entry.kind === "system" && /\bend\b|stop_reason=|run completed/.test(String(entry.text ?? ""));
             out.push(...flushPending());
             emittedTail = "";
-            lastStreamKind = null;
+            if (runEnded) {
+              suppressing = false;
+              suppressingPem = false;
+              lastStreamKind = null;
+            } else if (unfinishedPem) {
+              suppressing = true;
+              suppressingPem = true;
+            }
             out.push(redactEntry(entry));
           }
         }

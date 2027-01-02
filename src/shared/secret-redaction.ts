@@ -53,7 +53,7 @@ function redactPlain(text: string): string {
     .replace(/\bxai-[A-Za-z0-9_-]{8,}/g, REDACTED)
     .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,})/g, REDACTED)
     .replace(/\b(?:AKIA|ASIA)[A-Z0-9]{16,}/g, REDACTED)
-    .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, REDACTED)
+    .replace(/\beyJ[A-Za-z0-9_-]+\.\s*[A-Za-z0-9_-]+\.\s*[A-Za-z0-9_-]+/g, REDACTED)
     .replace(/\b(Bearer)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 " + REDACTED)
     .replace(
       new RegExp(

@@ -190,7 +190,7 @@ export function heldTailStart(buf: string): number {
   if (word) {
     const lower = word.toLowerCase();
     const prefixOfStarter = SECRET_STARTERS.some((starter) => starter.startsWith(lower));
-    const startedToken = /^(?:sk-|gh[pousr]_|github_pat_)/i.test(word);
+    const startedToken = /^(?:sk-|xai-|gh[pousr]_|github_pat_|(?:AKIA|ASIA)[A-Z0-9]*|eyJ[A-Za-z0-9_.-]*|-----BEGIN)/i.test(word);
     const assignment = new RegExp("^" + SENSITIVE_NAME + "\\s*=", "i").test(word) || word.startsWith("=");
     // A URL may still be collecting "user:password@" credentials.
     const url = /^[a-z][a-z0-9+.-]*:\/\/[^\s@]*$/i.test(word) || /:\/\/[^\s@]*$/.test(word);
@@ -219,6 +219,10 @@ export function heldTailStart(buf: string): number {
   // before the scheme is complete.
   const quotedKey = /(?:^|[^A-Za-z0-9_])(["']?)(x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|secret|token|authorization)\1\s*[:=]\s*(?:"[^"]*|'[^']*|[^\s"']*)?$/i.exec(buf);
   if (quotedKey) consider(buf.length - quotedKey[0]!.length + (quotedKey[0]!.match(/^[^A-Za-z0-9_"']/) ? 1 : 0));
+
+  // A reasoning-turn newline can land between JWT parts after a dot.
+  const jwtOpen = /(?:^|[^A-Za-z0-9_-])(eyJ[A-Za-z0-9_-]+\.\s*(?:[A-Za-z0-9_-]+\.\s*)?[A-Za-z0-9_-]*)$/.exec(buf);
+  if (jwtOpen) consider(buf.length - jwtOpen[1]!.length);
 
   const pem = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/i.exec(buf);
   if (pem && !/-----END [A-Z0-9 ]*PRIVATE KEY-----/i.test(pem[0]!)) consider(pem.index);
@@ -287,7 +291,7 @@ export function createGrokStdoutParser() {
       const entries = parseLineInternal(line, ts, thoughtBoundary);
       const out: TranscriptEntry[] = [];
       for (const entry of entries) {
-        if (suppressing && (entry.kind === "thinking" || entry.kind === "assistant") && entry.kind === lastStreamKind) {
+        if (suppressing && (entry.kind === "thinking" || entry.kind === "assistant")) {
           // Still inside an oversized secret: drop text until a delimiter.
           const text = entry.text;
           let end = -1;
@@ -310,11 +314,16 @@ export function createGrokStdoutParser() {
           out.push(...emitHeld(holdPending));
           continue;
         }
-        if (suppressing) suppressing = false;
         if (entry.kind === "thinking" || entry.kind === "assistant") {
           if (lastStreamKind && lastStreamKind !== entry.kind) {
+            const unfinishedPem = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i.test(pending)
+              && !/-----END [A-Z0-9 ]*PRIVATE KEY-----/i.test(pending);
             out.push(...flushPending());
             emittedTail = "";
+            if (unfinishedPem) {
+              suppressing = true;
+              suppressingPem = true;
+            }
           }
           lastStreamKind = entry.kind;
           pendingKind = entry.kind;
@@ -338,9 +347,22 @@ export function createGrokStdoutParser() {
             out.push(...emitHeld(holdPending));
           }
         } else {
+          const unfinishedPem = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i.test(pending)
+            && !/-----END [A-Z0-9 ]*PRIVATE KEY-----/i.test(pending);
+          const runEnded = entry.kind === "system" && /\bend\b|stop_reason=|run completed/.test(String((entry as { text?: string }).text ?? ""));
           out.push(...flushPending());
           emittedTail = "";
-          lastStreamKind = null;
+          if (runEnded) {
+            suppressing = false;
+            suppressingPem = false;
+            lastStreamKind = null;
+          } else if (unfinishedPem) {
+            suppressing = true;
+            suppressingPem = true;
+          }
+          // A tool call or other non-text entry does not end an unfinished
+          // PEM block or an oversized secret. Keep suppressing until the END
+          // marker, a delimiter, or the run end.
           out.push(redactEntry(entry));
         }
       }
