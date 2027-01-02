@@ -44,38 +44,143 @@ export const DEFAULT_HIGH_CONTEXT_CLEAR_TOKENS = 48_000;
 const X_ULTRA_PROVIDER_ID = "x-ultra";
 const APPROVAL_WORD_RE = /\b(?:APPROVED?|PASS(?:ED)?|LGTM|SHIP\s+IT)\b/gi;
 
-/** Shared prompt block for x-ultra fallback runs, including compaction escalation. */
-function buildXUltraFallbackNote(model: string): string {
-  return [
-    `[FALLBACK EXECUTION POLICY — x-ultra (${model})]`,
-    `Handbook v18 §5 (Fallback runs)`,
-    `A run that executed on a fallback model, or was truncated, timed out, or hit its turn cap, can report only \`BLOCKED\` or \`FAIL\` and must name the model it ran on. It never yields \`PASS\`, a native stage approval, or a land or merge. The limit governs verdicts, not handoffs: a builder on such a run whose own tests pass still pushes its own branch, opens or updates the PR, writes the sha-record, posts its result comment, and does the normal handoff for its card type, with the verdict \`BLOCKED (fallback: ${model}; needs verification)\`. That handoff records no stage decision; any stage the builder owns stays pending. A builder whose own tests fail reports \`FAIL\` and follows the §7.2 test-fix cycle limit. A reviewer on fallback may still file a rework child, since that is a \`FAIL\`. When the pool gate blocks an agent, the preferred action is to defer the wake, not to run the work on an untested model.`,
-  ].join("\n");
+export type UnfinishedReason = "truncated" | "timeout" | "turn-cap";
+
+/** Stop reasons the CLI emits when the model's output was cut by the length or output cap. */
+const TRUNCATED_STOP_REASONS = new Set(["length", "max_tokens", "max_output_tokens", "max_output_reached"]);
+/** Stop reasons the CLI emits when the run hit its turn cap. */
+const TURN_CAP_STOP_REASONS = new Set(["maxturns", "max_turns", "max_turns_reached", "turn_cap"]);
+
+/**
+ * Handbook v21 §5 (Unfinished runs): the one shared unfinished determination.
+ * Keyed only on the adaptor's own emitted end state: the run's timeout flag,
+ * the parsed stop reason, and the turn-cap markers (errorCode or the
+ * structured max_turns_reached event). It never reads prose and never looks at
+ * which model or provider ran. A tool-call timeout that was retried leaves the
+ * run's own end state normal, so it is not unfinished.
+ */
+export function classifyUnfinishedRun(
+  result: {
+    timedOut?: boolean;
+    errorCode?: string | null;
+    resultJson?: Record<string, unknown> | null;
+  },
+  stdout?: string,
+): UnfinishedReason | null {
+  if (result.timedOut === true) return "timeout";
+  const rawStop = result.resultJson && typeof result.resultJson.stopReason === "string"
+    ? result.resultJson.stopReason
+    : "";
+  const stop = rawStop.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (
+    result.errorCode === MAX_TURNS_ERROR_CODE ||
+    TURN_CAP_STOP_REASONS.has(stop) ||
+    hasMaxTurnsReachedEvent(stdout)
+  ) {
+    return "turn-cap";
+  }
+  if (TRUNCATED_STOP_REASONS.has(stop)) return "truncated";
+  return null;
 }
 
-function applyXUltraFallbackReporting(
+/** Exact v21 §5 verdict string, with the reason and model filled in. */
+export function unfinishedVerdict(reason: UnfinishedReason, model: string): string {
+  return "BLOCKED (unfinished: " + reason + "; model: " + model + "; needs verification)";
+}
+
+/** Keeps naming the fallback provider and model on x-ultra fallback results (no approval ban). */
+function stampFallbackModel(
   result: AdapterExecutionResult,
   resolvedModel: string,
 ): AdapterExecutionResult {
-  const failed = Boolean(
-    result.errorCode || result.timedOut || result.signal || (result.exitCode ?? 0) !== 0,
-  );
-  const verdict = failed ? "FAIL" : "BLOCKED";
   const modelName = (typeof result.model === "string" && result.model.trim()) || resolvedModel || "unknown";
+  return {
+    ...result,
+    resultJson: {
+      ...(result.resultJson ?? {}),
+      fallbackProvider: X_ULTRA_PROVIDER_ID,
+      fallbackModel: modelName,
+    },
+  };
+}
+
+/** The end state the run itself produced, captured before guardrails rewrite it. */
+function originalEndState(result: AdapterExecutionResult): {
+  timedOut?: boolean;
+  errorCode?: string | null;
+  resultJson?: Record<string, unknown> | null;
+} {
+  return {
+    timedOut: result.timedOut,
+    errorCode: result.errorCode ?? null,
+    resultJson: result.resultJson ? { ...result.resultJson } : result.resultJson,
+  };
+}
+
+/** Handbook v21 §5: every run, finished or not, names the model it ran on in its verdict. */
+const MODEL_NAMING_NOTE = "Name the model you ran on in your verdict.";
+
+/**
+ * After an unfinished run, dismiss the APPROVE reviews that run posted mid-run through
+ * gh-review.mjs --dismiss-unfinished-run (paperclip-scripts). Best-effort: logged, never throws.
+ */
+/** gh-review.mjs used for unfinished-run dismissals: PAPERCLIP_GH_REVIEW_SCRIPT, else the live scripts-current release. */
+export function resolveGhReviewScriptPath(): string {
+  return process.env.PAPERCLIP_GH_REVIEW_SCRIPT?.trim()
+    || "/home/agent/.paperclip/scripts-current/gh-review.mjs";
+}
+
+async function dismissUnfinishedRunApprovals(
+  runId: string,
+  reason: UnfinishedReason,
+  model: string,
+  onLog: (stream: "stdout" | "stderr", chunk: string) => Promise<void>,
+): Promise<void> {
+  let line: string;
+  let failed = false;
+  try {
+    await execFileAsync(
+      process.execPath,
+      [resolveGhReviewScriptPath(), "--dismiss-unfinished-run", runId, "--reason", reason, "--model", model || "unknown"],
+      { timeout: 30_000 },
+    );
+    line = `[unfinished-run] dismissed mid-run approvals run=${runId} reason=${reason}\n`;
+  } catch (error) {
+    failed = true;
+    line = `[unfinished-run] dismiss failed run=${runId} reason=${reason}: ${error instanceof Error ? error.message : String(error)}\n`;
+  }
+  try {
+    await onLog(failed ? "stderr" : "stdout", line);
+  } catch {
+    // Logging must never change the run result.
+  }
+}
+
+function applyUnfinishedReporting(
+  result: AdapterExecutionResult,
+  resolvedModel: string,
+  stdout?: string,
+  endState?: ReturnType<typeof originalEndState>,
+): AdapterExecutionResult {
+  // Classify from the original end state: guardrails may rewrite stopReason
+  // (blocked_noop) or errorCode (loop_detected, context_thrash, empty_success).
+  const reason = classifyUnfinishedRun(endState ?? result, stdout);
+  if (!reason) return result;
+  const modelName = (typeof result.model === "string" && result.model.trim()) || resolvedModel || "unknown";
+  const verdict = unfinishedVerdict(reason, modelName);
   const rawSummary = typeof result.summary === "string" ? result.summary.trim() : "";
   const sanitizedBody = rawSummary.replace(APPROVAL_WORD_RE, "[approval-prohibited]");
-  const header = `[${verdict} | provider=${X_ULTRA_PROVIDER_ID} | model=${modelName} | countsAsApproval=false]`;
-  const nextSummary = sanitizedBody ? `${header} ${sanitizedBody}` : header;
+  const nextSummary = sanitizedBody ? `${verdict} ${sanitizedBody}` : verdict;
   return {
     ...result,
     summary: nextSummary,
     resultJson: {
       ...(result.resultJson ?? {}),
-      fallbackProvider: X_ULTRA_PROVIDER_ID,
-      fallbackModel: modelName,
+      unfinished: true,
+      unfinishedReason: reason,
       countsAsApproval: false,
       approvalProhibited: true,
-      fallbackReportVerdict: verdict,
+      unfinishedReportVerdict: verdict,
     },
   };
 }
@@ -1048,7 +1153,6 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
     if (isXUltraFallbackRun) {
       env.PAPERCLIP_FALLBACK_PROVIDER = X_ULTRA_PROVIDER_ID;
       env.PAPERCLIP_FALLBACK_MODEL = model;
-      env.PAPERCLIP_FALLBACK_NO_APPROVAL = "1";
     }
     // Held before the remote block below, so the remote lane can stage this
     // same host home into the sandbox without re-resolving it.
@@ -1305,9 +1409,8 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         apiAccessNote,
         attemptRenderedPrompt,
       ]);
-      const xUltraFallbackNote = isXUltraFallbackRun ? buildXUltraFallbackNote(model) : "";
       const prompt = joinPromptSections([
-        xUltraFallbackNote,
+        MODEL_NAMING_NOTE,
         handoffSummary ?? "",
         selectInitialCommunicationGuidance(context, { resumedSession: Boolean(resumeSessionId) }),
         attemptBasePrompt,
@@ -1864,8 +1967,13 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       baseResult: AdapterExecutionResult,
     ): Promise<AdapterExecutionResult> => {
       await applyLocalRoutingPenalty(attempt, baseResult);
+      const endState = originalEndState(baseResult);
       if (!guardrailsConfig) {
-        return isXUltraFallbackRun ? applyXUltraFallbackReporting(baseResult, model) : baseResult;
+        const reported = applyUnfinishedReporting(baseResult, model, attempt.proc.stdout, endState);
+        if (reported.resultJson?.unfinished === true) {
+          await dismissUnfinishedRunApprovals(ctx.runId, reported.resultJson.unfinishedReason as UnfinishedReason, String(reported.model ?? model), onLog);
+        }
+        return isXUltraFallbackRun ? stampFallbackModel(reported, model) : reported;
       }
       let finalResult: AdapterExecutionResult = baseResult;
       const { stuckTrip, compactionTrip, streamCardProgress } = attempt.guardrails;
@@ -1997,7 +2105,11 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
 
       await recordGuardrailCountersAndBlock(finalResult, { afterSnapshot, landedCommit });
 
-      return isXUltraFallbackRun ? applyXUltraFallbackReporting(finalResult, model) : finalResult;
+      const reported = applyUnfinishedReporting(finalResult, model, attempt.proc.stdout, endState);
+      if (reported.resultJson?.unfinished === true) {
+        await dismissUnfinishedRunApprovals(ctx.runId, reported.resultJson.unfinishedReason as UnfinishedReason, String(reported.model ?? model), onLog);
+      }
+      return isXUltraFallbackRun ? stampFallbackModel(reported, model) : reported;
     };
 
     const overflowed = (attempt: Awaited<ReturnType<typeof runAttempt>>): boolean =>
@@ -2207,7 +2319,6 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
             ? {
                 PAPERCLIP_FALLBACK_PROVIDER: X_ULTRA_PROVIDER_ID,
                 PAPERCLIP_FALLBACK_MODEL: model,
-                PAPERCLIP_FALLBACK_NO_APPROVAL: "1",
               }
             : {}),
         });

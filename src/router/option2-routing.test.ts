@@ -351,7 +351,9 @@ describe("option 2: local timeout counts as a routing failure", () => {
     const result = await execute(await makeCtx("run-clear-remote", "issue-timeout"));
     expect(providerUsed).toBe("x-ultra");
     expect(result.resultJson?.fallbackProvider).toBe("x-ultra");
-    expect(result.resultJson?.countsAsApproval).toBe(false);
+    // Handbook v21 §5: this fallback run finished normally, so it is not barred from approval.
+    expect(result.resultJson?.countsAsApproval).not.toBe(false);
+    expect(result.resultJson?.unfinished).toBeUndefined();
     expect(result.exitCode).toBe(0);
     expect(readIssueRoutingFailures("issue-timeout", { stateDir })).toBe(0);
 
